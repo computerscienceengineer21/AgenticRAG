@@ -1,0 +1,56 @@
+site_name: Agentic RAG Platform
+site_description: Enterprise-grade Agentic RAG Platform Documentation
+site_author: Agentic RAG Team
+
+theme:
+  name: material
+  palette:
+    primary: indigo
+    accent: indigo
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.expand
+    - search.suggest
+    - search.highlight
+
+nav:
+  - Home: index.md
+  - Getting Started:
+      - Installation: getting-started/installation.md
+      - Quick Start: getting-started/quickstart.md
+      - Configuration: getting-started/configuration.md
+  - Architecture:
+      - Overview: architecture/overview.md
+      - Core Concepts: architecture/concepts.md
+      - Design Patterns: architecture/patterns.md
+  - Guides:
+      - Ingestion: guides/ingestion.md
+      - Retrieval: guides/retrieval.md
+      - Generation: guides/generation.md
+      - Evaluation: guides/evaluation.md
+  - API Reference:
+      - REST API: api/rest.md
+      - Python API: api/python.md
+  - Plugins:
+      - Creating Plugins: plugins/creating.md
+      - Plugin API: plugins/api.md
+  - Development:
+      - Contributing: development/contributing.md
+      - Testing: development/testing.md
+
+plugins:
+  - search
+  - mkdocstrings:
+      handlers:
+        python:
+          options:
+            show_source: true
+
+markdown_extensions:
+  - admonition
+  - codehilite
+  - pymdownx.superfences
+  - pymdownx.tabbed
+  - toc:
+      permalink: true

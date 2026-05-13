@@ -1,0 +1,170 @@
+# Example configuration file for Agentic RAG Platform
+
+# Application settings
+app:
+  name: agentic-rag
+  version: 0.1.0
+  environment: development
+  log_level: INFO
+
+# Database configuration
+database:
+  url: postgresql+asyncpg://user:password@localhost:5432/agentic_rag
+  pool_size: 10
+  max_overflow: 20
+  echo: false
+
+# Redis configuration
+redis:
+  url: redis://localhost:6379/0
+  max_connections: 50
+
+# Vector store configuration
+vector_stores:
+  default: chroma
+  chroma:
+    host: localhost
+    port: 8001
+    collection_name: documents
+  qdrant:
+    url: http://localhost:6333
+    collection_name: documents
+  milvus:
+    host: localhost
+    port: 19530
+    collection_name: documents
+
+# LLM configuration
+llm:
+  default_provider: openai
+  openai:
+    api_key: ${OPENAI_API_KEY}
+    model: gpt-4
+    temperature: 0.7
+    max_tokens: 2000
+  anthropic:
+    api_key: ${ANTHROPIC_API_KEY}
+    model: claude-3-sonnet-20240229
+
+# Embedding configuration
+embeddings:
+  default: openai
+  openai:
+    model: text-embedding-3-small
+    batch_size: 100
+  bge:
+    model_name: BAAI/bge-large-en-v1.5
+    device: cpu
+
+# Ingestion configuration
+ingestion:
+  parsing:
+    default_strategy: pypdf
+    strategies:
+      pypdf:
+        enabled: true
+      unstructured:
+        enabled: true
+        api_key: ${UNSTRUCTURED_API_KEY}
+  
+  chunking:
+    default_strategy: semantic
+    strategies:
+      fixed:
+        chunk_size: 512
+        overlap: 50
+      semantic:
+        similarity_threshold: 0.7
+      hierarchical:
+        levels: [section, paragraph]
+
+# Retrieval configuration
+retrieval:
+  default_strategy: hybrid
+  top_k: 10
+  strategies:
+    dense:
+      enabled: true
+    sparse:
+      enabled: true
+      algorithm: bm25
+    hybrid:
+      enabled: true
+      dense_weight: 0.7
+      sparse_weight: 0.3
+
+# Reranking configuration
+reranking:
+  enabled: true
+  default_strategy: cross_encoder
+  top_k: 5
+  strategies:
+    cross_encoder:
+      model: cross-encoder/ms-marco-MiniLM-L-12-v2
+    llm:
+      model: gpt-4
+
+# Generation configuration
+generation:
+  default_strategy: citation
+  strategies:
+    standard:
+      enabled: true
+    structured:
+      enabled: true
+    citation:
+      enabled: true
+      include_sources: true
+
+# Evaluation configuration
+evaluation:
+  enabled: true
+  strategies:
+    ragas:
+      enabled: true
+      metrics: [faithfulness, answer_relevancy, context_precision]
+    hallucination:
+      enabled: true
+      threshold: 0.8
+
+# Observability configuration
+observability:
+  tracing:
+    enabled: true
+    provider: phoenix
+    endpoint: http://localhost:6006
+  metrics:
+    enabled: true
+    provider: prometheus
+    port: 9090
+  logging:
+    level: INFO
+    format: json
+    structured: true
+
+# Plugin configuration
+plugins:
+  directory: ./packages/plugins
+  auto_discovery: true
+  enabled_plugins:
+    - example_plugin
+
+# Experiment configuration
+experiments:
+  enabled: true
+  storage_path: ./experiments/outputs
+  tracking_backend: local
+
+# Rate limiting
+rate_limiting:
+  enabled: true
+  requests_per_minute: 60
+  burst_size: 10
+
+# Security
+security:
+  api_key_required: false
+  allowed_origins:
+    - http://localhost:3000
+    - http://localhost:8000
+  cors_enabled: true

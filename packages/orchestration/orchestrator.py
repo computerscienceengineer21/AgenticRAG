@@ -1,0 +1,311 @@
+"""Global orchestrator for coordinating agent execution."""
+
+import structlog
+from typing import Any, Dict, List, Optional
+from uuid import UUID
+
+from packages.core.agents.base import BaseAgent
+from packages.core.context import ExecutionContext
+from packages.core.metrics import MetricsCollector
+from packages.orchestration.decision_engine import DecisionEngine
+from packages.orchestration.execution_plan import ExecutionPlan
+from packages.orchestration.planner import PlannerAgent
+from packages.orchestration.runtime_state import RuntimeStateStore
+from packages.orchestration.workflow_context import WorkflowContext
+from packages.orchestration.trace_manager import TraceManager
+from packages.shared.types import AgentInput, AgentResult, Query
+
+logger = structlog.get_logger(__name__)
+
+
+class GlobalOrchestrator:
+    """
+    Global orchestrator for coordinating all agent executions.
+    
+    Responsibilities:
+    - Coordinate agent execution workflows
+    - Manage execution plans
+    - Handle query and ingestion pipelines
+    - Maintain workflow state
+    - Emit metrics and traces
+    
+    This is the main entry point for all RAG operations.
+    """
+
+    def __init__(
+        self,
+        planner: PlannerAgent,
+        decision_engine: DecisionEngine,
+        state_store: RuntimeStateStore,
+        metrics_collector: Optional[MetricsCollector] = None,
+        trace_manager: Optional[TraceManager] = None,
+    ) -> None:
+        """
+        Initialize the global orchestrator.
+        
+        Args:
+            planner: Planner agent for creating execution plans
+            decision_engine: Decision engine for routing and selection
+            state_store: State store for checkpointing
+            metrics_collector: Optional metrics collector
+            trace_manager: Optional trace manager
+        """
+        self.planner = planner
+        self.decision_engine = decision_engine
+        self.state_store = state_store
+        self.metrics_collector = metrics_collector
+        self.trace_manager = trace_manager
+        self.logger = logger.bind(component="global_orchestrator")
+        
+        # Registry of available agents
+        self._agents: Dict[str, BaseAgent] = {}
+
+    def register_agent(self, name: str, agent: BaseAgent) -> None:
+        """
+        Register an agent with the orchestrator.
+        
+        Args:
+            name: Agent name
+            agent: Agent instance
+        """
+        self._agents[name] = agent
+        self.logger.info("agent_registered", agent_name=name)
+
+    def get_agent(self, name: str) -> Optional[BaseAgent]:
+        """
+        Get a registered agent by name.
+        
+        Args:
+            name: Agent name
+            
+        Returns:
+            Agent instance or None
+        """
+        return self._agents.get(name)
+
+    async def execute_query(
+        self,
+        query: Query,
+        context: Optional[ExecutionContext] = None,
+    ) -> AgentResult:
+        """
+        Execute a query through the RAG pipeline.
+        
+        This is the main entry point for query execution:
+        1. Create workflow context
+        2. Build execution plan
+        3. Execute plan steps
+        4. Return results
+        
+        Args:
+            query: User query
+            context: Optional execution context
+            
+        Returns:
+            AgentResult with query response
+        """
+        context = context or ExecutionContext()
+        self.logger.info("query_execution_started", query_id=query.id)
+        
+        try:
+            # Create workflow context
+            workflow_context = WorkflowContext(query=query)
+            
+            # Build execution plan
+            plan = await self.planner.build_execution_plan(
+                query=query,
+                workflow_context=workflow_context,
+                context=context,
+            )
+            
+            # Execute the plan
+            result = await self._execute_plan(plan, workflow_context, context)
+            
+            # Save state checkpoint
+            await self.state_store.save_state(
+                execution_id=context.execution_id,
+                state={"workflow": workflow_context, "result": result},
+            )
+            
+            self.logger.info("query_execution_completed", query_id=query.id)
+            return result
+            
+        except Exception as e:
+            self.logger.error("query_execution_failed", query_id=query.id, error=str(e))
+            raise
+
+    async def execute_ingestion(
+        self,
+        documents: List[Any],
+        context: Optional[ExecutionContext] = None,
+    ) -> AgentResult:
+        """
+        Execute document ingestion pipeline.
+        
+        This processes documents through:
+        1. Parsing
+        2. Chunking
+        3. Embedding
+        4. Storage
+        
+        Args:
+            documents: Documents to ingest
+            context: Optional execution context
+            
+        Returns:
+            AgentResult with ingestion results
+        """
+        context = context or ExecutionContext()
+        self.logger.info("ingestion_started", num_documents=len(documents))
+        
+        try:
+            # Create workflow context
+            workflow_context = WorkflowContext()
+            
+            # Build ingestion plan
+            plan = await self.planner.build_ingestion_plan(
+                documents=documents,
+                workflow_context=workflow_context,
+                context=context,
+            )
+            
+            # Execute the plan
+            result = await self._execute_plan(plan, workflow_context, context)
+            
+            self.logger.info("ingestion_completed", num_documents=len(documents))
+            return result
+            
+        except Exception as e:
+            self.logger.error("ingestion_failed", error=str(e))
+            raise
+
+    async def _execute_plan(
+        self,
+        plan: ExecutionPlan,
+        workflow_context: WorkflowContext,
+        context: ExecutionContext,
+    ) -> AgentResult:
+        """
+        Execute an execution plan.
+        
+        Args:
+            plan: Execution plan to execute
+            workflow_context: Workflow context
+            context: Execution context
+            
+        Returns:
+            AgentResult with execution results
+        """
+        self.logger.info("plan_execution_started", plan_id=plan.plan_id)
+        
+        # TODO: Implement parallel execution for independent steps
+        # TODO: Implement error handling and retry logic
+        # TODO: Implement streaming support
+        
+        results: Dict[UUID, AgentResult] = {}
+        
+        while not plan.is_complete():
+            # Get steps ready to execute
+            ready_steps = plan.get_ready_steps()
+            
+            if not ready_steps:
+                self.logger.warning("no_ready_steps", plan_id=plan.plan_id)
+                break
+            
+            # Execute ready steps
+            for step in ready_steps:
+                agent = self.get_agent(step.agent_name)
+                if not agent:
+                    self.logger.error("agent_not_found", agent_name=step.agent_name)
+                    continue
+                
+                # Prepare input
+                agent_input = AgentInput(
+                    data=step.input_data,
+                    parameters=step.parameters,
+                )
+                
+                # Execute agent
+                try:
+                    result = await agent.execute(agent_input, context)
+                    results[step.step_id] = result
+                    step.status = "completed"  # type: ignore
+                    
+                    # Add to execution history
+                    workflow_context.add_execution_step({
+                        "step_id": str(step.step_id),
+                        "agent_name": step.agent_name,
+                        "success": result.success,
+                    })
+                    
+                except Exception as e:
+                    self.logger.error("step_execution_failed", step_id=step.step_id, error=str(e))
+                    step.status = "failed"  # type: ignore
+        
+        # Return final result (last step's result)
+        if results:
+            final_result = list(results.values())[-1]
+            return final_result
+        
+        return AgentResult(success=False, data=None, error="No steps executed")
+
+    async def coordinate_agents(
+        self,
+        agent_names: List[str],
+        input_data: Any,
+        context: ExecutionContext,
+    ) -> List[AgentResult]:
+        """
+        Coordinate execution of multiple agents.
+        
+        Args:
+            agent_names: List of agent names to execute
+            input_data: Input data for agents
+            context: Execution context
+            
+        Returns:
+            List of agent results
+        """
+        self.logger.info("coordinating_agents", num_agents=len(agent_names))
+        
+        results = []
+        for agent_name in agent_names:
+            agent = self.get_agent(agent_name)
+            if not agent:
+                self.logger.warning("agent_not_found", agent_name=agent_name)
+                continue
+            
+            agent_input = AgentInput(data=input_data)
+            result = await agent.execute(agent_input, context)
+            results.append(result)
+        
+        return results
+
+    async def manage_workflow(
+        self,
+        workflow_id: UUID,
+        action: str,
+    ) -> Dict[str, Any]:
+        """
+        Manage workflow lifecycle.
+        
+        Args:
+            workflow_id: Workflow identifier
+            action: Action to perform (pause, resume, cancel)
+            
+        Returns:
+            Workflow status
+        """
+        self.logger.info("managing_workflow", workflow_id=workflow_id, action=action)
+        
+        # TODO: Implement workflow management
+        # - Pause execution
+        # - Resume execution
+        # - Cancel execution
+        # - Get status
+        
+        return {"workflow_id": str(workflow_id), "action": action, "status": "pending"}
+
+    def __repr__(self) -> str:
+        """String representation."""
+        return f"GlobalOrchestrator(agents={len(self._agents)})"

@@ -1,0 +1,87 @@
+.PHONY: help install dev-install test test-unit test-integration test-e2e test-coverage lint format typecheck check run-api run-api-prod run-worker run-scheduler migrate clean docs
+
+help:
+	@echo "Available commands:"
+	@echo "  install          Install production dependencies"
+	@echo "  dev-install      Install all dependencies including dev"
+	@echo "  test             Run all tests"
+	@echo "  test-unit        Run unit tests"
+	@echo "  test-integration Run integration tests"
+	@echo "  test-e2e         Run end-to-end tests"
+	@echo "  test-coverage    Run tests with coverage report"
+	@echo "  lint             Run linters"
+	@echo "  format           Format code"
+	@echo "  typecheck        Run type checker"
+	@echo "  check            Run all checks (lint, format, typecheck)"
+	@echo "  run-api          Run API server (development)"
+	@echo "  run-api-prod     Run API server (production)"
+	@echo "  run-worker       Run Celery worker"
+	@echo "  run-scheduler    Run Celery scheduler"
+	@echo "  migrate          Run database migrations"
+	@echo "  clean            Clean temporary files"
+	@echo "  docs             Build documentation"
+
+install:
+	uv pip install -e .
+
+dev-install:
+	uv pip install -e ".[dev,test,docs,lint]"
+
+test:
+	pytest
+
+test-unit:
+	pytest tests/unit -v
+
+test-integration:
+	pytest tests/integration -v
+
+test-e2e:
+	pytest tests/e2e -v
+
+test-coverage:
+	pytest --cov --cov-report=html --cov-report=term
+
+lint:
+	ruff check packages/ apps/ tests/
+
+format:
+	black packages/ apps/ tests/
+	ruff check --fix packages/ apps/ tests/
+
+typecheck:
+	mypy packages/ apps/
+
+check: lint typecheck
+	@echo "All checks passed!"
+
+run-api:
+	uvicorn apps.api.main:app --reload --host 0.0.0.0 --port 8000
+
+run-api-prod:
+	uvicorn apps.api.main:app --host 0.0.0.0 --port 8000 --workers 4
+
+run-worker:
+	celery -A apps.worker.celery_app worker --loglevel=info
+
+run-scheduler:
+	celery -A apps.worker.celery_app beat --loglevel=info
+
+migrate:
+	alembic upgrade head
+
+clean:
+	find . -type d -name "__pycache__" -exec rm -rf {} +
+	find . -type f -name "*.pyc" -delete
+	find . -type f -name "*.pyo" -delete
+	find . -type f -name "*.coverage" -delete
+	rm -rf .pytest_cache
+	rm -rf htmlcov
+	rm -rf .mypy_cache
+	rm -rf .ruff_cache
+	rm -rf dist
+	rm -rf build
+	rm -rf *.egg-info
+
+docs:
+	mkdocs build

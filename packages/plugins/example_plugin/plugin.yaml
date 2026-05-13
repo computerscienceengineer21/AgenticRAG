@@ -1,0 +1,11 @@
+name: example_plugin
+version: 0.1.0
+description: Example plugin demonstrating the plugin system
+entry_point: main.py
+dependencies: []
+capabilities:
+  - custom_parsing
+  - custom_chunking
+metadata:
+  author: Agentic RAG Team
+  license: MIT

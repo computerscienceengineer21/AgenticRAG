@@ -1,0 +1,119 @@
+"""Query endpoints."""
+
+import structlog
+from typing import Any, Dict, List, Optional
+from uuid import uuid4
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, Field
+
+from packages.core.context import ExecutionContext
+from packages.orchestration.orchestrator import GlobalOrchestrator
+from packages.shared.types import Query
+
+logger = structlog.get_logger(__name__)
+
+router = APIRouter()
+
+
+class QueryRequest(BaseModel):
+    """Query request model."""
+
+    query: str = Field(..., description="User query")
+    parameters: Dict[str, Any] = Field(default_factory=dict, description="Query parameters")
+    user_id: Optional[str] = Field(None, description="User identifier")
+    session_id: Optional[str] = Field(None, description="Session identifier")
+
+
+class QueryResponse(BaseModel):
+    """Query response model."""
+
+    query_id: str
+    response: str
+    citations: List[str] = Field(default_factory=list)
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+
+
+def get_orchestrator(request: Request) -> GlobalOrchestrator:
+    """
+    Get orchestrator from DI container.
+    
+    Args:
+        request: FastAPI request
+        
+    Returns:
+        GlobalOrchestrator instance
+    """
+    injector = request.app.state.injector
+    return injector.get(GlobalOrchestrator)
+
+
+@router.post("/query", response_model=QueryResponse)
+async def execute_query(
+    request: QueryRequest,
+    orchestrator: GlobalOrchestrator = Depends(get_orchestrator),
+) -> QueryResponse:
+    """
+    Execute a query through the RAG pipeline.
+    
+    Args:
+        request: Query request
+        orchestrator: Global orchestrator
+        
+    Returns:
+        Query response
+    """
+    logger.info("query_request_received", query=request.query)
+    
+    try:
+        # Create query object
+        query = Query(
+            id=str(uuid4()),
+            text=request.query,
+            parameters=request.parameters,
+        )
+        
+        # Create execution context
+        context = ExecutionContext(
+            user_id=request.user_id,
+            session_id=request.session_id,
+        )
+        
+        # Execute query
+        result = await orchestrator.execute_query(query, context)
+        
+        if not result.success:
+            raise HTTPException(status_code=500, detail=result.error)
+        
+        # TODO: Extract response from result
+        response_text = "Response placeholder"
+        citations: List[str] = []
+        
+        return QueryResponse(
+            query_id=query.id,
+            response=response_text,
+            citations=citations,
+            metadata=result.metadata,
+        )
+        
+    except Exception as e:
+        logger.error("query_execution_failed", error=str(e), exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/query/{query_id}")
+async def get_query_status(query_id: str) -> Dict[str, Any]:
+    """
+    Get query execution status.
+    
+    Args:
+        query_id: Query identifier
+        
+    Returns:
+        Query status
+    """
+    # TODO: Implement query status tracking
+    return {
+        "query_id": query_id,
+        "status": "completed",
+    }
