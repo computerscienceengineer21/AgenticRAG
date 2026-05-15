@@ -1,11 +1,11 @@
 """Experiment tracking sub-package."""
 
-from packages.observability.experiments.tracker import ExperimentTracker
 from packages.observability.experiments.schemas import (
     Experiment,
-    ExperimentRun,
     ExperimentComparison,
+    ExperimentRun,
 )
+from packages.observability.experiments.tracker import ExperimentTracker
 
 __all__ = [
     "ExperimentTracker",

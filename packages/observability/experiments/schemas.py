@@ -7,8 +7,7 @@ for A/B evaluation and regression detection.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -19,14 +18,14 @@ class ComponentVersions(BaseModel):
 
     model_config = ConfigDict(extra="allow")
 
-    llm_model: Optional[str] = None
-    llm_provider: Optional[str] = None
-    embedding_model: Optional[str] = None
-    retriever_type: Optional[str] = None
-    reranker_type: Optional[str] = None
-    chunking_strategy: Optional[str] = None
-    prompt_version: Optional[str] = None
-    query_transform_config: Optional[str] = None
+    llm_model: str | None = None
+    llm_provider: str | None = None
+    embedding_model: str | None = None
+    retriever_type: str | None = None
+    reranker_type: str | None = None
+    chunking_strategy: str | None = None
+    prompt_version: str | None = None
+    query_transform_config: str | None = None
 
 
 class ExperimentRun(BaseModel):
@@ -40,19 +39,19 @@ class ExperimentRun(BaseModel):
     component_versions: ComponentVersions = Field(default_factory=ComponentVersions)
 
     # Evaluation results
-    metrics: Dict[str, float] = Field(default_factory=dict)
-    pass_rates: Dict[str, float] = Field(default_factory=dict)
+    metrics: dict[str, float] = Field(default_factory=dict)
+    pass_rates: dict[str, float] = Field(default_factory=dict)
 
     # Metadata
-    dataset_name: Optional[str] = None
+    dataset_name: str | None = None
     num_samples: int = 0
-    tags: Dict[str, str] = Field(default_factory=dict)
+    tags: dict[str, str] = Field(default_factory=dict)
     notes: str = ""
 
     started_at: datetime = Field(
-        default_factory=lambda: datetime.now(tz=timezone.utc)
+        default_factory=lambda: datetime.now(tz=UTC)
     )
-    completed_at: Optional[datetime] = None
+    completed_at: datetime | None = None
     status: str = "running"  # running | completed | failed
 
 
@@ -65,17 +64,17 @@ class Experiment(BaseModel):
     name: str
     description: str = ""
     hypothesis: str = ""
-    runs: List[ExperimentRun] = Field(default_factory=list)
+    runs: list[ExperimentRun] = Field(default_factory=list)
     created_at: datetime = Field(
-        default_factory=lambda: datetime.now(tz=timezone.utc)
+        default_factory=lambda: datetime.now(tz=UTC)
     )
-    tags: Dict[str, str] = Field(default_factory=dict)
+    tags: dict[str, str] = Field(default_factory=dict)
 
     def add_run(self, run: ExperimentRun) -> None:
         """Add a run to the experiment."""
         self.runs.append(run)
 
-    def get_best_run(self, metric: str) -> Optional[ExperimentRun]:
+    def get_best_run(self, metric: str) -> ExperimentRun | None:
         """Return the run with the highest value for a given metric."""
         completed = [r for r in self.runs if r.status == "completed"]
         if not completed:
@@ -90,8 +89,8 @@ class ExperimentComparison(BaseModel):
 
     baseline_run_id: UUID
     candidate_run_id: UUID
-    metric_deltas: Dict[str, float] = Field(default_factory=dict)
-    regressions: List[str] = Field(default_factory=list)
-    improvements: List[str] = Field(default_factory=list)
+    metric_deltas: dict[str, float] = Field(default_factory=dict)
+    regressions: list[str] = Field(default_factory=list)
+    improvements: list[str] = Field(default_factory=list)
     is_regression: bool = False
     summary: str = ""

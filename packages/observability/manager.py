@@ -31,18 +31,19 @@ Usage::
 
 from __future__ import annotations
 
-import json
-import time
+from collections.abc import AsyncGenerator, Generator
 from contextlib import asynccontextmanager, contextmanager
-from typing import Any, AsyncGenerator, Dict, Generator, List, Optional
-from uuid import UUID
+from typing import Any
 
 import structlog
 from opentelemetry import trace
 from opentelemetry.trace import SpanKind
 
+from packages.core.metrics import InMemoryMetricsCollector, MetricsCollector
 from packages.observability.attributes import SpanAttributes
 from packages.observability.config import ObservabilityConfig, load_observability_config
+from packages.observability.metrics.otel_metrics import OTelMetricsCollector
+from packages.observability.metrics.prometheus_metrics import PrometheusMetricsCollector
 from packages.observability.privacy import Redactor
 from packages.observability.tracing.provider import (
     TracerProvider,
@@ -54,7 +55,7 @@ from packages.observability.tracing.span_builder import SpanBuilder, start_span
 logger = structlog.get_logger(__name__)
 
 # Module-level singleton
-_manager: Optional["ObservabilityManager"] = None
+_manager: ObservabilityManager | None = None
 
 
 class ObservabilityManager:
@@ -62,7 +63,7 @@ class ObservabilityManager:
     Central observability facade for the Agentic RAG platform.
 
     All instrumentation in the platform goes through this class.
-    It owns the OTel TracerProvider, Redactor, and high-level helpers.
+    It owns the OTel TracerProvider, MetricsCollector, Redactor, and high-level helpers.
 
     Instantiate once at startup via setup_observability().
     """
@@ -71,12 +72,57 @@ class ObservabilityManager:
         self,
         config: ObservabilityConfig,
         tracer_provider: TracerProvider,
+        metrics_collector: MetricsCollector,
     ) -> None:
         self._config = config
         self._tracer_provider = tracer_provider
+        self._metrics_collector = metrics_collector
         self._redactor = Redactor(config.privacy)
-        self._tracers: Dict[str, trace.Tracer] = {}
+        self._tracers: dict[str, trace.Tracer] = {}
         self.logger = logger.bind(component="observability_manager")
+
+    # ------------------------------------------------------------------
+    # Metrics Access
+    # ------------------------------------------------------------------
+
+    @property
+    def metrics(self) -> MetricsCollector:
+        """Get the metrics collector."""
+        return self._metrics_collector
+
+    async def log_llm_metrics(
+        self,
+        provider: str,
+        model: str,
+        latency_ms: float,
+        tokens: int = 0,
+        success: bool = True,
+    ) -> None:
+        """Record metrics for an LLM call."""
+        tags = {"provider": provider, "model": model}
+        await self._metrics_collector.record_latency("llm.latency", latency_ms, tags)
+        if tokens > 0:
+            await self._metrics_collector.record_counter("llm.tokens", float(tokens), tags)
+
+        status = "success" if success else "error"
+        await self._metrics_collector.record_counter(
+            "llm.calls", 1.0, {**tags, "status": status}
+        )
+
+    async def log_agent_metrics(
+        self,
+        agent_name: str,
+        latency_ms: float,
+        success: bool = True,
+    ) -> None:
+        """Record metrics for an agent execution."""
+        tags = {"agent": agent_name}
+        await self._metrics_collector.record_latency("agent.latency", latency_ms, tags)
+
+        status = "success" if success else "error"
+        await self._metrics_collector.record_counter(
+            "agent.executions", 1.0, {**tags, "status": status}
+        )
 
     # ------------------------------------------------------------------
     # Tracer access
@@ -108,7 +154,7 @@ class ObservabilityManager:
         name: str,
         kind: SpanKind = SpanKind.INTERNAL,
         scope: str = "rag.platform",
-        attributes: Optional[Dict[str, Any]] = None,
+        attributes: dict[str, Any] | None = None,
     ) -> Generator[SpanBuilder, None, None]:
         """
         Start a span and yield a SpanBuilder.
@@ -148,7 +194,7 @@ class ObservabilityManager:
         name: str,
         kind: SpanKind = SpanKind.INTERNAL,
         scope: str = "rag.platform",
-        attributes: Optional[Dict[str, Any]] = None,
+        attributes: dict[str, Any] | None = None,
     ) -> AsyncGenerator[SpanBuilder, None]:
         """
         Async version of span() for use in async functions.
@@ -168,8 +214,8 @@ class ObservabilityManager:
         self,
         agent_name: str,
         agent_id: str,
-        execution_id: Optional[str] = None,
-        request_id: Optional[str] = None,
+        execution_id: str | None = None,
+        request_id: str | None = None,
     ) -> Generator[SpanBuilder, None, None]:
         """
         Span for a full agent execution.
@@ -205,7 +251,7 @@ class ObservabilityManager:
     def trace_tool_execution(
         self,
         tool_name: str,
-        request_id: Optional[str] = None,
+        request_id: str | None = None,
     ) -> Generator[SpanBuilder, None, None]:
         """
         Span for a single QueryTransform tool execution.
@@ -217,7 +263,7 @@ class ObservabilityManager:
         Yields:
             SpanBuilder.
         """
-        attrs: Dict[str, Any] = {SpanAttributes.TOOL_NAME: tool_name}
+        attrs: dict[str, Any] = {SpanAttributes.TOOL_NAME: tool_name}
         if request_id:
             attrs[SpanAttributes.REQUEST_ID] = request_id
 
@@ -233,7 +279,7 @@ class ObservabilityManager:
         self,
         provider: str,
         model: str,
-        prompt_key: Optional[str] = None,
+        prompt_key: str | None = None,
     ) -> Generator[SpanBuilder, None, None]:
         """
         Span for an LLM API call.
@@ -246,7 +292,7 @@ class ObservabilityManager:
         Yields:
             SpanBuilder.
         """
-        attrs: Dict[str, Any] = {
+        attrs: dict[str, Any] = {
             SpanAttributes.LLM_PROVIDER: provider,
             SpanAttributes.LLM_MODEL: model,
         }
@@ -265,8 +311,8 @@ class ObservabilityManager:
     def trace_retrieval(
         self,
         retrieval_type: str,
-        index_name: Optional[str] = None,
-        top_k: Optional[int] = None,
+        index_name: str | None = None,
+        top_k: int | None = None,
     ) -> Generator[SpanBuilder, None, None]:
         """
         Span for a retrieval operation.
@@ -279,7 +325,7 @@ class ObservabilityManager:
         Yields:
             SpanBuilder.
         """
-        attrs: Dict[str, Any] = {SpanAttributes.RETRIEVAL_TYPE: retrieval_type}
+        attrs: dict[str, Any] = {SpanAttributes.RETRIEVAL_TYPE: retrieval_type}
         if index_name:
             attrs[SpanAttributes.RETRIEVAL_INDEX_NAME] = index_name
         if top_k is not None:
@@ -297,7 +343,7 @@ class ObservabilityManager:
     def trace_reranker(
         self,
         reranker_type: str,
-        model: Optional[str] = None,
+        model: str | None = None,
     ) -> Generator[SpanBuilder, None, None]:
         """
         Span for a reranking operation.
@@ -309,7 +355,7 @@ class ObservabilityManager:
         Yields:
             SpanBuilder.
         """
-        attrs: Dict[str, Any] = {SpanAttributes.RERANKER_TYPE: reranker_type}
+        attrs: dict[str, Any] = {SpanAttributes.RERANKER_TYPE: reranker_type}
         if model:
             attrs[SpanAttributes.RERANKER_MODEL] = model
 
@@ -324,7 +370,7 @@ class ObservabilityManager:
     def trace_pipeline(
         self,
         pipeline_name: str,
-        execution_id: Optional[str] = None,
+        execution_id: str | None = None,
     ) -> Generator[SpanBuilder, None, None]:
         """
         Root span for a full pipeline execution (query or ingestion).
@@ -336,7 +382,7 @@ class ObservabilityManager:
         Yields:
             SpanBuilder.
         """
-        attrs: Dict[str, Any] = {SpanAttributes.PIPELINE_NAME: pipeline_name}
+        attrs: dict[str, Any] = {SpanAttributes.PIPELINE_NAME: pipeline_name}
         if execution_id:
             attrs[SpanAttributes.EXECUTION_ID] = execution_id
 
@@ -352,9 +398,9 @@ class ObservabilityManager:
     def trace_ingestion(
         self,
         document_count: int,
-        parser_strategy: Optional[str] = None,
-        chunking_strategy: Optional[str] = None,
-        embedding_strategy: Optional[str] = None,
+        parser_strategy: str | None = None,
+        chunking_strategy: str | None = None,
+        embedding_strategy: str | None = None,
     ) -> Generator[SpanBuilder, None, None]:
         """
         Span for a document ingestion pipeline.
@@ -362,7 +408,7 @@ class ObservabilityManager:
         Yields:
             SpanBuilder.
         """
-        attrs: Dict[str, Any] = {
+        attrs: dict[str, Any] = {
             SpanAttributes.INGESTION_DOCUMENT_COUNT: document_count,
         }
         if parser_strategy:
@@ -383,7 +429,7 @@ class ObservabilityManager:
     @contextmanager
     def trace_generation(
         self,
-        strategy: Optional[str] = None,
+        strategy: str | None = None,
     ) -> Generator[SpanBuilder, None, None]:
         """
         Span for a response generation step.
@@ -391,7 +437,7 @@ class ObservabilityManager:
         Yields:
             SpanBuilder.
         """
-        attrs: Dict[str, Any] = {}
+        attrs: dict[str, Any] = {}
         if strategy:
             attrs[SpanAttributes.GENERATION_STRATEGY] = strategy
 
@@ -430,7 +476,7 @@ class ObservabilityManager:
     def log_retrieved_chunks(
         self,
         sb: SpanBuilder,
-        chunks: List[Dict[str, Any]],
+        chunks: list[dict[str, Any]],
     ) -> None:
         """
         Attach retrieved chunk metadata to an existing span.
@@ -483,7 +529,7 @@ class ObservabilityManager:
 
 
 def setup_observability(
-    config: Optional[ObservabilityConfig] = None,
+    config: ObservabilityConfig | None = None,
 ) -> ObservabilityManager:
     """
     Bootstrap the observability infrastructure.
@@ -506,15 +552,39 @@ def setup_observability(
         config = load_observability_config()
 
     tracer_provider = build_tracer_provider(config)
-    _manager = ObservabilityManager(config=config, tracer_provider=tracer_provider)
+
+    # Initialize metrics collector based on config
+    metrics_collector: MetricsCollector
+    if not config.metrics.enabled:
+        metrics_collector = InMemoryMetricsCollector()
+    elif config.metrics.expose_prometheus:
+        metrics_collector = PrometheusMetricsCollector()
+    else:
+        metrics_collector = OTelMetricsCollector(config)
+
+    _manager = ObservabilityManager(
+        config=config, 
+        tracer_provider=tracer_provider,
+        metrics_collector=metrics_collector
+    )
+
+    # Initialize logging with trace correlation
+    from packages.observability.logging_setup import setup_logging
+    setup_logging(config)
+
+    # Apply global agent instrumentation
+    from packages.observability.instrumentation import instrument_agents
+    instrument_agents()
 
     logger.info(
         "observability_setup_complete",
+
         service=config.service_name,
         environment=config.environment,
         phoenix_enabled=config.phoenix.enabled,
         tracing_enabled=config.tracing.enabled,
-        tracing_level=config.tracing.level.value,
+        metrics_enabled=config.metrics.enabled,
+        metrics_backend=type(metrics_collector).__name__,
     )
 
     return _manager

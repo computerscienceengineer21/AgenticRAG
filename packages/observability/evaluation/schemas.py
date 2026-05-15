@@ -7,8 +7,8 @@ No evaluation logic in this file.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -25,38 +25,38 @@ class EvaluationSample(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     sample_id: UUID = Field(default_factory=uuid4)
-    trace_id: Optional[str] = None
-    request_id: Optional[str] = None
+    trace_id: str | None = None
+    request_id: str | None = None
 
     # Input
     query: str
-    rewritten_queries: List[str] = Field(default_factory=list)
+    rewritten_queries: list[str] = Field(default_factory=list)
 
     # Retrieval
-    retrieved_chunks: List[Dict[str, Any]] = Field(default_factory=list)
-    retrieval_scores: List[float] = Field(default_factory=list)
-    reranked_chunks: List[Dict[str, Any]] = Field(default_factory=list)
-    rerank_scores: List[float] = Field(default_factory=list)
+    retrieved_chunks: list[dict[str, Any]] = Field(default_factory=list)
+    retrieval_scores: list[float] = Field(default_factory=list)
+    reranked_chunks: list[dict[str, Any]] = Field(default_factory=list)
+    rerank_scores: list[float] = Field(default_factory=list)
 
     # Generation
     context_used: str = ""
     prompt_used: str = ""
     response: str = ""
-    citations: List[str] = Field(default_factory=list)
+    citations: list[str] = Field(default_factory=list)
 
     # Ground truth (for supervised evaluation)
-    ground_truth_answer: Optional[str] = None
-    ground_truth_chunks: List[str] = Field(default_factory=list)
+    ground_truth_answer: str | None = None
+    ground_truth_chunks: list[str] = Field(default_factory=list)
 
     # User feedback
-    user_rating: Optional[float] = None
-    user_feedback: Optional[str] = None
+    user_rating: float | None = None
+    user_feedback: str | None = None
 
     # Metadata
     created_at: datetime = Field(
-        default_factory=lambda: datetime.now(tz=timezone.utc)
+        default_factory=lambda: datetime.now(tz=UTC)
     )
-    metadata: Dict[str, Any] = Field(default_factory=dict)
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class EvaluationDataset(BaseModel):
@@ -67,11 +67,11 @@ class EvaluationDataset(BaseModel):
     dataset_id: UUID = Field(default_factory=uuid4)
     name: str
     description: str = ""
-    samples: List[EvaluationSample] = Field(default_factory=list)
+    samples: list[EvaluationSample] = Field(default_factory=list)
     created_at: datetime = Field(
-        default_factory=lambda: datetime.now(tz=timezone.utc)
+        default_factory=lambda: datetime.now(tz=UTC)
     )
-    metadata: Dict[str, Any] = Field(default_factory=dict)
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
     def add_sample(self, sample: EvaluationSample) -> None:
         """Add a sample to the dataset."""
@@ -91,9 +91,9 @@ class EvaluationResult(BaseModel):
     score: float = Field(ge=0.0, le=1.0)
     passed: bool = True
     explanation: str = ""
-    metadata: Dict[str, Any] = Field(default_factory=dict)
+    metadata: dict[str, Any] = Field(default_factory=dict)
     evaluated_at: datetime = Field(
-        default_factory=lambda: datetime.now(tz=timezone.utc)
+        default_factory=lambda: datetime.now(tz=UTC)
     )
 
 
@@ -104,25 +104,25 @@ class EvaluationReport(BaseModel):
 
     report_id: UUID = Field(default_factory=uuid4)
     dataset_name: str
-    evaluator_names: List[str]
-    results: List[EvaluationResult] = Field(default_factory=list)
+    evaluator_names: list[str]
+    results: list[EvaluationResult] = Field(default_factory=list)
 
     # Aggregate metrics
-    mean_scores: Dict[str, float] = Field(default_factory=dict)
-    pass_rates: Dict[str, float] = Field(default_factory=dict)
+    mean_scores: dict[str, float] = Field(default_factory=dict)
+    pass_rates: dict[str, float] = Field(default_factory=dict)
     total_samples: int = 0
     failed_evaluations: int = 0
 
     created_at: datetime = Field(
-        default_factory=lambda: datetime.now(tz=timezone.utc)
+        default_factory=lambda: datetime.now(tz=UTC)
     )
 
     def compute_aggregates(self) -> None:
         """Compute mean scores and pass rates from results."""
         from collections import defaultdict
 
-        scores_by_evaluator: Dict[str, List[float]] = defaultdict(list)
-        passes_by_evaluator: Dict[str, List[bool]] = defaultdict(list)
+        scores_by_evaluator: dict[str, list[float]] = defaultdict(list)
+        passes_by_evaluator: dict[str, list[bool]] = defaultdict(list)
 
         for result in self.results:
             scores_by_evaluator[result.evaluator_name].append(result.score)

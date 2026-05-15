@@ -16,8 +16,7 @@ Design:
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any
 from uuid import UUID
 
 import structlog
@@ -61,7 +60,7 @@ class PhoenixTraceManager(TraceManager):
     async def start_trace(
         self,
         name: str,
-        attributes: Optional[Dict[str, Any]] = None,
+        attributes: dict[str, Any] | None = None,
     ) -> Span:
         """
         Start a new root trace (SERVER span).
@@ -83,8 +82,8 @@ class PhoenixTraceManager(TraceManager):
     async def start_span(
         self,
         name: str,
-        parent_span: Optional[Span] = None,
-        attributes: Optional[Dict[str, Any]] = None,
+        parent_span: Span | None = None,
+        attributes: dict[str, Any] | None = None,
     ) -> Span:
         """
         Start a child span.
@@ -153,7 +152,7 @@ class PhoenixTraceManager(TraceManager):
     async def trace_execution(
         self,
         execution_id: UUID,
-        metadata: Dict[str, Any],
+        metadata: dict[str, Any],
     ) -> None:
         """
         Record execution metadata as a span event on the current span.
@@ -185,8 +184,8 @@ class PhoenixTraceManager(TraceManager):
     async def _start_span_internal(
         self,
         name: str,
-        parent_span: Optional[Span],
-        attributes: Optional[Dict[str, Any]],
+        parent_span: Span | None,
+        attributes: dict[str, Any] | None,
         kind: SpanKind,
     ) -> Span:
         """Create an OTel span and wrap it in a platform Span."""

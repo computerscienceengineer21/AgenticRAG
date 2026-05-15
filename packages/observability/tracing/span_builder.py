@@ -20,8 +20,9 @@ Usage::
 from __future__ import annotations
 
 import json
+from collections.abc import Generator
 from contextlib import contextmanager
-from typing import Any, Generator, Optional
+from typing import Any
 
 import structlog
 from opentelemetry import trace
@@ -42,7 +43,7 @@ class SpanBuilder:
     def __init__(
         self,
         span: Span,
-        redactor: Optional[Redactor] = None,
+        redactor: Redactor | None = None,
     ) -> None:
         """
         Args:
@@ -57,7 +58,7 @@ class SpanBuilder:
         """The underlying OTel span."""
         return self._span
 
-    def set(self, key: str, value: Any) -> "SpanBuilder":
+    def set(self, key: str, value: Any) -> SpanBuilder:
         """
         Set a span attribute with optional redaction.
 
@@ -84,7 +85,7 @@ class SpanBuilder:
             logger.debug("span_attribute_write_failed", key=key, error=str(exc))
         return self
 
-    def set_json(self, key: str, value: Any) -> "SpanBuilder":
+    def set_json(self, key: str, value: Any) -> SpanBuilder:
         """
         Serialise value to JSON and set as a string attribute.
 
@@ -102,7 +103,7 @@ class SpanBuilder:
             logger.debug("span_json_serialise_failed", key=key, error=str(exc))
         return self
 
-    def set_error(self, exc: Exception) -> "SpanBuilder":
+    def set_error(self, exc: Exception) -> SpanBuilder:
         """
         Record an exception on the span and set status to ERROR.
 
@@ -119,7 +120,7 @@ class SpanBuilder:
             pass
         return self
 
-    def set_ok(self) -> "SpanBuilder":
+    def set_ok(self) -> SpanBuilder:
         """Set span status to OK."""
         try:
             self._span.set_status(StatusCode.OK)
@@ -127,7 +128,7 @@ class SpanBuilder:
             pass
         return self
 
-    def add_event(self, name: str, attributes: Optional[dict[str, Any]] = None) -> "SpanBuilder":
+    def add_event(self, name: str, attributes: dict[str, Any] | None = None) -> SpanBuilder:
         """
         Add a span event.
 
@@ -150,7 +151,7 @@ class SpanBuilder:
             logger.debug("span_event_write_failed", name=name, error=str(exc))
         return self
 
-    def __enter__(self) -> "SpanBuilder":
+    def __enter__(self) -> SpanBuilder:
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
@@ -166,8 +167,8 @@ def start_span(
     tracer: trace.Tracer,
     name: str,
     kind: SpanKind = SpanKind.INTERNAL,
-    redactor: Optional[Redactor] = None,
-    attributes: Optional[dict[str, Any]] = None,
+    redactor: Redactor | None = None,
+    attributes: dict[str, Any] | None = None,
 ) -> Generator[SpanBuilder, None, None]:
     """
     Context manager that starts a span and yields a SpanBuilder.

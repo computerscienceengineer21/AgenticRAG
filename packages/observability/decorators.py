@@ -38,7 +38,8 @@ from __future__ import annotations
 
 import functools
 import time
-from typing import Any, Callable, Optional, TypeVar
+from collections.abc import Callable
+from typing import Any, TypeVar
 
 import structlog
 
@@ -64,7 +65,7 @@ def _get_manager():
 
 
 def trace_agent(
-    name: Optional[str] = None,
+    name: str | None = None,
     capture_input: bool = True,
     capture_output: bool = True,
 ) -> Callable[[F], F]:
@@ -148,7 +149,7 @@ def trace_agent(
 # ---------------------------------------------------------------------------
 
 
-def trace_tool(func: F) -> F:
+def trace_tool[F: Callable[..., Any]](func: F) -> F:
     """
     Decorator for BaseTool.run() / execute() methods.
 
@@ -212,8 +213,8 @@ def trace_tool(func: F) -> F:
 
 
 def trace_llm(
-    provider: Optional[str] = None,
-    model: Optional[str] = None,
+    provider: str | None = None,
+    model: str | None = None,
     capture_prompt: bool = True,
     capture_response: bool = True,
 ) -> Callable[[F], F]:
@@ -433,7 +434,7 @@ def trace_reranker(
 
 
 def trace_pipeline(
-    name: Optional[str] = None,
+    name: str | None = None,
 ) -> Callable[[F], F]:
     """
     Decorator for orchestrator / pipeline methods.
@@ -483,6 +484,119 @@ def trace_pipeline(
                     sb.set(SpanAttributes.PIPELINE_SUCCESS, False)
                     sb.set(SpanAttributes.PIPELINE_ERROR, str(exc))
                     raise
+        return wrapper  # type: ignore[return-value]
+    return decorator
 
+
+# ---------------------------------------------------------------------------
+# @trace_generation
+# ---------------------------------------------------------------------------
+
+
+def trace_generation(
+    strategy: str | None = None,
+) -> Callable[[F], F]:
+    """
+    Decorator for generation agent methods.
+    """
+    def decorator(func: F) -> F:
+        @functools.wraps(func)
+        async def wrapper(*args: Any, **kwargs: Any) -> Any:
+            manager = _get_manager()
+            if manager is None:
+                return await func(*args, **kwargs)
+
+            _strategy = strategy or kwargs.get("strategy")
+
+            t0 = time.perf_counter()
+            with manager.trace_generation(strategy=_strategy) as sb:
+                try:
+                    result = await func(*args, **kwargs)
+                    latency_ms = (time.perf_counter() - t0) * 1000
+                    sb.set(SpanAttributes.GENERATION_LATENCY_MS, round(latency_ms, 2))
+                    return result
+                except Exception as exc:
+                    latency_ms = (time.perf_counter() - t0) * 1000
+                    sb.set(SpanAttributes.GENERATION_LATENCY_MS, round(latency_ms, 2))
+                    sb.set(SpanAttributes.GENERATION_ERROR, str(exc))
+                    raise
+        return wrapper  # type: ignore[return-value]
+    return decorator
+
+
+# ---------------------------------------------------------------------------
+# @trace_ingestion
+# ---------------------------------------------------------------------------
+
+
+def trace_ingestion(
+    parser_strategy: str | None = None,
+    chunking_strategy: str | None = None,
+    embedding_strategy: str | None = None,
+) -> Callable[[F], F]:
+    """
+    Decorator for ingestion pipeline methods.
+    """
+    def decorator(func: F) -> F:
+        @functools.wraps(func)
+        async def wrapper(*args: Any, **kwargs: Any) -> Any:
+            manager = _get_manager()
+            if manager is None:
+                return await func(*args, **kwargs)
+
+            # Try to extract document count from input
+            doc_count = 0
+            if args and hasattr(args[0], "documents"):
+                doc_count = len(getattr(args[0], "documents", []))
+            elif "documents" in kwargs:
+                doc_count = len(kwargs["documents"])
+
+            with manager.trace_ingestion(
+                document_count=doc_count,
+                parser_strategy=parser_strategy,
+                chunking_strategy=chunking_strategy,
+                embedding_strategy=embedding_strategy,
+            ) as sb:
+                try:
+                    result = await func(*args, **kwargs)
+                    sb.set(SpanAttributes.INGESTION_SUCCESS, True)
+                    return result
+                except Exception as exc:
+                    sb.set(SpanAttributes.INGESTION_SUCCESS, False)
+                    sb.set(SpanAttributes.INGESTION_ERROR, str(exc))
+                    raise
+        return wrapper  # type: ignore[return-value]
+    return decorator
+
+
+# ---------------------------------------------------------------------------
+# @trace_evaluation
+# ---------------------------------------------------------------------------
+
+
+def trace_evaluation(
+    eval_type: str | None = None,
+) -> Callable[[F], F]:
+    """
+    Decorator for evaluation methods.
+    """
+    def decorator(func: F) -> F:
+        @functools.wraps(func)
+        async def wrapper(*args: Any, **kwargs: Any) -> Any:
+            manager = _get_manager()
+            if manager is None:
+                return await func(*args, **kwargs)
+
+            _eval_type = eval_type or getattr(args[0], "name", "unknown")
+
+            with manager.trace_evaluation(eval_type=_eval_type) as sb:
+                try:
+                    result = await func(*args, **kwargs)
+                    if result is not None:
+                        sb.set(SpanAttributes.EVAL_SCORE, getattr(result, "score", 0.0))
+                    return result
+                except Exception as exc:
+                    sb.set(SpanAttributes.EVAL_ERROR, str(exc))
+                    raise
         return wrapper  # type: ignore[return-value]
     return decorator

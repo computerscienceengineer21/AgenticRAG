@@ -16,10 +16,9 @@ Design:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from typing import Any
 
 from opentelemetry import context, trace
-from opentelemetry.propagators.textmap import DefaultGetter, DefaultSetter
 from opentelemetry.propagate import extract, inject
 
 
@@ -36,7 +35,7 @@ class TraceContext:
 
     trace_id: str
     span_id: str
-    headers: Dict[str, str]
+    headers: dict[str, str]
 
     @property
     def is_valid(self) -> bool:
@@ -62,13 +61,13 @@ def get_current_span_context() -> TraceContext:
         span_id = ""
 
     # Inject W3C traceparent headers for HTTP propagation
-    headers: Dict[str, str] = {}
+    headers: dict[str, str] = {}
     inject(headers)
 
     return TraceContext(trace_id=trace_id, span_id=span_id, headers=headers)
 
 
-def extract_context_from_headers(headers: Dict[str, str]) -> Any:
+def extract_context_from_headers(headers: dict[str, str]) -> Any:
     """
     Extract OTel context from incoming HTTP headers.
 

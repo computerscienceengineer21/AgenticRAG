@@ -13,8 +13,6 @@ Instruments created:
 
 from __future__ import annotations
 
-from typing import Dict, Optional
-
 import structlog
 from opentelemetry import metrics
 from opentelemetry.sdk.metrics import MeterProvider
@@ -44,9 +42,9 @@ class OTelMetricsCollector(MetricsCollector):
         """
         self._config = config
         self._meter = self._build_meter(config)
-        self._counters: Dict[str, metrics.Counter] = {}
-        self._gauges: Dict[str, metrics.UpDownCounter] = {}
-        self._histograms: Dict[str, metrics.Histogram] = {}
+        self._counters: dict[str, metrics.Counter] = {}
+        self._gauges: dict[str, metrics.UpDownCounter] = {}
+        self._histograms: dict[str, metrics.Histogram] = {}
         self.logger = logger.bind(component="otel_metrics")
 
     def _build_meter(self, config: ObservabilityConfig) -> metrics.Meter:
@@ -114,7 +112,7 @@ class OTelMetricsCollector(MetricsCollector):
         self,
         name: str,
         value: float = 1.0,
-        tags: Optional[Dict[str, str]] = None,
+        tags: dict[str, str] | None = None,
     ) -> None:
         """Record a counter metric."""
         try:
@@ -126,7 +124,7 @@ class OTelMetricsCollector(MetricsCollector):
         self,
         name: str,
         value: float,
-        tags: Optional[Dict[str, str]] = None,
+        tags: dict[str, str] | None = None,
     ) -> None:
         """Record a gauge metric."""
         try:
@@ -138,7 +136,7 @@ class OTelMetricsCollector(MetricsCollector):
         self,
         name: str,
         value: float,
-        tags: Optional[Dict[str, str]] = None,
+        tags: dict[str, str] | None = None,
     ) -> None:
         """Record a histogram metric."""
         try:
@@ -150,7 +148,7 @@ class OTelMetricsCollector(MetricsCollector):
         self,
         name: str,
         latency_ms: float,
-        tags: Optional[Dict[str, str]] = None,
+        tags: dict[str, str] | None = None,
     ) -> None:
         """Record a latency metric (histogram in ms)."""
         try:
@@ -164,7 +162,7 @@ class OTelMetricsCollector(MetricsCollector):
         self,
         name: str,
         accuracy: float,
-        tags: Optional[Dict[str, str]] = None,
+        tags: dict[str, str] | None = None,
     ) -> None:
         """Record an accuracy metric (histogram in [0,1])."""
         if not 0.0 <= accuracy <= 1.0:

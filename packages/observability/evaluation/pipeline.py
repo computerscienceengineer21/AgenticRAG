@@ -12,7 +12,6 @@ Supports:
 from __future__ import annotations
 
 import asyncio
-from typing import List, Optional
 
 import structlog
 
@@ -47,7 +46,7 @@ class EvaluationPipeline:
 
     def __init__(
         self,
-        evaluators: List[BaseEvaluator],
+        evaluators: list[BaseEvaluator],
         concurrency: int = 4,
         fail_fast: bool = False,
     ) -> None:
@@ -65,7 +64,7 @@ class EvaluationPipeline:
     async def run(
         self,
         dataset: EvaluationDataset,
-        evaluator_names: Optional[List[str]] = None,
+        evaluator_names: list[str] | None = None,
     ) -> EvaluationReport:
         """
         Run all evaluators over the dataset.
@@ -88,7 +87,7 @@ class EvaluationPipeline:
             num_evaluators=len(evaluators),
         )
 
-        all_results: List[EvaluationResult] = []
+        all_results: list[EvaluationResult] = []
         failed_evaluations = 0
 
         for evaluator in evaluators:
@@ -135,8 +134,8 @@ class EvaluationPipeline:
     async def _run_evaluator_concurrent(
         self,
         evaluator: BaseEvaluator,
-        samples: List[EvaluationSample],
-    ) -> List[EvaluationResult]:
+        samples: list[EvaluationSample],
+    ) -> list[EvaluationResult]:
         """Run evaluator over samples with bounded concurrency."""
         semaphore = asyncio.Semaphore(self._concurrency)
 

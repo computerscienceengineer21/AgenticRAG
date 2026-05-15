@@ -13,12 +13,18 @@ The base class provides the interface contract.
 
 from __future__ import annotations
 
+import json
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional
-from uuid import UUID
+from typing import Any
 
 import structlog
 
+from packages.observability.evaluation.prompts import (
+    ANSWER_RELEVANCE_PROMPT,
+    FAITHFULNESS_PROMPT,
+    HALLUCINATION_PROMPT,
+    RETRIEVAL_RELEVANCE_PROMPT,
+)
 from packages.observability.evaluation.schemas import EvaluationResult, EvaluationSample
 
 logger = structlog.get_logger(__name__)
@@ -47,10 +53,39 @@ class BaseEvaluator(ABC):
         """
         raise NotImplementedError
 
+    async def _call_llm_json(self, prompt: str, llm_client: Any) -> dict[str, Any]:
+        """ Helper to call LLM and parse JSON response. """
+        if llm_client is None:
+            raise ValueError("LLM client is required for LLM-as-judge evaluators.")
+
+        try:
+            # Assume llm_client has a .complete or similar method
+            if hasattr(llm_client, "complete"):
+                response = await llm_client.complete(prompt=prompt)
+                content = getattr(response, "content", str(response))
+            elif hasattr(llm_client, "execute"):
+                # Strategy-like interface
+                response = await llm_client.execute(prompt)
+                content = getattr(response, "data", str(response))
+            else:
+                # Fallback for other potential clients
+                content = await llm_client(prompt)
+
+            # Extract JSON from response
+            start = str(content).find("{")
+            end = str(content).rfind("}") + 1
+            if start != -1 and end != -1:
+                return json.loads(content[start:end])
+
+            return json.loads(content)
+        except Exception as exc:
+            logger.error("llm_eval_call_failed", error=str(exc))
+            raise
+
     async def evaluate_batch(
         self,
-        samples: List[EvaluationSample],
-    ) -> List[EvaluationResult]:
+        samples: list[EvaluationSample],
+    ) -> list[EvaluationResult]:
         """
         Evaluate a batch of samples.
 
@@ -98,24 +133,20 @@ class RetrievalRelevanceEvaluator(BaseEvaluator):
       - 1.0: All retrieved chunks are highly relevant
       - 0.5: Some chunks are relevant
       - 0.0: No chunks are relevant
-
-    TODO: Implement LLM-as-judge scoring.
     """
 
     name = "retrieval_relevance"
 
     def __init__(
         self,
-        llm_client: Optional[Any] = None,
+        llm_client: Any | None = None,
         threshold: float = 0.5,
     ) -> None:
         self._llm = llm_client
         self._threshold = threshold
 
     async def evaluate(self, sample: EvaluationSample) -> EvaluationResult:
-        """Evaluate retrieval relevance."""
-        # TODO: Implement LLM-as-judge scoring
-        # For now: heuristic based on whether chunks are non-empty
+        """Evaluate retrieval relevance using LLM-as-judge."""
         if not sample.retrieved_chunks:
             return EvaluationResult(
                 sample_id=sample.sample_id,
@@ -125,15 +156,45 @@ class RetrievalRelevanceEvaluator(BaseEvaluator):
                 explanation="No chunks retrieved.",
             )
 
-        # Placeholder: assume all retrieved chunks are relevant
-        score = 1.0
-        return EvaluationResult(
-            sample_id=sample.sample_id,
-            evaluator_name=self.name,
-            score=score,
-            passed=score >= self._threshold,
-            explanation=f"Retrieved {len(sample.retrieved_chunks)} chunks.",
+        if self._llm is None:
+            # Fallback to heuristic
+            score = 1.0
+            return EvaluationResult(
+                sample_id=sample.sample_id,
+                evaluator_name=self.name,
+                score=score,
+                passed=score >= self._threshold,
+                explanation="Heuristic: chunks present (no LLM client provided).",
+            )
+
+        context_text = "\n\n".join([
+            f"Chunk {i}:\n{c.get('content', '')}"
+            for i, c in enumerate(sample.retrieved_chunks[:10])
+        ])
+
+        prompt = RETRIEVAL_RELEVANCE_PROMPT.format(
+            query=sample.query,
+            context=context_text
         )
+
+        try:
+            res = await self._call_llm_json(prompt, self._llm)
+            score = float(res.get("overall_relevance_score", 0.0))
+            return EvaluationResult(
+                sample_id=sample.sample_id,
+                evaluator_name=self.name,
+                score=score,
+                passed=score >= self._threshold,
+                explanation=res.get("explanation", ""),
+            )
+        except Exception as exc:
+            return EvaluationResult(
+                sample_id=sample.sample_id,
+                evaluator_name=self.name,
+                score=0.0,
+                passed=False,
+                explanation=f"LLM Evaluation failed: {exc}",
+            )
 
 
 class HallucinationEvaluator(BaseEvaluator):
@@ -142,31 +203,20 @@ class HallucinationEvaluator(BaseEvaluator):
 
     Checks whether claims in the response are grounded in the
     retrieved context.
-
-    Scoring:
-      - 1.0: Response is fully grounded (no hallucination)
-      - 0.0: Response contains significant hallucination
-
-    TODO: Implement LLM-as-judge scoring.
     """
 
     name = "hallucination"
 
     def __init__(
         self,
-        llm_client: Optional[Any] = None,
+        llm_client: Any | None = None,
         threshold: float = 0.7,
     ) -> None:
         self._llm = llm_client
         self._threshold = threshold
 
     async def evaluate(self, sample: EvaluationSample) -> EvaluationResult:
-        """Evaluate hallucination."""
-        # TODO: Implement LLM-as-judge hallucination detection
-        # - Extract claims from response
-        # - Check each claim against context
-        # - Score based on grounded claim ratio
-
+        """Evaluate hallucination using LLM-as-judge."""
         if not sample.response:
             return EvaluationResult(
                 sample_id=sample.sample_id,
@@ -185,100 +235,152 @@ class HallucinationEvaluator(BaseEvaluator):
                 explanation="No context available for grounding check.",
             )
 
-        # Placeholder score
-        score = 1.0
-        return EvaluationResult(
-            sample_id=sample.sample_id,
-            evaluator_name=self.name,
-            score=score,
-            passed=score >= self._threshold,
-            explanation="Hallucination evaluation placeholder.",
+        if self._llm is None:
+            return EvaluationResult(
+                sample_id=sample.sample_id,
+                evaluator_name=self.name,
+                score=1.0,
+                passed=True,
+                explanation="Placeholder: LLM client missing.",
+            )
+
+        prompt = HALLUCINATION_PROMPT.format(
+            context=sample.context_used,
+            response=sample.response
         )
+
+        try:
+            res = await self._call_llm_json(prompt, self._llm)
+            score = float(res.get("groundedness_score", 0.0))
+            return EvaluationResult(
+                sample_id=sample.sample_id,
+                evaluator_name=self.name,
+                score=score,
+                passed=score >= self._threshold,
+                explanation=res.get("explanation", ""),
+            )
+        except Exception as exc:
+            return EvaluationResult(
+                sample_id=sample.sample_id,
+                evaluator_name=self.name,
+                score=0.0,
+                passed=False,
+                explanation=f"LLM Evaluation failed: {exc}",
+            )
 
 
 class FaithfulnessEvaluator(BaseEvaluator):
     """
     Evaluates whether the response is faithful to the retrieved context.
-
-    Similar to hallucination but focuses on factual consistency.
-
-    TODO: Implement LLM-as-judge scoring.
     """
 
     name = "faithfulness"
 
     def __init__(
         self,
-        llm_client: Optional[Any] = None,
+        llm_client: Any | None = None,
         threshold: float = 0.7,
     ) -> None:
         self._llm = llm_client
         self._threshold = threshold
 
     async def evaluate(self, sample: EvaluationSample) -> EvaluationResult:
-        """Evaluate faithfulness."""
-        # TODO: Implement faithfulness scoring
-        score = 1.0
-        return EvaluationResult(
-            sample_id=sample.sample_id,
-            evaluator_name=self.name,
-            score=score,
-            passed=score >= self._threshold,
-            explanation="Faithfulness evaluation placeholder.",
+        """Evaluate faithfulness using LLM-as-judge."""
+        if self._llm is None:
+            return EvaluationResult(
+                sample_id=sample.sample_id,
+                evaluator_name=self.name,
+                score=1.0,
+                passed=True,
+                explanation="Placeholder: LLM client missing.",
+            )
+
+        prompt = FAITHFULNESS_PROMPT.format(
+            context=sample.context_used,
+            response=sample.response
         )
+
+        try:
+            res = await self._call_llm_json(prompt, self._llm)
+            score = float(res.get("faithfulness_score", 0.0))
+            return EvaluationResult(
+                sample_id=sample.sample_id,
+                evaluator_name=self.name,
+                score=score,
+                passed=score >= self._threshold,
+                explanation=res.get("explanation", ""),
+            )
+        except Exception as exc:
+            return EvaluationResult(
+                sample_id=sample.sample_id,
+                evaluator_name=self.name,
+                score=0.0,
+                passed=False,
+                explanation=f"LLM Evaluation failed: {exc}",
+            )
 
 
 class AnswerRelevanceEvaluator(BaseEvaluator):
     """
     Evaluates whether the response answers the original query.
-
-    Scoring:
-      - 1.0: Response directly and completely answers the query
-      - 0.0: Response is off-topic or incomplete
-
-    TODO: Implement LLM-as-judge scoring.
     """
 
     name = "answer_relevance"
 
     def __init__(
         self,
-        llm_client: Optional[Any] = None,
+        llm_client: Any | None = None,
         threshold: float = 0.6,
     ) -> None:
         self._llm = llm_client
         self._threshold = threshold
 
     async def evaluate(self, sample: EvaluationSample) -> EvaluationResult:
-        """Evaluate answer relevance."""
-        # TODO: Implement answer relevance scoring
-        score = 1.0
-        return EvaluationResult(
-            sample_id=sample.sample_id,
-            evaluator_name=self.name,
-            score=score,
-            passed=score >= self._threshold,
-            explanation="Answer relevance evaluation placeholder.",
+        """Evaluate answer relevance using LLM-as-judge."""
+        if self._llm is None:
+            return EvaluationResult(
+                sample_id=sample.sample_id,
+                evaluator_name=self.name,
+                score=1.0,
+                passed=True,
+                explanation="Placeholder: LLM client missing.",
+            )
+
+        prompt = ANSWER_RELEVANCE_PROMPT.format(
+            query=sample.query,
+            response=sample.response
         )
+
+        try:
+            res = await self._call_llm_json(prompt, self._llm)
+            score = float(res.get("answer_relevance_score", 0.0))
+            return EvaluationResult(
+                sample_id=sample.sample_id,
+                evaluator_name=self.name,
+                score=score,
+                passed=score >= self._threshold,
+                explanation=res.get("explanation", ""),
+            )
+        except Exception as exc:
+            return EvaluationResult(
+                sample_id=sample.sample_id,
+                evaluator_name=self.name,
+                score=0.0,
+                passed=False,
+                explanation=f"LLM Evaluation failed: {exc}",
+            )
 
 
 class QueryRewriteQualityEvaluator(BaseEvaluator):
     """
     Evaluates the quality of query rewrites from QueryTransformAgent.
-
-    Checks:
-      - Semantic equivalence to original query
-      - Diversity of rewrites
-      - Retrieval-friendliness
-
-    TODO: Implement LLM-as-judge scoring.
     """
 
     name = "query_rewrite_quality"
 
     def __init__(
         self,
-        llm_client: Optional[Any] = None,
+        llm_client: Any | None = None,
         threshold: float = 0.6,
     ) -> None:
         self._llm = llm_client

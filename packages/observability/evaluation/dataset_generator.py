@@ -17,10 +17,9 @@ from __future__ import annotations
 import asyncio
 import json
 import random
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
-from uuid import UUID
+from typing import Any
 
 import structlog
 
@@ -70,7 +69,7 @@ class DatasetGenerator:
         self._storage_path = Path(storage_path)
         self._sample_rate = sample_rate
         self._max_buffer_size = max_buffer_size
-        self._buffer: List[EvaluationSample] = []
+        self._buffer: list[EvaluationSample] = []
         self._lock = asyncio.Lock()
         self.logger = logger.bind(component="dataset_generator")
 
@@ -78,19 +77,19 @@ class DatasetGenerator:
         self,
         query: str,
         response: str,
-        retrieved_chunks: Optional[List[Dict[str, Any]]] = None,
-        reranked_chunks: Optional[List[Dict[str, Any]]] = None,
-        retrieval_scores: Optional[List[float]] = None,
-        rerank_scores: Optional[List[float]] = None,
-        rewritten_queries: Optional[List[str]] = None,
+        retrieved_chunks: list[dict[str, Any]] | None = None,
+        reranked_chunks: list[dict[str, Any]] | None = None,
+        retrieval_scores: list[float] | None = None,
+        rerank_scores: list[float] | None = None,
+        rewritten_queries: list[str] | None = None,
         context_used: str = "",
         prompt_used: str = "",
-        citations: Optional[List[str]] = None,
-        ground_truth_answer: Optional[str] = None,
-        trace_id: Optional[str] = None,
-        request_id: Optional[str] = None,
-        metadata: Optional[Dict[str, Any]] = None,
-    ) -> Optional[EvaluationSample]:
+        citations: list[str] | None = None,
+        ground_truth_answer: str | None = None,
+        trace_id: str | None = None,
+        request_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> EvaluationSample | None:
         """
         Record a RAG pipeline execution as a potential evaluation sample.
 
@@ -147,7 +146,7 @@ class DatasetGenerator:
             # Auto-flush when buffer is full
             if len(self._buffer) >= self._max_buffer_size:
                 await self._flush_internal(
-                    f"auto_{datetime.now(tz=timezone.utc).strftime('%Y%m%d_%H%M%S')}"
+                    f"auto_{datetime.now(tz=UTC).strftime('%Y%m%d_%H%M%S')}"
                 )
 
         return sample
@@ -170,7 +169,7 @@ class DatasetGenerator:
         dataset = EvaluationDataset(
             name=dataset_name,
             description=f"Auto-generated from production traces at "
-                        f"{datetime.now(tz=timezone.utc).isoformat()}",
+                        f"{datetime.now(tz=UTC).isoformat()}",
             samples=list(self._buffer),
         )
 
@@ -213,7 +212,7 @@ class DatasetGenerator:
         if not file_path.exists():
             raise FileNotFoundError(f"Dataset file not found: {file_path}")
 
-        samples: List[EvaluationSample] = []
+        samples: list[EvaluationSample] = []
         with open(file_path, encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
@@ -236,7 +235,7 @@ class DatasetGenerator:
         """Return current buffer size."""
         return len(self._buffer)
 
-    def list_datasets(self) -> List[str]:
+    def list_datasets(self) -> list[str]:
         """List all persisted dataset names."""
         if not self._storage_path.exists():
             return []

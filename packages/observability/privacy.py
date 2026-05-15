@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from typing import Any, Dict, Optional
+from typing import Any
 
 import structlog
 
@@ -79,7 +79,7 @@ class Redactor:
 
         return self._truncate(value)
 
-    def redact_dict(self, data: Dict[str, Any]) -> Dict[str, Any]:
+    def redact_dict(self, data: dict[str, Any]) -> dict[str, Any]:
         """
         Apply redaction to all values in a dict.
 

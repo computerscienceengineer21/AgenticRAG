@@ -12,9 +12,8 @@ Supports:
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Dict, List, Optional
 from uuid import UUID
 
 import structlog
@@ -62,8 +61,8 @@ class ExperimentTracker:
 
     def __init__(self, storage_path: str = "./data/experiments") -> None:
         self._storage_path = Path(storage_path)
-        self._experiments: Dict[UUID, Experiment] = {}
-        self._runs: Dict[UUID, ExperimentRun] = {}
+        self._experiments: dict[UUID, Experiment] = {}
+        self._runs: dict[UUID, ExperimentRun] = {}
         self.logger = logger.bind(component="experiment_tracker")
 
     def create_experiment(
@@ -71,7 +70,7 @@ class ExperimentTracker:
         name: str,
         description: str = "",
         hypothesis: str = "",
-        tags: Optional[Dict[str, str]] = None,
+        tags: dict[str, str] | None = None,
     ) -> Experiment:
         """
         Create a new experiment.
@@ -99,9 +98,9 @@ class ExperimentTracker:
         self,
         experiment_id: UUID,
         name: str,
-        component_versions: Optional[ComponentVersions] = None,
-        dataset_name: Optional[str] = None,
-        tags: Optional[Dict[str, str]] = None,
+        component_versions: ComponentVersions | None = None,
+        dataset_name: str | None = None,
+        tags: dict[str, str] | None = None,
         notes: str = "",
     ) -> ExperimentRun:
         """
@@ -160,7 +159,7 @@ class ExperimentTracker:
         run.metrics = dict(report.mean_scores)
         run.pass_rates = dict(report.pass_rates)
         run.num_samples = report.total_samples
-        run.completed_at = datetime.now(tz=timezone.utc)
+        run.completed_at = datetime.now(tz=UTC)
         run.status = "completed"
 
         self.logger.info(
@@ -176,7 +175,7 @@ class ExperimentTracker:
         run = self._get_run(run_id)
         run.status = "failed"
         run.notes = f"Failed: {error}"
-        run.completed_at = datetime.now(tz=timezone.utc)
+        run.completed_at = datetime.now(tz=UTC)
         self.logger.error("run_failed", run_id=str(run_id), error=error)
         return run
 
@@ -203,9 +202,9 @@ class ExperimentTracker:
         baseline = self._get_run(baseline_run_id)
         candidate = self._get_run(candidate_run_id)
 
-        deltas: Dict[str, float] = {}
-        regressions: List[str] = []
-        improvements: List[str] = []
+        deltas: dict[str, float] = {}
+        regressions: list[str] = []
+        improvements: list[str] = []
 
         all_metrics = set(baseline.metrics) | set(candidate.metrics)
         for metric in all_metrics:
@@ -277,7 +276,7 @@ class ExperimentTracker:
         self.logger.info("experiment_loaded", name=exp.name)
         return exp
 
-    def list_experiments(self) -> List[Experiment]:
+    def list_experiments(self) -> list[Experiment]:
         """Return all tracked experiments."""
         return list(self._experiments.values())
 

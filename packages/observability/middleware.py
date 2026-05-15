@@ -15,12 +15,11 @@ Design:
 from __future__ import annotations
 
 import time
-from typing import Callable, Optional
+from collections.abc import Callable
 
 import structlog
 from fastapi import FastAPI, Request, Response
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
-from opentelemetry.propagate import extract
 from opentelemetry.trace import SpanKind
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.types import ASGIApp
@@ -74,6 +73,7 @@ class RequestTracingMiddleware(BaseHTTPMiddleware):
 
         # Extract incoming trace context (W3C traceparent)
         from opentelemetry import context as otel_context
+
         from packages.observability.tracing.context import extract_context_from_headers
 
         incoming_ctx = extract_context_from_headers(dict(request.headers))
@@ -125,7 +125,7 @@ class RequestTracingMiddleware(BaseHTTPMiddleware):
 def instrument_fastapi(
     app: FastAPI,
     obs_manager: ObservabilityManager,
-    excluded_urls: Optional[str] = None,
+    excluded_urls: str | None = None,
 ) -> None:
     """
     Apply all observability instrumentation to a FastAPI app.

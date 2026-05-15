@@ -22,17 +22,22 @@ Public surface:
     SpanAttributes         — canonical attribute key constants
 """
 
-from packages.observability.config import ObservabilityConfig, load_observability_config
-from packages.observability.manager import ObservabilityManager, setup_observability
 from packages.observability.attributes import SpanAttributes
+from packages.observability.config import ObservabilityConfig, load_observability_config
 from packages.observability.decorators import (
     trace_agent,
-    trace_tool,
     trace_llm,
-    trace_retrieval,
-    trace_reranker,
     trace_pipeline,
+    trace_reranker,
+    trace_retrieval,
+    trace_tool,
 )
+from packages.observability.manager import ObservabilityManager, setup_observability
+from packages.observability.tracing.span_builder import SpanBuilder, start_span
+from packages.observability.evaluation import DatasetGenerator, EvaluationPipeline
+from packages.observability.experiments import ExperimentTracker
+from packages.observability.logging_setup import setup_logging
+from packages.observability.instrumentation import instrument_agents
 
 __all__ = [
     "ObservabilityConfig",
@@ -46,4 +51,11 @@ __all__ = [
     "trace_retrieval",
     "trace_reranker",
     "trace_pipeline",
+    "SpanBuilder",
+    "start_span",
+    "DatasetGenerator",
+    "EvaluationPipeline",
+    "ExperimentTracker",
+    "setup_logging",
+    "instrument_agents",
 ]

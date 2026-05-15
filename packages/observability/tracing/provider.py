@@ -18,10 +18,8 @@ Design:
 from __future__ import annotations
 
 import structlog
-from typing import Optional
-
 from opentelemetry import trace
-from opentelemetry.sdk.resources import Resource, SERVICE_NAME, SERVICE_VERSION
+from opentelemetry.sdk.resources import SERVICE_NAME, SERVICE_VERSION, Resource
 from opentelemetry.sdk.trace import TracerProvider as SdkTracerProvider
 from opentelemetry.sdk.trace.export import (
     BatchSpanProcessor,
@@ -29,8 +27,8 @@ from opentelemetry.sdk.trace.export import (
     SimpleSpanProcessor,
 )
 from opentelemetry.sdk.trace.sampling import (
-    ALWAYS_ON,
     ALWAYS_OFF,
+    ALWAYS_ON,
     ParentBased,
     TraceIdRatioBased,
 )
@@ -44,7 +42,7 @@ from packages.observability.config import (
 logger = structlog.get_logger(__name__)
 
 # Module-level reference so we can shut down cleanly
-_provider: Optional[SdkTracerProvider] = None
+_provider: SdkTracerProvider | None = None
 
 
 class TracerProvider:

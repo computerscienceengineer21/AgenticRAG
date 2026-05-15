@@ -13,21 +13,20 @@ Load order:
 from __future__ import annotations
 
 import os
-from enum import Enum
+from enum import StrEnum
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
-
 
 # ---------------------------------------------------------------------------
 # Enumerations
 # ---------------------------------------------------------------------------
 
 
-class TracingLevel(str, Enum):
+class TracingLevel(StrEnum):
     """Granularity of span creation."""
 
     OFF = "off"
@@ -36,21 +35,21 @@ class TracingLevel(str, Enum):
     VERBOSE = "verbose"       # All spans including internal helpers
 
 
-class SamplingStrategy(str, Enum):
+class SamplingStrategy(StrEnum):
     ALWAYS_ON = "always_on"
     ALWAYS_OFF = "always_off"
     RATIO = "ratio"
     PARENT_BASED = "parent_based"
 
 
-class RedactionPolicy(str, Enum):
+class RedactionPolicy(StrEnum):
     NONE = "none"       # Log everything (dev only)
     MASK = "mask"       # Replace with [REDACTED]
     HASH = "hash"       # Replace with SHA-256 hash
     DROP = "drop"       # Omit the field entirely
 
 
-class ExporterProtocol(str, Enum):
+class ExporterProtocol(StrEnum):
     GRPC = "grpc"
     HTTP = "http"
 
@@ -142,12 +141,15 @@ class PrivacyConfig(BaseModel):
     redaction_policy: RedactionPolicy = RedactionPolicy.MASK
 
     # Field names that should always be redacted (case-insensitive substring match)
-    sensitive_fields: List[str] = Field(
+    sensitive_fields: list[str] = Field(
         default=[
             "api_key", "password", "token", "secret", "authorization",
             "email", "phone", "ssn", "credit_card", "bearer",
         ]
     )
+
+    # Whether to enable regex-based PII detection in string values
+    pii_patterns_enabled: bool = True
 
     # Whether to log raw user queries (may contain PII)
     log_user_queries: bool = True
@@ -218,7 +220,7 @@ class ObservabilityConfig(BaseModel):
     )
 
 
-def load_observability_config(path: Optional[str] = None) -> ObservabilityConfig:
+def load_observability_config(path: str | None = None) -> ObservabilityConfig:
     """
     Load ObservabilityConfig from a YAML file.
 
@@ -240,7 +242,7 @@ def load_observability_config(path: Optional[str] = None) -> ObservabilityConfig
     config_path = Path(path)
     if config_path.exists():
         with open(config_path) as f:
-            data: Dict[str, Any] = yaml.safe_load(f) or {}
+            data: dict[str, Any] = yaml.safe_load(f) or {}
         return ObservabilityConfig(**data)
 
     return ObservabilityConfig()

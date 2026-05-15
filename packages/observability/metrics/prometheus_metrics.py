@@ -7,8 +7,6 @@ Can be used alongside OTelMetricsCollector or as a standalone backend.
 
 from __future__ import annotations
 
-from typing import Dict, Optional
-
 import structlog
 
 from packages.core.metrics import MetricsCollector
@@ -29,9 +27,9 @@ class PrometheusMetricsCollector(MetricsCollector):
             namespace: Prometheus metric namespace prefix.
         """
         self._namespace = namespace
-        self._counters: Dict[str, object] = {}
-        self._gauges: Dict[str, object] = {}
-        self._histograms: Dict[str, object] = {}
+        self._counters: dict[str, object] = {}
+        self._gauges: dict[str, object] = {}
+        self._histograms: dict[str, object] = {}
         self.logger = logger.bind(component="prometheus_metrics")
         self._prometheus_available = self._check_prometheus()
 
@@ -79,7 +77,7 @@ class PrometheusMetricsCollector(MetricsCollector):
         self,
         name: str,
         value: float = 1.0,
-        tags: Optional[Dict[str, str]] = None,
+        tags: dict[str, str] | None = None,
     ) -> None:
         try:
             counter = self._get_counter(name)
@@ -92,7 +90,7 @@ class PrometheusMetricsCollector(MetricsCollector):
         self,
         name: str,
         value: float,
-        tags: Optional[Dict[str, str]] = None,
+        tags: dict[str, str] | None = None,
     ) -> None:
         try:
             gauge = self._get_gauge(name)
@@ -105,7 +103,7 @@ class PrometheusMetricsCollector(MetricsCollector):
         self,
         name: str,
         value: float,
-        tags: Optional[Dict[str, str]] = None,
+        tags: dict[str, str] | None = None,
     ) -> None:
         try:
             hist = self._get_histogram(name)
@@ -118,7 +116,7 @@ class PrometheusMetricsCollector(MetricsCollector):
         self,
         name: str,
         latency_ms: float,
-        tags: Optional[Dict[str, str]] = None,
+        tags: dict[str, str] | None = None,
     ) -> None:
         await self.record_histogram(name, latency_ms, tags)
 
@@ -126,7 +124,7 @@ class PrometheusMetricsCollector(MetricsCollector):
         self,
         name: str,
         accuracy: float,
-        tags: Optional[Dict[str, str]] = None,
+        tags: dict[str, str] | None = None,
     ) -> None:
         if not 0.0 <= accuracy <= 1.0:
             raise ValueError("Accuracy must be between 0.0 and 1.0")
