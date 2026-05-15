@@ -1,0 +1,95 @@
+# ============================================================
+# Observability Configuration — Arize Phoenix + OTel
+# ============================================================
+# All observability behaviour is controlled here.
+# No tracing logic lives in source code.
+# ============================================================
+
+service_name: agentic-rag
+service_version: "0.1.0"
+environment: development   # development | staging | production
+
+# ---- Arize Phoenix connection ----------------------------------------
+phoenix:
+  enabled: true
+  collector_endpoint: "http://localhost:6006"
+  project_name: agentic-rag
+  # OTLP gRPC endpoint (Phoenix default: 4317)
+  otlp_grpc_endpoint: "http://localhost:4317"
+  # OTLP HTTP endpoint (Phoenix default: 4318)
+  otlp_http_endpoint: "http://localhost:4318"
+  exporter_protocol: grpc   # grpc | http
+  timeout_seconds: 10.0
+  max_export_batch_size: 512
+  export_interval_ms: 5000
+  insecure: true            # set false in production (TLS)
+
+# ---- Distributed tracing ---------------------------------------------
+tracing:
+  enabled: true
+  level: standard           # off | minimal | standard | verbose
+  sampling_strategy: always_on  # always_on | always_off | ratio | parent_based
+  sampling_ratio: 1.0
+
+  # Pipeline stages to instrument
+  instrument_agents: true
+  instrument_tools: true
+  instrument_llm_calls: true
+  instrument_retrieval: true
+  instrument_reranking: true
+  instrument_ingestion: true
+  instrument_generation: true
+  instrument_evaluation: true
+  instrument_orchestrator: true
+  instrument_fastapi: true
+
+  # Payload capture
+  capture_inputs: true
+  capture_outputs: true
+  capture_prompts: true
+  capture_retrieved_chunks: true
+  max_payload_chars: 4096   # 0 = no limit
+
+# ---- Metrics ---------------------------------------------------------
+metrics:
+  enabled: true
+  export_interval_seconds: 60.0
+  prometheus_port: 9090
+  expose_prometheus: true
+
+# ---- Privacy & redaction ---------------------------------------------
+privacy:
+  redaction_policy: mask    # none | mask | hash | drop
+  sensitive_fields:
+    - api_key
+    - password
+    - token
+    - secret
+    - authorization
+    - email
+    - phone
+    - ssn
+    - credit_card
+    - bearer
+  pii_patterns_enabled: true
+  log_user_queries: true
+  log_llm_responses: true
+  max_string_length: 2000
+
+# ---- Evaluation framework --------------------------------------------
+evaluation:
+  enabled: true
+  auto_evaluate_retrieval_relevance: false
+  auto_evaluate_hallucination: false
+  auto_evaluate_faithfulness: false
+  batch_size: 50
+  evaluation_concurrency: 4
+  auto_generate_datasets: false
+  dataset_sample_rate: 0.1
+  dataset_storage_path: ./data/evaluation_datasets
+
+# ---- Experiment tracking ---------------------------------------------
+experiment:
+  enabled: true
+  storage_path: ./data/experiments
+  auto_tag_versions: true

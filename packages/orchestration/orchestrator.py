@@ -7,6 +7,8 @@ from uuid import UUID
 from packages.core.agents.base import BaseAgent
 from packages.core.context import ExecutionContext
 from packages.core.metrics import MetricsCollector
+from packages.observability.attributes import SpanAttributes
+from packages.observability.decorators import trace_pipeline
 from packages.orchestration.decision_engine import DecisionEngine
 from packages.orchestration.execution_plan import ExecutionPlan
 from packages.orchestration.planner import PlannerAgent
@@ -83,6 +85,7 @@ class GlobalOrchestrator:
         """
         return self._agents.get(name)
 
+    @trace_pipeline(name="query_pipeline")
     async def execute_query(
         self,
         query: Query,
@@ -134,6 +137,7 @@ class GlobalOrchestrator:
             self.logger.error("query_execution_failed", query_id=query.id, error=str(e))
             raise
 
+    @trace_pipeline(name="ingestion_pipeline")
     async def execute_ingestion(
         self,
         documents: List[Any],
