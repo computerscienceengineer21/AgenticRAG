@@ -69,6 +69,57 @@ def _partition_unstructured(path: str, strategy: str = "auto", **extra: Any) -> 
     return "\n\n".join(str(el) for el in elements if str(el).strip())
 
 
+def _unstructured_pdf_extras_missing(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return "partition_pdf" in msg or "unstructured[pdf]" in msg
+
+
+def _fallback_pdf_text(path: str) -> str:
+    md = _marker_pdf_to_text(path)
+    if md:
+        return md
+    return _pypdf_fast_text(path)
+
+
+def _partition_with_pdf_fallback(
+    path: str,
+    strategy: str = "auto",
+    **extra: Any,
+) -> Tuple[str, Dict[str, Any]]:
+    """
+    Run unstructured partition; for PDFs without ``unstructured[pdf]`` extras, fall back to
+    marker / ``pypdf`` so parsing still succeeds on a stock install.
+    """
+    ext = Path(path).suffix.lower()
+    attempts = [strategy]
+    if strategy in ("fast", "hi_res"):
+        attempts.append("auto")
+    last_exc: Optional[BaseException] = None
+    for strat in attempts:
+        try:
+            text = _partition_unstructured(path, strategy=strat, **extra)
+            return text, {"library": "unstructured", "partition": strat}
+        except (TypeError, ValueError) as e:
+            last_exc = e
+            if ext == ".pdf" and _unstructured_pdf_extras_missing(e):
+                break
+        except Exception as e:
+            last_exc = e
+            if ext == ".pdf" and _unstructured_pdf_extras_missing(e):
+                break
+            raise
+    if ext == ".pdf":
+        text = _fallback_pdf_text(path)
+        return text, {
+            "library": "pypdf",
+            "partition": strategy,
+            "fallback": "unstructured_pdf_extras_missing",
+        }
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError(f"unstructured partition failed for {path}")
+
+
 def _tika_extract(path: str, server_endpoint: Optional[str] = None) -> str:
     from tika import parser
 
@@ -157,16 +208,15 @@ class UnstructuredFastParser(ParserStrategy):
         path = _as_path(input_data)
 
         def _load() -> List[Document]:
-            try:
-                text = _partition_unstructured(path, strategy="fast", **self.config.get("partition_kwargs", {}))
-            except (TypeError, ValueError):
-                text = _partition_unstructured(path, strategy="auto")
+            text, meta = _partition_with_pdf_fallback(
+                path, "fast", **self.config.get("partition_kwargs", {})
+            )
             return [
                 _to_document(
                     source=path,
                     text=text,
                     parser_strategy=self.name,
-                    extra_metadata={"library": "unstructured", "partition": "fast"},
+                    extra_metadata=meta,
                 )
             ]
 
@@ -183,13 +233,15 @@ class UnstructuredParser(ParserStrategy):
         path = _as_path(input_data)
 
         def _load() -> List[Document]:
-            text = _partition_unstructured(path, strategy="auto", **self.config.get("partition_kwargs", {}))
+            text, meta = _partition_with_pdf_fallback(
+                path, "auto", **self.config.get("partition_kwargs", {})
+            )
             return [
                 _to_document(
                     source=path,
                     text=text,
                     parser_strategy=self.name,
-                    extra_metadata={"library": "unstructured", "partition": "auto"},
+                    extra_metadata=meta,
                 )
             ]
 
@@ -206,18 +258,15 @@ class UnstructuredHiResParser(ParserStrategy):
         path = _as_path(input_data)
 
         def _load() -> List[Document]:
-            try:
-                text = _partition_unstructured(path, strategy="hi_res", **self.config.get("partition_kwargs", {}))
-                part = "hi_res"
-            except (TypeError, ValueError):
-                text = _partition_unstructured(path, strategy="auto")
-                part = "auto_fallback"
+            text, meta = _partition_with_pdf_fallback(
+                path, "hi_res", **self.config.get("partition_kwargs", {})
+            )
             return [
                 _to_document(
                     source=path,
                     text=text,
                     parser_strategy=self.name,
-                    extra_metadata={"library": "unstructured", "partition": part},
+                    extra_metadata=meta,
                 )
             ]
 
@@ -236,14 +285,17 @@ class PdfPlumberParser(ParserStrategy):
         def _load() -> List[Document]:
             body, tables = _pdfplumber_tables_and_text(path)
             if not body.strip() and not tables.strip():
-                text = _partition_unstructured(path, strategy="hi_res", pdf_infer_table_structure=True)
+                text, meta = _partition_with_pdf_fallback(
+                    path, "hi_res", pdf_infer_table_structure=True
+                )
+                meta = {**meta, "fallback": "pdfplumber_missing_or_empty"}
                 return [
                     _to_document(
                         source=path,
                         text=text,
                         parser_strategy=self.name,
                         output_format="text",
-                        extra_metadata={"library": "unstructured", "fallback": "pdfplumber_missing_or_empty"},
+                        extra_metadata=meta,
                     )
                 ]
             text = body.strip()
@@ -290,12 +342,8 @@ class MarkerTxtParser(ParserStrategy):
                     text = _pypdf_fast_text(path)
                     lib = "pypdf_marker_fallback"
             elif ext in (".doc", ".docx"):
-                try:
-                    text = _partition_unstructured(path, strategy="fast")
-                    lib = "unstructured_fast_docx_marker_branch"
-                except (TypeError, ValueError):
-                    text = _partition_unstructured(path, strategy="auto")
-                    lib = "unstructured_auto_docx_marker_branch"
+                text, doc_meta = _partition_with_pdf_fallback(path, "fast")
+                lib = str(doc_meta.get("library", "unstructured"))
             else:
                 text = Path(path).read_text(encoding=str(self.config.get("encoding", "utf-8")), errors="replace")
                 lib = "stdlib_text"
@@ -426,12 +474,14 @@ class CompositePdfMixParser(ParserStrategy):
                 try:
                     body = _tika_extract(path, self.config.get("tika_server_endpoint"))
                 except Exception:
-                    body = _partition_unstructured(path, strategy="fast")
+                    body, _ = _partition_with_pdf_fallback(path, "fast")
             else:
-                body = _partition_unstructured(path, strategy="fast")
+                body, _ = _partition_with_pdf_fallback(path, "fast")
             _, tables = _pdfplumber_tables_and_text(path)
             if not tables.strip():
-                tables = _partition_unstructured(path, strategy="hi_res", pdf_infer_table_structure=True)
+                tables, _ = _partition_with_pdf_fallback(
+                    path, "hi_res", pdf_infer_table_structure=True
+                )
             text = (
                 "=== BODY (tika_or_unstructured) ===\n\n"
                 + body.strip()
