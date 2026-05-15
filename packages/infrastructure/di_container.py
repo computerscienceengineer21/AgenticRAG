@@ -1,6 +1,11 @@
 """Dependency injection container using injector."""
 
+import os
+from pathlib import Path
+from typing import Optional
+
 import structlog
+import yaml
 from injector import Injector, Module, provider, singleton
 
 from packages.core.metrics import InMemoryMetricsCollector, MetricsCollector
@@ -16,12 +21,31 @@ from packages.orchestration.orchestrator import GlobalOrchestrator
 from packages.orchestration.planner import PlannerAgent
 from packages.orchestration.runtime_state import InMemoryStateStore, RuntimeStateStore
 from packages.orchestration.trace_manager import InMemoryTraceManager, TraceManager
-from packages.retrieval.query_transform_agent import QueryTransformAgent
+from packages.retrieval.query_transform.agent import QueryTransformAgent
+from packages.retrieval.query_transform.factory import QueryTransformAgentFactory
+from packages.retrieval.query_transform.schemas import QueryTransformConfig
 from packages.retrieval.reranking_agent import ReRankingAgent
 from packages.retrieval.retrieval_agent import RetrievalAgent
 from packages.shared.config import Settings, get_settings
 
 logger = structlog.get_logger(__name__)
+
+# Default config path — override via QT_CONFIG_PATH env var
+_DEFAULT_QT_CONFIG = (
+    Path(__file__).parent.parent.parent / "configs" / "query_transform_default.yaml"
+)
+
+
+def _load_qt_config(path: Optional[str] = None) -> QueryTransformConfig:
+    """Load QueryTransformConfig from YAML file."""
+    config_path = Path(path or os.environ.get("QT_CONFIG_PATH", str(_DEFAULT_QT_CONFIG)))
+    if config_path.exists():
+        with open(config_path) as f:
+            data = yaml.safe_load(f)
+        logger.info("qt_config_loaded", path=str(config_path))
+        return QueryTransformConfig(**data)
+    logger.warning("qt_config_not_found_using_defaults", path=str(config_path))
+    return QueryTransformConfig(tools=[])
 
 
 class CoreModule(Module):
@@ -178,14 +202,29 @@ class AgentModule(Module):
         return RetrievalAgent(strategy_registry, tool_registry, metrics_collector)
 
     @provider
+    @singleton
+    def provide_query_transform_config(self) -> QueryTransformConfig:
+        """Load QueryTransformConfig from YAML."""
+        return _load_qt_config()
+
+    @provider
     def provide_query_transform_agent(
         self,
-        strategy_registry: StrategyRegistry,
+        qt_config: QueryTransformConfig,
         tool_registry: ToolRegistry,
         metrics_collector: MetricsCollector,
     ) -> QueryTransformAgent:
-        """Provide query transform agent."""
-        return QueryTransformAgent(strategy_registry, tool_registry, metrics_collector)
+        """
+        Provide a fully-wired QueryTransformAgent.
+
+        Uses QueryTransformAgentFactory to assemble the agent from config,
+        instantiating all tools, the LLM client, prompt registry, and planner.
+        """
+        return QueryTransformAgentFactory.create(
+            config=qt_config,
+            platform_tool_registry=tool_registry,
+            metrics_collector=metrics_collector,
+        )
 
     @provider
     def provide_reranking_agent(

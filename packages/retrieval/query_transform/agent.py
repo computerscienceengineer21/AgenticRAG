@@ -1,0 +1,307 @@
+"""
+QueryTransformAgent — production-grade query transformation agent.
+
+Responsibilities (what it DOES):
+  - Accept a structured QueryTransformInput.
+  - Run the configured tool pipeline via QueryTransformPlanner.
+  - Assemble a deterministic QueryTransformOutput from final state.
+  - Emit structured logs, metrics, and traces.
+
+Non-responsibilities (what it does NOT do):
+  - Retrieve documents.
+  - Rerank results.
+  - Generate final answers.
+  - Store embeddings or manage vector DBs.
+
+Architecture:
+  - Extends BaseAgent for platform integration (DI, metrics, capabilities).
+  - Delegates all transformation logic to tools via the planner.
+  - Configuration-driven: behaviour is controlled by QueryTransformConfig.
+  - Zero hardcoded decision trees or if-else routing chains.
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Any, List, Optional
+from uuid import UUID
+
+import structlog
+
+from packages.core.agents.base import BaseAgent
+from packages.core.agents.capability import AgentCapability
+from packages.core.context import ExecutionContext
+from packages.core.metrics import MetricsCollector
+from packages.core.registry import ToolRegistry
+from packages.retrieval.query_transform.planner import QueryTransformPlanner
+from packages.retrieval.query_transform.schemas import (
+    QueryTransformConfig,
+    QueryTransformInput,
+    QueryTransformOutput,
+    QueryTransformState,
+    RetrieverHints,
+)
+from packages.shared.types import AgentInput, AgentResult
+
+logger = structlog.get_logger(__name__)
+
+
+class QueryTransformAgent(BaseAgent):
+    """
+    Production-grade query transformation agent.
+
+    Accepts a ``QueryTransformInput``, runs the configured tool pipeline,
+    and returns a ``QueryTransformOutput`` containing a complete retrieval
+    plan for downstream retrievers.
+
+    The agent is framework-independent: it extends ``BaseAgent`` for
+    platform integration but all transformation logic lives in tools.
+
+    Example usage::
+
+        agent = QueryTransformAgent(
+            planner=planner,
+            config=config,
+            tool_registry=tool_registry,
+            metrics_collector=metrics_collector,
+        )
+
+        output: QueryTransformOutput = await agent.transform(
+            QueryTransformInput(user_query="What is RAG?")
+        )
+    """
+
+    def __init__(
+        self,
+        planner: QueryTransformPlanner,
+        config: QueryTransformConfig,
+        tool_registry: ToolRegistry,
+        metrics_collector: Optional[MetricsCollector] = None,
+    ) -> None:
+        """
+        Args:
+            planner:           Orchestrates tool execution.
+            config:            Agent-level configuration.
+            tool_registry:     Platform tool registry (for BaseAgent compat).
+            metrics_collector: Optional metrics backend.
+        """
+        capabilities = [
+            AgentCapability(
+                name="query_transformation",
+                supported_tasks=[
+                    "rewrite_query",
+                    "decompose_query",
+                    "expand_query",
+                    "infer_metadata_filters",
+                    "classify_retrieval_intent",
+                    "select_retrieval_strategy",
+                    "generate_hyde_document",
+                    "extract_entities",
+                    "infer_temporal_constraints",
+                ],
+            )
+        ]
+
+        super().__init__(
+            name="QueryTransformAgent",
+            capabilities=capabilities,
+            tool_registry=tool_registry,
+            metrics_collector=metrics_collector,
+        )
+
+        self._planner = planner
+        self._config = config
+
+    # ------------------------------------------------------------------
+    # Primary public API
+    # ------------------------------------------------------------------
+
+    async def transform(
+        self,
+        input_data: QueryTransformInput,
+        context: Optional[ExecutionContext] = None,
+    ) -> QueryTransformOutput:
+        """
+        Transform a user query into a structured retrieval plan.
+
+        This is the preferred entry point for callers who work directly
+        with ``QueryTransformInput`` / ``QueryTransformOutput`` types.
+
+        Args:
+            input_data: Structured query transform input.
+            context:    Optional execution context for tracing.
+
+        Returns:
+            QueryTransformOutput with the complete retrieval plan.
+
+        Raises:
+            RuntimeError: If the transformation pipeline fails critically.
+        """
+        context = context or ExecutionContext()
+        agent_input = AgentInput(
+            data=input_data,
+            parameters={},
+            metadata={"execution_id": str(context.execution_id)},
+        )
+        result = await self.execute(agent_input, context)
+
+        if not result.success:
+            raise RuntimeError(f"QueryTransformAgent failed: {result.error}")
+
+        return result.data  # type: ignore[return-value]
+
+    # ------------------------------------------------------------------
+    # BaseAgent implementation
+    # ------------------------------------------------------------------
+
+    async def _execute_internal(
+        self,
+        input_data: AgentInput,
+        context: ExecutionContext,
+        tool: Any,
+    ) -> AgentResult:
+        """
+        Core execution logic — called by BaseAgent.execute() template method.
+
+        Steps:
+          1. Validate and unpack input.
+          2. Initialise QueryTransformState.
+          3. Run tool pipeline via planner.
+          4. Assemble QueryTransformOutput from final state.
+          5. Emit metrics.
+          6. Return AgentResult.
+        """
+        t0 = time.perf_counter()
+
+        # ---- 1. Unpack input ------------------------------------------------
+        qt_input: QueryTransformInput = input_data.data
+        log = self.logger.bind(
+            request_id=str(qt_input.request_id),
+            query_preview=qt_input.user_query[:80],
+        )
+        log.info("query_transform_started")
+
+        # ---- 2. Initialise state --------------------------------------------
+        state = QueryTransformState(
+            original_query=qt_input.user_query,
+            working_query=qt_input.user_query,
+            request_id=qt_input.request_id,
+            conversation_history=qt_input.conversation_history,
+            user_context=qt_input.user_context,
+            retrieval_context=qt_input.retrieval_context,
+            system_constraints=qt_input.system_constraints,
+        )
+
+        # ---- 3. Run tool pipeline -------------------------------------------
+        tool_results = await self._planner.execute(state)
+
+        # ---- 4. Assemble output ---------------------------------------------
+        output = self._assemble_output(state, qt_input.request_id, tool_results)
+
+        # ---- 5. Metrics -----------------------------------------------------
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        total_tokens = sum(r.tokens_used for r in tool_results)
+
+        log.info(
+            "query_transform_completed",
+            elapsed_ms=round(elapsed_ms, 2),
+            total_tokens=total_tokens,
+            num_rewrites=len(output.rewritten_queries),
+            strategy=output.retrieval_strategy.value,
+            confidence=round(output.confidence_score, 3),
+        )
+
+        if self.metrics_collector:
+            await self.metrics_collector.record_latency(
+                "query_transform.latency_ms", elapsed_ms
+            )
+            await self.metrics_collector.record_counter(
+                "query_transform.executions"
+            )
+            if total_tokens:
+                await self.metrics_collector.record_gauge(
+                    "query_transform.tokens_used", float(total_tokens)
+                )
+
+        return AgentResult(
+            success=True,
+            data=output,
+            metadata={
+                "elapsed_ms": elapsed_ms,
+                "total_tokens": total_tokens,
+                "num_tools_run": len(tool_results),
+            },
+            execution_time_ms=elapsed_ms,
+        )
+
+    # ------------------------------------------------------------------
+    # Output assembly
+    # ------------------------------------------------------------------
+
+    def _assemble_output(
+        self,
+        state: QueryTransformState,
+        request_id: UUID,
+        tool_results: list[Any],
+    ) -> QueryTransformOutput:
+        """
+        Build a ``QueryTransformOutput`` from the final execution state.
+
+        This is a pure data-assembly step — no LLM calls, no side effects.
+        """
+        # Compute overall confidence from tool success rate
+        num_tools = len(tool_results)
+        num_succeeded = sum(1 for r in tool_results if r.success)
+        confidence = (num_succeeded / num_tools) if num_tools else 0.0
+
+        # Clamp query lists to configured maximums
+        rewritten = _dedup(state.rewritten_queries)[: self._config.max_rewritten_queries]
+        keyword = _dedup(state.keyword_queries)[: self._config.max_keyword_queries]
+        semantic = _dedup(state.semantic_queries)[: self._config.max_semantic_queries]
+        decomposed = _dedup(state.decomposed_queries)[: self._config.max_decomposed_queries]
+
+        return QueryTransformOutput(
+            # Core query representations
+            normalized_query=state.working_query,
+            rewritten_queries=rewritten,
+            keyword_queries=keyword,
+            semantic_queries=semantic,
+            decomposed_queries=decomposed,
+            hypothetical_document=state.hypothetical_document,
+            # Metadata filters
+            metadata_filters=state.metadata_filters,
+            temporal_constraint=state.temporal_constraint,
+            # Semantic enrichment
+            inferred_entities=_dedup(state.extracted_entities),
+            inferred_topics=_dedup(state.inferred_topics),
+            expanded_terms=_dedup(state.expanded_terms),
+            inferred_document_types=_dedup(state.inferred_document_types),
+            expected_answer_type=state.expected_answer_type,
+            # Retrieval plan
+            retrieval_intent=state.retrieval_intent,
+            retrieval_strategy=state.retrieval_strategy,
+            retriever_hints=state.retriever_hints,
+            # Quality signals
+            confidence_score=round(confidence, 4),
+            ambiguity_score=round(state.ambiguity_score, 4),
+            reasoning=state.build_reasoning(),
+            # Traceability
+            applied_tools=state.applied_tools,
+            transformation_trace=state.transformations,
+            request_id=request_id,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _dedup(items: List[str]) -> List[str]:
+    """Return deduplicated list preserving insertion order."""
+    seen: set[str] = set()
+    result: List[str] = []
+    for item in items:
+        if item and item not in seen:
+            seen.add(item)
+            result.append(item)
+    return result
