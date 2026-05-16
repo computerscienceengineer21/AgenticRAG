@@ -157,7 +157,7 @@ class PlannerAgent(BaseAgent):
             agent_name="GenerationAgent",
             input_data={"query": query.text},
             dependencies=[rerank_step.step_id],
-            parameters={"strategy": "citation"},
+            parameters={"strategy": "standard"},
         )
         
         # Estimate cost and latency

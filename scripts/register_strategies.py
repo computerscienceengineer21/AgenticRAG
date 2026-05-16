@@ -4,6 +4,11 @@
 import structlog
 
 from packages.core.registry import StrategyRegistry
+from packages.generation.strategies import (
+    CitationGeneration,
+    StandardGeneration,
+    StructuredGeneration,
+)
 from packages.ingestion.strategies.chunking import (
     AgenticChunking,
     FixedChunking,
@@ -55,7 +60,9 @@ def register_all_strategies(registry: StrategyRegistry) -> None:
     
     # TODO: Register retrieval strategies
     # TODO: Register reranking strategies
-    # TODO: Register generation strategies
+    registry.register_strategy("generation", "standard", StandardGeneration)
+    registry.register_strategy("generation", "structured", StructuredGeneration)
+    registry.register_strategy("generation", "citation", CitationGeneration)
     # TODO: Register evaluation strategies
     
     logger.info(
@@ -63,6 +70,7 @@ def register_all_strategies(registry: StrategyRegistry) -> None:
         parsing=len(registry.list_strategies_for_type("parsing")),
         chunking=len(registry.list_strategies_for_type("chunking")),
         embedding=len(registry.list_strategies_for_type("embedding")),
+        generation=len(registry.list_strategies_for_type("generation")),
     )
 
 
