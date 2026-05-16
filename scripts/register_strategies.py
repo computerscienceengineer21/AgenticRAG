@@ -12,6 +12,7 @@ from packages.ingestion.strategies.chunking import (
 )
 from packages.ingestion.strategies.embedding import (
     BGEEmbedding,
+    BGEMultilingualEmbedding,
     NomicEmbedding,
     OpenAIEmbedding,
     QwenEmbedding,
@@ -48,10 +49,11 @@ def register_all_strategies(registry: StrategyRegistry) -> None:
     registry.register_strategy("chunking", "agentic", AgenticChunking)
     
     # Register embedding strategies
-    registry.register_strategy("embedding", "openai", OpenAIEmbedding)
-    registry.register_strategy("embedding", "bge", BGEEmbedding)
-    registry.register_strategy("embedding", "qwen", QwenEmbedding)
-    registry.register_strategy("embedding", "nomic", NomicEmbedding)
+    registry.register_strategy("embedding", "openai",           OpenAIEmbedding)
+    registry.register_strategy("embedding", "bge",              BGEEmbedding)
+    registry.register_strategy("embedding", "qwen",             QwenEmbedding)
+    registry.register_strategy("embedding", "nomic",            NomicEmbedding)
+    registry.register_strategy("embedding", "bge_multilingual", BGEMultilingualEmbedding)
     
     # TODO: Register retrieval strategies
     # TODO: Register reranking strategies

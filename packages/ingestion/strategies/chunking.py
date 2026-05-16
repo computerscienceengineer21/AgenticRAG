@@ -1,6 +1,6 @@
 """Chunking strategy implementations."""
 
-from abc import ABC, abstractmethod
+from abc import abstractmethod
 from typing import Dict, List, Any
 
 from packages.core.context import ExecutionContext
@@ -8,7 +8,7 @@ from packages.core.strategies.base import Strategy
 from packages.shared.types import Chunk, Document
 
 
-class ChunkingStrategy(ABC, Strategy[List[Document], List[Chunk]]):
+class ChunkingStrategy(Strategy[List[Document], List[Chunk]]):
     """
     Abstract base class for chunking strategies.
     
@@ -37,9 +37,10 @@ class ChunkingStrategy(ABC, Strategy[List[Document], List[Chunk]]):
 class FixedChunking(ChunkingStrategy):
     """
     Fixed-size chunking strategy.
-    
-    Splits documents into fixed-size chunks with optional overlap.
-    
+
+    Splits each document's text into chunks of `chunk_size` characters
+    with `overlap` characters of context carried over between chunks.
+
     Suitable for:
     - Simple use cases
     - Consistent chunk sizes
@@ -49,21 +50,47 @@ class FixedChunking(ChunkingStrategy):
     def __init__(self, config: Dict[str, Any]) -> None:
         """Initialize fixed chunking."""
         super().__init__(name="fixed", config=config)
-        self.chunk_size = config.get("chunk_size", 512)
-        self.overlap = config.get("overlap", 50)
+        self.chunk_size: int = int(config.get("chunk_size", 512))
+        self.overlap: int = int(config.get("overlap", 50))
 
     async def execute(
         self,
         input_data: List[Document],
         context: ExecutionContext,
     ) -> List[Chunk]:
-        """Chunk documents with fixed size."""
-        # TODO: Implement fixed chunking
-        # - Split text by character count
-        # - Add overlap between chunks
-        # - Preserve metadata
-        
-        raise NotImplementedError("Fixed chunking not yet implemented")
+        """Chunk documents with fixed size and overlap."""
+        chunks: List[Chunk] = []
+
+        for doc in input_data:
+            text = doc.content
+            step = max(1, self.chunk_size - self.overlap)
+            chunk_index = 0
+            start = 0
+
+            while start < len(text):
+                end = start + self.chunk_size
+                chunk_text = text[start:end].strip()
+
+                if chunk_text:
+                    chunks.append(
+                        Chunk(
+                            id=f"{doc.id}::chunk-{chunk_index}",
+                            content=chunk_text,
+                            document_id=doc.id,
+                            chunk_index=chunk_index,
+                            metadata={
+                                **doc.metadata,
+                                "source": doc.source,
+                                "char_start": start,
+                                "char_end": min(end, len(text)),
+                            },
+                        )
+                    )
+                    chunk_index += 1
+
+                start += step
+
+        return chunks
 
 
 class SemanticChunking(ChunkingStrategy):
