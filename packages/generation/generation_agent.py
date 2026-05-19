@@ -1,4 +1,4 @@
-"""Generation agent for response generation."""
+"""Generation agent for response generation — instrumented with Phoenix tracing."""
 
 import structlog
 from typing import Any, Optional
@@ -7,7 +7,9 @@ from packages.core.agents.base import BaseAgent
 from packages.core.agents.capability import AgentCapability
 from packages.core.context import ExecutionContext
 from packages.core.metrics import MetricsCollector
-from packages.core.registry import ToolRegistry, StrategyRegistry
+from packages.core.registry import StrategyRegistry, ToolRegistry
+from packages.observability.attributes import SpanAttributes
+from packages.observability.decorators import trace_agent, trace_generation
 from packages.shared.types import AgentInput, AgentResult, GenerationResult
 
 logger = structlog.get_logger(__name__)
@@ -46,6 +48,7 @@ class GenerationAgent(BaseAgent):
         
         self.strategy_registry = strategy_registry
 
+    @trace_agent()
     async def _execute_internal(
         self,
         input_data: AgentInput,
@@ -79,6 +82,7 @@ class GenerationAgent(BaseAgent):
             self.logger.error("generation_failed", error=str(e))
             return AgentResult(success=False, data=None, error=str(e))
 
+    @trace_generation()
     async def generate(
         self,
         query: str,

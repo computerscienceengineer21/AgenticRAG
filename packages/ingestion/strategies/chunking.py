@@ -1,6 +1,6 @@
 """Chunking strategy implementations using LlamaIndex."""
 
-from abc import ABC, abstractmethod
+from abc import abstractmethod
 from typing import Dict, List, Any
 import os
 import structlog
@@ -22,7 +22,7 @@ from packages.shared.types import Chunk, Document
 logger = structlog.get_logger(__name__)
 
 
-class ChunkingStrategy(ABC, Strategy[List[Document], List[Chunk]]):
+class ChunkingStrategy(Strategy[List[Document], List[Chunk]]):
     """
     Abstract base class for chunking strategies.
     
@@ -51,10 +51,11 @@ class ChunkingStrategy(ABC, Strategy[List[Document], List[Chunk]]):
 class FixedChunking(ChunkingStrategy):
     """
     Fixed-size chunking strategy using LlamaIndex SentenceSplitter.
-    
-    Splits documents into fixed-size chunks with optional overlap.
+
+    Splits each document's text into chunks of `chunk_size` characters
+    with `overlap` characters of context carried over between chunks.
     Uses LlamaIndex's SentenceSplitter which respects sentence boundaries.
-    
+
     Suitable for:
     - Simple use cases
     - Low entropy narrative documents
@@ -65,8 +66,8 @@ class FixedChunking(ChunkingStrategy):
     def __init__(self, config: Dict[str, Any]) -> None:
         """Initialize fixed chunking."""
         super().__init__(name="fixed", config=config)
-        self.chunk_size = config.get("chunk_size", 512)
-        self.overlap = config.get("overlap", 50)
+        self.chunk_size: int = int(config.get("chunk_size", 512))
+        self.overlap: int = int(config.get("overlap", 50))
         
         # Initialize LlamaIndex SentenceSplitter
         self.splitter = SentenceSplitter(

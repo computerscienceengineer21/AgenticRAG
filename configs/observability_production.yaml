@@ -1,0 +1,85 @@
+# ============================================================
+# Observability Configuration — Production
+# ============================================================
+# Tighter sampling, no console fallback, TLS enabled,
+# PII masking enforced, auto dataset generation on.
+# ============================================================
+
+service_name: agentic-rag
+service_version: "0.1.0"
+environment: production
+
+phoenix:
+  enabled: true
+  collector_endpoint: "${PHOENIX_COLLECTOR_ENDPOINT}"
+  project_name: agentic-rag-prod
+  otlp_grpc_endpoint: "${OTEL_EXPORTER_OTLP_ENDPOINT}"
+  otlp_http_endpoint: "${OTEL_EXPORTER_OTLP_HTTP_ENDPOINT}"
+  exporter_protocol: grpc
+  timeout_seconds: 5.0
+  max_export_batch_size: 512
+  export_interval_ms: 10000
+  insecure: false           # TLS required in production
+
+tracing:
+  enabled: true
+  level: standard
+  sampling_strategy: ratio
+  sampling_ratio: 0.2       # Sample 20% of production traffic
+
+  instrument_agents: true
+  instrument_tools: true
+  instrument_llm_calls: true
+  instrument_retrieval: true
+  instrument_reranking: true
+  instrument_ingestion: true
+  instrument_generation: true
+  instrument_evaluation: true
+  instrument_orchestrator: true
+  instrument_fastapi: true
+
+  capture_inputs: true
+  capture_outputs: true
+  capture_prompts: false    # Disable prompt capture in production (cost + privacy)
+  capture_retrieved_chunks: true
+  max_payload_chars: 1000   # Tighter limit in production
+
+metrics:
+  enabled: true
+  export_interval_seconds: 30.0
+  prometheus_port: 9090
+  expose_prometheus: true
+
+privacy:
+  redaction_policy: mask
+  sensitive_fields:
+    - api_key
+    - password
+    - token
+    - secret
+    - authorization
+    - email
+    - phone
+    - ssn
+    - credit_card
+    - bearer
+  pii_patterns_enabled: true
+  log_user_queries: false   # Disable raw query logging in production
+  log_llm_responses: false  # Disable raw response logging in production
+  max_string_length: 500
+
+evaluation:
+  enabled: true
+  auto_evaluate_retrieval_relevance: false
+  auto_evaluate_hallucination: false
+  auto_evaluate_faithfulness: false
+  batch_size: 100
+  evaluation_concurrency: 8
+  auto_generate_datasets: true
+  dataset_sample_rate: 0.05  # 5% of production traffic
+  dataset_storage_path: /data/evaluation_datasets
+
+experiment:
+  enabled: true
+  storage_path: /data/experiments
+  auto_tag_versions: true

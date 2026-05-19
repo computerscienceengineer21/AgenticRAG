@@ -1,0 +1,118 @@
+# ============================================================
+# QueryTransformAgent — Fast / Low-Latency Configuration
+# ============================================================
+# Disables expensive tools for latency-sensitive paths.
+# Suitable for real-time autocomplete or streaming scenarios.
+# ============================================================
+
+llm:
+  provider: openai
+  model: gpt-4o-mini
+  temperature: 0.0
+  max_tokens: 512
+  timeout_seconds: 10.0
+  max_retries: 1
+
+default_retrieval_strategy: hybrid
+strategy_selection_enabled: false   # skip LLM strategy selection
+
+max_rewritten_queries: 2
+max_keyword_queries: 2
+max_semantic_queries: 2
+max_decomposed_queries: 3
+
+ambiguity_threshold: 0.8            # only rewrite very ambiguous queries
+confidence_threshold: 0.4
+
+prompt_version: v1
+prompt_overrides: {}
+domain_context: null
+ontology_terms: []
+
+enable_tracing: true
+enable_token_tracking: true
+
+tools:
+  - name: ambiguity_detection
+    enabled: true
+    order: 10
+    depends_on: []
+    config:
+      timeout_seconds: 8.0
+
+  - name: query_rewrite
+    enabled: true
+    order: 20
+    depends_on: []
+    config:
+      max_queries: 2
+      timeout_seconds: 8.0
+
+  - name: keyword_generation
+    enabled: true
+    order: 30
+    depends_on: []
+    config:
+      max_queries: 2
+      timeout_seconds: 8.0
+
+  # Disabled in fast mode
+  - name: acronym_expansion
+    enabled: false
+    order: 40
+    depends_on: []
+    config: {}
+
+  - name: entity_extraction
+    enabled: false
+    order: 50
+    depends_on: []
+    config: {}
+
+  - name: temporal_constraint
+    enabled: false
+    order: 60
+    depends_on: []
+    config: {}
+
+  - name: semantic_expansion
+    enabled: false
+    order: 70
+    depends_on: []
+    config: {}
+
+  - name: synonym_expansion
+    enabled: false
+    order: 80
+    depends_on: []
+    config: {}
+
+  - name: query_expansion
+    enabled: true
+    order: 90
+    depends_on: []
+    config: {}
+
+  - name: decomposition
+    enabled: false
+    order: 100
+    depends_on: []
+    config: {}
+
+  - name: metadata_inference
+    enabled: false
+    order: 110
+    depends_on: []
+    config: {}
+
+  - name: hyde
+    enabled: false
+    order: 120
+    depends_on: []
+    config: {}
+
+  - name: retrieval_strategy
+    enabled: false
+    order: 130
+    depends_on: []
+    config: {}
