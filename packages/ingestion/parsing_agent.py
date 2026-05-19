@@ -33,6 +33,7 @@ from packages.core.agents.capability import AgentCapability
 from packages.core.context import ExecutionContext
 from packages.core.metrics import MetricsCollector
 from packages.core.registry import StrategyRegistry, ToolRegistry
+from packages.observability.decorators import trace_agent, trace_ingestion
 from packages.shared.types import AgentInput, AgentResult, Document
 
 logger = structlog.get_logger(__name__)
@@ -519,6 +520,7 @@ class ParsingAgent(BaseAgent):
         )
         self.strategy_registry = strategy_registry
 
+    @trace_agent()
     def _resolve_strategy_name(self, input_data: AgentInput, path: str, hints: Dict[str, Any]) -> tuple[str, List[str]]:
         forced = input_data.parameters.get("strategy")
         if forced:
@@ -581,6 +583,7 @@ class ParsingAgent(BaseAgent):
             },
         )
 
+    @trace_ingestion()
     async def parse(
         self,
         documents: List[Document],

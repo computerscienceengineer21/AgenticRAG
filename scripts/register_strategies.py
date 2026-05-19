@@ -4,6 +4,11 @@
 import structlog
 
 from packages.core.registry import StrategyRegistry
+from packages.generation.strategies import (
+    CitationGeneration,
+    StandardGeneration,
+    StructuredGeneration,
+)
 from packages.ingestion.strategies.chunking import (
     AgenticChunking,
     FixedChunking,
@@ -12,6 +17,7 @@ from packages.ingestion.strategies.chunking import (
 )
 from packages.ingestion.strategies.embedding import (
     BGEEmbedding,
+    BGEMultilingualEmbedding,
     NomicEmbedding,
     OpenAIEmbedding,
     QwenEmbedding,
@@ -64,14 +70,17 @@ def register_all_strategies(registry: StrategyRegistry) -> None:
     registry.register_strategy("chunking", "agentic", AgenticChunking)
 
     # Register embedding strategies
-    registry.register_strategy("embedding", "openai", OpenAIEmbedding)
-    registry.register_strategy("embedding", "bge", BGEEmbedding)
-    registry.register_strategy("embedding", "qwen", QwenEmbedding)
-    registry.register_strategy("embedding", "nomic", NomicEmbedding)
+    registry.register_strategy("embedding", "openai",           OpenAIEmbedding)
+    registry.register_strategy("embedding", "bge",              BGEEmbedding)
+    registry.register_strategy("embedding", "qwen",             QwenEmbedding)
+    registry.register_strategy("embedding", "nomic",            NomicEmbedding)
+    registry.register_strategy("embedding", "bge_multilingual", BGEMultilingualEmbedding)
 
     # TODO: Register retrieval strategies
     # TODO: Register reranking strategies
-    # TODO: Register generation strategies
+    registry.register_strategy("generation", "standard", StandardGeneration)
+    registry.register_strategy("generation", "structured", StructuredGeneration)
+    registry.register_strategy("generation", "citation", CitationGeneration)
     # TODO: Register evaluation strategies
 
     logger.info(
@@ -79,6 +88,7 @@ def register_all_strategies(registry: StrategyRegistry) -> None:
         parsing=len(registry.list_strategies_for_type("parsing")),
         chunking=len(registry.list_strategies_for_type("chunking")),
         embedding=len(registry.list_strategies_for_type("embedding")),
+        generation=len(registry.list_strategies_for_type("generation")),
     )
 
 

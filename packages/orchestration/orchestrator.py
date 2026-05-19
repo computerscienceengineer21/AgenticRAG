@@ -1,5 +1,6 @@
 """Global orchestrator for coordinating agent execution."""
 
+from dataclasses import asdict, is_dataclass
 import structlog
 from typing import Any, Dict, List, Optional
 from uuid import UUID
@@ -7,13 +8,15 @@ from uuid import UUID
 from packages.core.agents.base import BaseAgent
 from packages.core.context import ExecutionContext
 from packages.core.metrics import MetricsCollector
+from packages.observability.attributes import SpanAttributes
+from packages.observability.decorators import trace_pipeline
 from packages.orchestration.decision_engine import DecisionEngine
 from packages.orchestration.execution_plan import ExecutionPlan
 from packages.orchestration.planner import PlannerAgent
 from packages.orchestration.runtime_state import RuntimeStateStore
 from packages.orchestration.workflow_context import WorkflowContext
 from packages.orchestration.trace_manager import TraceManager
-from packages.shared.types import AgentInput, AgentResult, Query
+from packages.shared.types import AgentInput, AgentResult, ExecutionStatus, Query
 
 logger = structlog.get_logger(__name__)
 
@@ -83,6 +86,7 @@ class GlobalOrchestrator:
         """
         return self._agents.get(name)
 
+    @trace_pipeline(name="query_pipeline")
     async def execute_query(
         self,
         query: Query,
@@ -134,6 +138,7 @@ class GlobalOrchestrator:
             self.logger.error("query_execution_failed", query_id=query.id, error=str(e))
             raise
 
+    @trace_pipeline(name="ingestion_pipeline")
     async def execute_ingestion(
         self,
         documents: List[Any],
@@ -217,11 +222,13 @@ class GlobalOrchestrator:
                 agent = self.get_agent(step.agent_name)
                 if not agent:
                     self.logger.error("agent_not_found", agent_name=step.agent_name)
+                    step.status = ExecutionStatus.FAILED
                     continue
                 
                 # Prepare input
+                step_input_data = self._build_step_input(step, results, workflow_context)
                 agent_input = AgentInput(
-                    data=step.input_data,
+                    data=step_input_data,
                     parameters=step.parameters,
                 )
                 
@@ -229,7 +236,7 @@ class GlobalOrchestrator:
                 try:
                     result = await agent.execute(agent_input, context)
                     results[step.step_id] = result
-                    step.status = "completed"  # type: ignore
+                    step.status = ExecutionStatus.COMPLETED
                     
                     # Add to execution history
                     workflow_context.add_execution_step({
@@ -240,7 +247,7 @@ class GlobalOrchestrator:
                     
                 except Exception as e:
                     self.logger.error("step_execution_failed", step_id=step.step_id, error=str(e))
-                    step.status = "failed"  # type: ignore
+                    step.status = ExecutionStatus.FAILED
         
         # Return final result (last step's result)
         if results:
@@ -248,6 +255,58 @@ class GlobalOrchestrator:
             return final_result
         
         return AgentResult(success=False, data=None, error="No steps executed")
+
+    def _build_step_input(
+        self,
+        step: Any,
+        results: Dict[UUID, AgentResult],
+        workflow_context: WorkflowContext,
+    ) -> Any:
+        """
+        Build runtime input for a step using dependency outputs.
+
+        This allows downstream agents like reranking and generation to consume
+        upstream retrieval results instead of only their static plan payload.
+        """
+        dependency_results = [
+            results[dep_id].data
+            for dep_id in step.dependencies
+            if dep_id in results and results[dep_id].success
+        ]
+
+        base_input = dict(step.input_data)
+
+        if not dependency_results:
+            return base_input
+
+        if step.agent_name == "ReRankingAgent":
+            return dependency_results[-1]
+
+        if step.agent_name == "GenerationAgent":
+            upstream_result = dependency_results[-1]
+            if hasattr(upstream_result, "chunks"):
+                base_input["context"] = upstream_result.chunks
+            else:
+                base_input["context"] = upstream_result
+
+            if workflow_context.query and "query" not in base_input:
+                base_input["query"] = workflow_context.query.text
+
+            return base_input
+
+        if not base_input and len(dependency_results) == 1:
+            return dependency_results[0]
+
+        base_input["upstream_results"] = [
+            self._serialize_result_data(result_data) for result_data in dependency_results
+        ]
+        return base_input
+
+    def _serialize_result_data(self, data: Any) -> Any:
+        """Serialize dataclass-like result data for workflow handoff metadata."""
+        if is_dataclass(data):
+            return asdict(data)
+        return data
 
     async def coordinate_agents(
         self,

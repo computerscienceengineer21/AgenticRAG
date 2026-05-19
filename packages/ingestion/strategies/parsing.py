@@ -200,11 +200,56 @@ class TikaParser(ParserStrategy):
 
 class UnstructuredFastParser(ParserStrategy):
     """Unstructured partition with ``strategy='fast'``."""
+class PyPDFParser(ParserStrategy):
+    """
+    PDF parser using PyPDF library.
+
+    Suitable for:
+    - Text-based PDFs
+    - Simple layouts
+    - Fast parsing
+
+    input_data: a file path (str) or a list of file paths.
+    """
 
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__(name="unstructured_fast", config=config)
 
     async def execute(self, input_data: Any, context: ExecutionContext) -> List[Document]:
+        """Parse PDF file(s) and return one Document per file."""
+        try:
+            import pypdf  # type: ignore
+        except ImportError as exc:
+            raise ImportError("pypdf is required: pip install pypdf") from exc
+
+        # Accept a single path or a list of paths
+        paths: List[str] = [input_data] if isinstance(input_data, str) else list(input_data)
+
+        documents: List[Document] = []
+        for path in paths:
+            reader = pypdf.PdfReader(path)
+            pages_text: List[str] = []
+            for page in reader.pages:
+                text = page.extract_text() or ""
+                pages_text.append(text)
+
+            full_text = "\n".join(pages_text).strip()
+            meta = reader.metadata or {}
+
+            documents.append(
+                Document(
+                    id=path,
+                    content=full_text,
+                    source=path,
+                    metadata={
+                        "num_pages": len(reader.pages),
+                        "title": meta.get("/Title", ""),
+                        "author": meta.get("/Author", ""),
+                    },
+                )
+            )
+
+        return documents
         path = _as_path(input_data)
 
         def _load() -> List[Document]:

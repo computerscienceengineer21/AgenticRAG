@@ -133,6 +133,7 @@ Build AI assistants that can reason over large document collections.
 - [Architecture Overview](architecture/overview.md)
 - [API Reference](api/rest.md)
 - [Creating Plugins](plugins/creating.md)
+- [Delivery Tracker](tracker.md)
 
 ## Community
 
