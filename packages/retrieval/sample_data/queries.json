@@ -1,0 +1,27 @@
+[
+  {
+    "id": "q1",
+    "text": "What is hybrid search and alpha fusion?",
+    "metadata": {
+      "query_type": "fact",
+      "document_type": "unstructured"
+    }
+  },
+  {
+    "id": "q2",
+    "text": "How do agents fit into a RAG pipeline?",
+    "metadata": {
+      "query_type": "multi_hop",
+      "document_type": "unstructured"
+    }
+  },
+  {
+    "id": "q3",
+    "text": "Tell me about retrieval strategies",
+    "metadata": {
+      "query_type": "exploratory",
+      "document_type": "unstructured",
+      "need_diversity": false
+    }
+  }
+]
