@@ -53,8 +53,11 @@ embeddings:
     model: text-embedding-3-small
     batch_size: 100
   bge:
-    model_name: BAAI/bge-large-en-v1.5
+    model_name: BAAI/bge-m3
     device: cpu
+    use_fp16: true
+    batch_size: 12
+    max_length: 8192
 
 # Ingestion configuration
 ingestion:
@@ -82,9 +85,17 @@ ingestion:
 retrieval:
   default_strategy: hybrid
   top_k: 10
+  embedding_model: BAAI/bge-m3
+  vector_store: chroma
+  chroma:
+    persist_directory: .chroma
+    collection_name: documents
   strategies:
     dense:
       enabled: true
+    dense_bge_m3:
+      enabled: true
+      backend: bge_m3
     sparse:
       enabled: true
       algorithm: bm25

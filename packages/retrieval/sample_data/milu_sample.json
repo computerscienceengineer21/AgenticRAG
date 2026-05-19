@@ -1,0 +1,52 @@
+[
+  {
+    "question": "भारत की राजधानी क्या है?",
+    "A": "मुंबई",
+    "B": "नई दिल्ली",
+    "C": "कोलकाता",
+    "D": "चेन्नई",
+    "answer": "B",
+    "subject": "Geography",
+    "domain": "Social Sciences"
+  },
+  {
+    "question": "What is the chemical symbol for water?",
+    "A": "O2",
+    "B": "CO2",
+    "C": "H2O",
+    "D": "NaCl",
+    "answer": "C",
+    "subject": "Chemistry",
+    "domain": "Science"
+  },
+  {
+    "question": "Which component coordinates agents in an agentic RAG pipeline?",
+    "A": "Parser only",
+    "B": "Planner or orchestrator",
+    "C": "Vector database only",
+    "D": "BM25 index",
+    "answer": "B",
+    "subject": "Computer Science",
+    "domain": "Engineering & Tech"
+  },
+  {
+    "question": "Hybrid search typically combines which two approaches?",
+    "A": "Parsing and chunking",
+    "B": "Dense vectors and sparse keyword retrieval",
+    "C": "Generation and evaluation only",
+    "D": "OCR and Tika",
+    "answer": "B",
+    "subject": "Information Technology",
+    "domain": "Engineering & Tech"
+  },
+  {
+    "question": "BGE-M3 is primarily used for what purpose in retrieval?",
+    "A": "Document parsing",
+    "B": "Multilingual dense embeddings",
+    "C": "Reranking with cross-encoders only",
+    "D": "SQL query planning",
+    "answer": "B",
+    "subject": "Information Technology",
+    "domain": "Engineering & Tech"
+  }
+]

@@ -71,6 +71,10 @@ test = [
     "factory-boy>=3.3.0",
     "httpx>=0.26.0",
 ]
+retrieval = [
+    "FlagEmbedding>=1.2.11",
+    "datasets>=2.18.0",
+]
 docs = [
     "mkdocs>=1.5.3",
     "mkdocs-material>=9.5.6",

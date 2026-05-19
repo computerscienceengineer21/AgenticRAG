@@ -1,0 +1,16 @@
+{
+  "documents": [
+    {
+      "id": "rag-overview",
+      "content": "Retrieval-augmented generation combines a retriever with a language model. The retriever fetches relevant passages from a corpus before generation."
+    },
+    {
+      "id": "hybrid-search",
+      "content": "Hybrid search blends sparse BM25 keyword matching with dense vector similarity. Alpha fusion weights dense and sparse scores. RRF merges ranked lists without score calibration."
+    },
+    {
+      "id": "agentic-rag",
+      "content": "Agentic RAG uses specialized agents for parsing, chunking, embedding, retrieval, reranking, and generation. A planner coordinates the pipeline."
+    }
+  ]
+}
