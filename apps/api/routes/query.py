@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 
 from packages.core.context import ExecutionContext
 from packages.orchestration.orchestrator import GlobalOrchestrator
-from packages.shared.types import Query
+from packages.shared.types import GenerationResult, Query
 
 logger = structlog.get_logger(__name__)
 
@@ -85,15 +85,24 @@ async def execute_query(
         if not result.success:
             raise HTTPException(status_code=500, detail=result.error)
         
-        # TODO: Extract response from result
-        response_text = "Response placeholder"
-        citations: List[str] = []
+        generation_result = result.data
+        if isinstance(generation_result, GenerationResult):
+            response_text = generation_result.text
+            citations = generation_result.citations
+            response_metadata = {
+                **result.metadata,
+                **generation_result.metadata,
+            }
+        else:
+            response_text = str(generation_result) if generation_result is not None else ""
+            citations = []
+            response_metadata = result.metadata
         
         return QueryResponse(
             query_id=query.id,
             response=response_text,
             citations=citations,
-            metadata=result.metadata,
+            metadata=response_metadata,
         )
         
     except Exception as e:
