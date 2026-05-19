@@ -1,0 +1,375 @@
+"""Generation strategy implementations."""
+
+from abc import ABC, abstractmethod
+from typing import Any, Dict, List
+
+from packages.core.context import ExecutionContext
+from packages.core.strategies.base import Strategy
+from packages.shared.types import Chunk, GenerationResult
+
+
+class GenerationStrategy(ABC, Strategy[dict[str, Any], GenerationResult]):
+    """
+    Abstract base class for generation strategies.
+
+    Generation strategies convert a query plus retrieved context into a final
+    response.
+    """
+
+    @abstractmethod
+    async def execute(
+        self,
+        input_data: dict[str, Any],
+        context: ExecutionContext,
+    ) -> GenerationResult:
+        """
+        Generate a response from the provided query and context.
+
+        Args:
+            input_data: Query and retrieved context payload
+            context: Execution context
+
+        Returns:
+            Final generation result
+        """
+        raise NotImplementedError
+
+    def _validate_query(self, input_data: dict[str, Any]) -> str:
+        """Validate and return the query string from strategy input."""
+        query = input_data.get("query")
+        if not query or not isinstance(query, str):
+            raise ValueError("Generation input must include a non-empty 'query' string")
+        return query
+
+    def _normalize_context(self, raw_context: Any) -> List[Chunk]:
+        """Normalize raw context into Chunk objects."""
+        chunks: List[Chunk] = []
+
+        for idx, item in enumerate(raw_context or []):
+            if isinstance(item, Chunk):
+                chunks.append(item)
+                continue
+
+            if isinstance(item, dict):
+                chunks.append(
+                    Chunk(
+                        id=item.get("id", f"chunk-{idx}"),
+                        content=item.get("content", ""),
+                        document_id=item.get("document_id", "unknown"),
+                        chunk_index=item.get("chunk_index", idx),
+                        metadata=item.get("metadata", {}),
+                    )
+                )
+                continue
+
+            if isinstance(item, str):
+                chunks.append(
+                    Chunk(
+                        id=f"chunk-{idx}",
+                        content=item,
+                        document_id="unknown",
+                        chunk_index=idx,
+                        metadata={},
+                    )
+                )
+
+        return [chunk for chunk in chunks if chunk.content.strip()]
+
+    def _build_context_block(
+        self,
+        chunks: List[Chunk],
+        max_context_chars: int,
+        include_source: bool = False,
+    ) -> str:
+        """Format chunks into a bounded prompt context block."""
+        parts: List[str] = []
+        total_chars = 0
+
+        for chunk in chunks:
+            if include_source:
+                source = chunk.metadata.get("source") or chunk.document_id
+                piece = f"[{chunk.id} | {source}] {chunk.content.strip()}\n"
+            else:
+                piece = f"[{chunk.id}] {chunk.content.strip()}\n"
+
+            if total_chars + len(piece) > max_context_chars:
+                break
+
+            parts.append(piece)
+            total_chars += len(piece)
+
+        return "\n".join(parts)
+
+    def _build_no_context_result(
+        self,
+        *,
+        text: str,
+        model: str,
+        temperature: float,
+    ) -> GenerationResult:
+        """Build a consistent no-context grounded fallback response."""
+        return GenerationResult(
+            text=text,
+            citations=[],
+            metadata={
+                "strategy": self.name,
+                "model": model,
+                "temperature": temperature,
+                "grounded": True,
+                "reason": "no_context",
+                "num_chunks": 0,
+            },
+        )
+
+
+class StandardGeneration(GenerationStrategy):
+    """
+    Standard natural-language RAG generation strategy.
+
+    Suitable for:
+    - Direct question answering
+    - Human-readable responses
+    - Basic grounded generation
+    """
+
+    def __init__(self, config: Dict[str, Any]) -> None:
+        """Initialize standard generation."""
+        super().__init__(name="standard", config=config)
+        self.model = config.get("model", "stub-standard-generator")
+        self.temperature = config.get("temperature", 0.2)
+        self.max_context_chars = config.get("max_context_chars", 12000)
+
+    async def execute(
+        self,
+        input_data: dict[str, Any],
+        context: ExecutionContext,
+    ) -> GenerationResult:
+        """Generate a standard grounded response."""
+        query = self._validate_query(input_data)
+        raw_context = input_data.get("context", [])
+
+        chunks = self._normalize_context(raw_context)
+        if not chunks:
+            return self._build_no_context_result(
+                text="I don't have enough information in the retrieved context to answer that.",
+                model=self.model,
+                temperature=self.temperature,
+            )
+
+        context_block = self._build_context_block(chunks, self.max_context_chars)
+        prompt = self._build_prompt(query, context_block)
+        answer = await self._generate_with_llm(prompt)
+
+        return GenerationResult(
+            text=answer,
+            citations=[],
+            metadata={
+                "strategy": self.name,
+                "model": self.model,
+                "temperature": self.temperature,
+                "grounded": True,
+                "num_chunks": len(chunks),
+            },
+        )
+
+    def _build_prompt(self, query: str, context_block: str) -> str:
+        """Build a grounded RAG prompt."""
+        return f"""You are a grounded RAG assistant.
+
+Use only the context below to answer the question.
+If the context does not contain enough information, say so clearly.
+Do not invent facts or use outside knowledge.
+
+Context:
+{context_block}
+
+Question:
+{query}
+
+Answer:"""
+
+    async def _generate_with_llm(self, prompt: str) -> str:
+        """Stubbed LLM call for initial strategy wiring."""
+        return (
+            "Stub response from standard generation. "
+            f"Prompt length: {len(prompt)} characters."
+        )
+
+
+class StructuredGeneration(GenerationStrategy):
+    """
+    Structured generation strategy.
+
+    Suitable for:
+    - Schema-driven outputs
+    - API or agent workflows
+    - Consistent machine-readable responses
+    """
+
+    def __init__(self, config: Dict[str, Any]) -> None:
+        """Initialize structured generation."""
+        super().__init__(name="structured", config=config)
+        self.model = config.get("model", "stub-structured-generator")
+        self.temperature = config.get("temperature", 0.0)
+        self.max_context_chars = config.get("max_context_chars", 12000)
+        self.output_fields = config.get(
+            "output_fields",
+            ["answer", "confidence", "missing_information"],
+        )
+
+    async def execute(
+        self,
+        input_data: dict[str, Any],
+        context: ExecutionContext,
+    ) -> GenerationResult:
+        """Generate a structured response."""
+        query = self._validate_query(input_data)
+        raw_context = input_data.get("context", [])
+
+        chunks = self._normalize_context(raw_context)
+        context_block = self._build_context_block(chunks, self.max_context_chars)
+        prompt = self._build_prompt(query, context_block)
+        structured_payload = await self._generate_with_llm(prompt, chunks)
+
+        return GenerationResult(
+            text=structured_payload,
+            citations=[],
+            metadata={
+                "strategy": self.name,
+                "model": self.model,
+                "temperature": self.temperature,
+                "grounded": True,
+                "num_chunks": len(chunks),
+                "output_fields": self.output_fields,
+            },
+        )
+
+    def _build_prompt(self, query: str, context_block: str) -> str:
+        """Build a structured grounded RAG prompt."""
+        return f"""You are a grounded RAG assistant.
+
+Use only the context below to answer the question.
+Return the answer in a structured format with these fields:
+{", ".join(self.output_fields)}
+If the context is insufficient, say so in the structured output.
+Do not invent facts or use outside knowledge.
+
+Context:
+{context_block}
+
+Question:
+{query}
+
+Structured Answer:"""
+
+    async def _generate_with_llm(self, prompt: str, chunks: List[Chunk]) -> str:
+        """Stubbed LLM call for structured strategy wiring."""
+        sources = [chunk.id for chunk in chunks[:3]]
+        return (
+            '{'
+            f'"answer": "Stub structured response.", '
+            f'"confidence": "low", '
+            f'"missing_information": {str(not bool(chunks)).lower()}, '
+            f'"source_chunks": {sources}, '
+            f'"prompt_length": {len(prompt)}'
+            '}'
+        )
+
+
+class CitationGeneration(GenerationStrategy):
+    """
+    Citation-focused generation strategy.
+
+    Suitable for:
+    - High-grounding use cases
+    - Evidence-backed answers
+    - Responses that must include source citations
+    """
+
+    def __init__(self, config: Dict[str, Any]) -> None:
+        """Initialize citation generation."""
+        super().__init__(name="citation", config=config)
+        self.model = config.get("model", "stub-citation-generator")
+        self.temperature = config.get("temperature", 0.1)
+        self.max_context_chars = config.get("max_context_chars", 12000)
+
+    async def execute(
+        self,
+        input_data: dict[str, Any],
+        context: ExecutionContext,
+    ) -> GenerationResult:
+        """Generate a response with citations."""
+        query = self._validate_query(input_data)
+        raw_context = input_data.get("context", [])
+
+        chunks = self._normalize_context(raw_context)
+        citations = self._extract_citations(chunks)
+
+        if not chunks:
+            return self._build_no_context_result(
+                text="I don't have enough grounded evidence in the retrieved context to answer that.",
+                model=self.model,
+                temperature=self.temperature,
+            )
+
+        context_block = self._build_context_block(
+            chunks,
+            self.max_context_chars,
+            include_source=True,
+        )
+        prompt = self._build_prompt(query, context_block)
+        answer = await self._generate_with_llm(prompt, citations)
+
+        return GenerationResult(
+            text=answer,
+            citations=citations,
+            metadata={
+                "strategy": self.name,
+                "model": self.model,
+                "temperature": self.temperature,
+                "grounded": True,
+                "num_chunks": len(chunks),
+            },
+        )
+
+    def _build_prompt(self, query: str, context_block: str) -> str:
+        """Build a citation-focused grounded RAG prompt."""
+        return f"""You are a grounded RAG assistant.
+
+Use only the context below to answer the question.
+Every factual claim must be supported by the provided context.
+If the context does not contain enough information, say so clearly.
+Do not invent facts or use outside knowledge.
+When answering, cite supporting chunk ids in brackets.
+
+Context:
+{context_block}
+
+Question:
+{query}
+
+Answer:"""
+
+    def _extract_citations(self, chunks: List[Chunk]) -> List[str]:
+        """Extract citation labels from normalized chunks."""
+        citations: List[str] = []
+
+        for chunk in chunks:
+            source = chunk.metadata.get("source")
+            citation = source or chunk.id
+            if citation not in citations:
+                citations.append(citation)
+
+        return citations
+
+    async def _generate_with_llm(self, prompt: str, citations: List[str]) -> str:
+        """Stubbed LLM call for citation strategy wiring."""
+        citation_suffix = ""
+        if citations:
+            citation_suffix = f" Available citations: {', '.join(citations[:3])}."
+
+        return (
+            "Stub response from citation generation."
+            f" Prompt length: {len(prompt)} characters."
+            f"{citation_suffix}"
+        )
