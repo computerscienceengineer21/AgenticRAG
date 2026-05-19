@@ -1,6 +1,21 @@
-"""Dependency injection container using injector."""
+"""
+Dependency injection container.
+
+Wires all platform components together.
+Observability is a first-class concern:
+  - ObservabilityModule provides the ObservabilityManager singleton.
+  - CoreModule uses Phoenix-backed TraceManager and OTel MetricsCollector
+    when observability is enabled; falls back to in-memory stubs otherwise.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Optional
 
 import structlog
+import yaml
 from injector import Injector, Module, provider, singleton
 
 from packages.core.metrics import InMemoryMetricsCollector, MetricsCollector
@@ -10,6 +25,13 @@ from packages.generation.generation_agent import GenerationAgent
 from packages.ingestion.chunking_agent import ChunkingAgent
 from packages.ingestion.embedding_agent import EmbeddingAgent
 from packages.ingestion.parsing_agent import ParsingAgent
+from packages.observability.config import ObservabilityConfig, load_observability_config
+from packages.observability.evaluation.dataset_generator import DatasetGenerator
+from packages.observability.evaluation.pipeline import EvaluationPipeline
+from packages.observability.experiments.tracker import ExperimentTracker
+from packages.observability.manager import ObservabilityManager, setup_observability
+from packages.observability.metrics.otel_metrics import OTelMetricsCollector
+from packages.observability.tracing.phoenix_trace_manager import PhoenixTraceManager
 from packages.orchestration.decision_engine import DecisionEngine
 from packages.orchestration.feedback_manager import DecisionTreeTrainer, FeedbackManager
 from packages.orchestration.orchestrator import GlobalOrchestrator
@@ -23,6 +45,125 @@ from scripts.register_strategies import register_all_strategies
 from packages.shared.config import Settings, get_settings
 
 logger = structlog.get_logger(__name__)
+
+# ---------------------------------------------------------------------------
+# Config loaders
+# ---------------------------------------------------------------------------
+
+_DEFAULT_QT_CONFIG = (
+    Path(__file__).parent.parent.parent / "configs" / "query_transform_default.yaml"
+)
+
+
+def _load_qt_config(path: Optional[str] = None) -> "QueryTransformConfig":  # type: ignore[name-defined]
+    """Load QueryTransformConfig from YAML file."""
+    from packages.retrieval.query_transform.schemas import QueryTransformConfig
+
+    config_path = Path(path or os.environ.get("QT_CONFIG_PATH", str(_DEFAULT_QT_CONFIG)))
+    if config_path.exists():
+        with open(config_path) as f:
+            data = yaml.safe_load(f)
+        logger.info("qt_config_loaded", path=str(config_path))
+        return QueryTransformConfig(**data)
+    logger.warning("qt_config_not_found_using_defaults", path=str(config_path))
+    from packages.retrieval.query_transform.schemas import QueryTransformConfig
+    return QueryTransformConfig(tools=[])
+
+
+# ---------------------------------------------------------------------------
+# Observability Module
+# ---------------------------------------------------------------------------
+
+
+class ObservabilityModule(Module):
+    """
+    Provides all observability infrastructure.
+
+    Wires:
+      - ObservabilityConfig (from YAML)
+      - ObservabilityManager (singleton, bootstraps OTel + Phoenix)
+      - PhoenixTraceManager (replaces InMemoryTraceManager)
+      - OTelMetricsCollector (replaces InMemoryMetricsCollector)
+      - DatasetGenerator
+      - ExperimentTracker
+    """
+
+    @provider
+    @singleton
+    def provide_observability_config(self) -> ObservabilityConfig:
+        """Load observability config from YAML."""
+        return load_observability_config()
+
+    @provider
+    @singleton
+    def provide_observability_manager(
+        self,
+        obs_config: ObservabilityConfig,
+    ) -> ObservabilityManager:
+        """Bootstrap and return the ObservabilityManager singleton."""
+        manager = setup_observability(obs_config)
+        logger.info("observability_manager_provided")
+        return manager
+
+    @provider
+    @singleton
+    def provide_trace_manager(
+        self,
+        obs_manager: ObservabilityManager,
+    ) -> TraceManager:
+        """
+        Provide Phoenix-backed TraceManager.
+
+        Falls back to InMemoryTraceManager if tracing is disabled.
+        """
+        if obs_manager.config.tracing.enabled and obs_manager.config.phoenix.enabled:
+            logger.info("using_phoenix_trace_manager")
+            return PhoenixTraceManager(obs_manager)
+        logger.info("using_in_memory_trace_manager")
+        return InMemoryTraceManager()
+
+    @provider
+    @singleton
+    def provide_metrics_collector(
+        self,
+        obs_manager: ObservabilityManager,
+    ) -> MetricsCollector:
+        """
+        Provide OTel-backed MetricsCollector.
+
+        Falls back to InMemoryMetricsCollector if metrics are disabled.
+        """
+        if obs_manager.config.metrics.enabled and obs_manager.config.phoenix.enabled:
+            logger.info("using_otel_metrics_collector")
+            return OTelMetricsCollector(obs_manager.config)
+        logger.info("using_in_memory_metrics_collector")
+        return InMemoryMetricsCollector()
+
+    @provider
+    @singleton
+    def provide_dataset_generator(
+        self,
+        obs_config: ObservabilityConfig,
+    ) -> DatasetGenerator:
+        """Provide dataset generator for evaluation dataset creation."""
+        return DatasetGenerator(
+            storage_path=obs_config.evaluation.dataset_storage_path,
+            sample_rate=obs_config.evaluation.dataset_sample_rate,
+        )
+
+    @provider
+    @singleton
+    def provide_experiment_tracker(
+        self,
+        obs_config: ObservabilityConfig,
+    ) -> ExperimentTracker:
+        """Provide experiment tracker."""
+        return ExperimentTracker(storage_path=obs_config.experiment.storage_path)
+
+
+# ---------------------------------------------------------------------------
+# Core Module
+# ---------------------------------------------------------------------------
 
 
 class CoreModule(Module):
@@ -54,21 +195,14 @@ class CoreModule(Module):
 
     @provider
     @singleton
-    def provide_metrics_collector(self) -> MetricsCollector:
-        """Provide metrics collector."""
-        return InMemoryMetricsCollector()
-
-    @provider
-    @singleton
-    def provide_trace_manager(self) -> TraceManager:
-        """Provide trace manager."""
-        return InMemoryTraceManager()
-
-    @provider
-    @singleton
     def provide_state_store(self) -> RuntimeStateStore:
         """Provide runtime state store."""
         return InMemoryStateStore()
+
+
+# ---------------------------------------------------------------------------
+# Orchestration Module
+# ---------------------------------------------------------------------------
 
 
 class OrchestrationModule(Module):
@@ -152,6 +286,11 @@ class OrchestrationModule(Module):
         return orchestrator
 
 
+# ---------------------------------------------------------------------------
+# Agent Module
+# ---------------------------------------------------------------------------
+
+
 class AgentModule(Module):
     """Agent dependency injection module."""
 
@@ -196,14 +335,43 @@ class AgentModule(Module):
         return RetrievalAgent(strategy_registry, tool_registry, metrics_collector)
 
     @provider
+    @singleton
+    def provide_query_transform_config(self) -> "QueryTransformConfig":  # type: ignore[name-defined]
+        """Load QueryTransformConfig from YAML."""
+        return _load_qt_config()
+
+    @provider
     def provide_query_transform_agent(
         self,
-        strategy_registry: StrategyRegistry,
         tool_registry: ToolRegistry,
         metrics_collector: MetricsCollector,
     ) -> QueryTransformAgent:
-        """Provide query transform agent."""
-        return QueryTransformAgent(strategy_registry, tool_registry, metrics_collector)
+        """
+        Provide a fully-wired QueryTransformAgent.
+
+        Tries to use the new factory-based agent; falls back to the
+        legacy stub if the query_transform package is not available.
+        """
+        try:
+            from packages.retrieval.query_transform.factory import (
+                QueryTransformAgentFactory,
+            )
+            from packages.retrieval.query_transform.schemas import QueryTransformConfig
+
+            qt_config = _load_qt_config()
+            return QueryTransformAgentFactory.create(
+                config=qt_config,
+                platform_tool_registry=tool_registry,
+                metrics_collector=metrics_collector,
+            )
+        except Exception as exc:
+            logger.warning(
+                "qt_factory_failed_using_stub",
+                error=str(exc),
+            )
+            from packages.retrieval.query_transform_agent import QueryTransformAgent as LegacyQTA
+            from packages.core.registry import StrategyRegistry as SR
+            return LegacyQTA(SR(), tool_registry, metrics_collector)  # type: ignore[return-value]
 
     @provider
     def provide_reranking_agent(
@@ -236,33 +404,41 @@ class AgentModule(Module):
         return EvaluationAgent(strategy_registry, tool_registry, metrics_collector)
 
 
+# ---------------------------------------------------------------------------
+# Container factory
+# ---------------------------------------------------------------------------
+
+
 def create_injector() -> Injector:
     """
     Create and configure the dependency injection container.
-    
+
+    Module order matters — ObservabilityModule must come before CoreModule
+    so that TraceManager and MetricsCollector bindings are resolved first.
+
     Returns:
-        Configured Injector instance
+        Configured Injector instance.
     """
     injector = Injector([
+        ObservabilityModule(),
         CoreModule(),
         OrchestrationModule(),
         AgentModule(),
     ])
-    
     logger.info("dependency_injection_container_created")
     return injector
 
 
 # Global injector instance
-_injector: Injector | None = None
+_injector: Optional[Injector] = None
 
 
 def get_injector() -> Injector:
     """
-    Get the global injector instance.
-    
+    Get the global injector instance (lazy singleton).
+
     Returns:
-        Global Injector instance
+        Global Injector instance.
     """
     global _injector
     if _injector is None:
