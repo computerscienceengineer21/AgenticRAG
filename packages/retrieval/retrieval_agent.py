@@ -1,4 +1,4 @@
-"""Retrieval agent for document retrieval."""
+"""Retrieval agent for document retrieval — instrumented with Phoenix tracing."""
 
 from __future__ import annotations
 
@@ -50,12 +50,14 @@ class RetrievalAgent(BaseAgent):
             )
         ]
 
+
         super().__init__(
             name="RetrievalAgent",
             capabilities=capabilities,
             tool_registry=tool_registry,
             metrics_collector=metrics_collector,
         )
+
 
         self.strategy_registry = strategy_registry
 
@@ -101,13 +103,14 @@ class RetrievalAgent(BaseAgent):
             routed["top_k"] = top_k
         return routed
 
+    @trace_agent(name="RetrievalAgent")
     async def _execute_internal(
         self,
         input_data: AgentInput,
         context: ExecutionContext,
         tool: Optional[Any],
     ) -> AgentResult:
-        """Execute retrieval."""
+        """Execute retrieval with tracing."""
         self.logger.info("retrieval_started")
 
         query = input_data.data
@@ -155,6 +158,7 @@ class RetrievalAgent(BaseAgent):
                 error=f"Retrieval strategy '{strategy_name}' not found",
             )
 
+
         try:
             retrieval_result = await strategy.execute(query, context)
 
@@ -185,6 +189,7 @@ class RetrievalAgent(BaseAgent):
             raise ValueError("Corpus is empty; load raw documents before retrieval.")
         return corpus
 
+    @trace_retrieval(retrieval_type="configurable", capture_chunks=True)
     async def retrieve(
         self,
         query: Query,

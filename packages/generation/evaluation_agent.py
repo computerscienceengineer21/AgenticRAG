@@ -8,6 +8,7 @@ from packages.core.agents.capability import AgentCapability
 from packages.core.context import ExecutionContext
 from packages.core.metrics import MetricsCollector
 from packages.core.registry import ToolRegistry, StrategyRegistry
+from packages.observability.decorators import trace_agent, trace_evaluation
 from packages.shared.types import AgentInput, AgentResult, EvaluationResult
 
 logger = structlog.get_logger(__name__)
@@ -46,6 +47,7 @@ class EvaluationAgent(BaseAgent):
         
         self.strategy_registry = strategy_registry
 
+    @trace_agent()
     async def _execute_internal(
         self,
         input_data: AgentInput,
@@ -79,6 +81,7 @@ class EvaluationAgent(BaseAgent):
             self.logger.error("evaluation_failed", error=str(e))
             return AgentResult(success=False, data=None, error=str(e))
 
+    @trace_evaluation()
     async def evaluate(
         self,
         query: str,

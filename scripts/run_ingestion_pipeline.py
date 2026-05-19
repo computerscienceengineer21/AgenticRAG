@@ -1,0 +1,184 @@
+"""
+run_ingestion_pipeline.py
+=========================
+
+Runs the full ingestion pipeline on one or more PDF files and prints
+a detailed summary of every stage.
+
+Usage:
+    python scripts/run_ingestion_pipeline.py <pdf1> [pdf2] [pdf3] [options]
+
+Options:
+    --chunk-size   INT   Characters per chunk          (default: 300)
+    --overlap      INT   Overlap chars between chunks  (default: 50)
+    --device       STR   cpu | cuda | mps              (default: cpu)
+    --index-path   STR   FAISS index output directory  (default: faiss_index)
+    --batch-size   INT   Embedding batch size          (default: 16)
+
+Example:
+    python scripts/run_ingestion_pipeline.py docs/doc1.pdf docs/doc2.pdf --chunk-size 300
+"""
+
+import asyncio
+import argparse
+import sys
+import os
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from packages.ingestion.pipeline import IngestionConfig, IngestionPipeline
+
+
+# ── Printers ──────────────────────────────────────────────────────────────────
+
+def sep(char="=", width=64):
+    print(char * width)
+
+def section(title: str):
+    print()
+    sep()
+    print(f"  {title}")
+    sep()
+
+def print_documents(documents):
+    for doc in documents:
+        print(f"\n  [Document]")
+        print(f"    id      : {doc.id}")
+        print(f"    pages   : {doc.metadata.get('num_pages', '?')}")
+        print(f"    title   : {doc.metadata.get('title') or '(none)'}")
+        print(f"    length  : {len(doc.content)} chars")
+        print(f"    preview : {doc.content[:120].replace(chr(10), ' ')}...")
+
+def print_chunks(chunks, show_embeddings=False):
+    for chunk in chunks:
+        print(f"\n  {'─'*60}")
+        print(f"  Chunk #{chunk.chunk_index:>3}  |  {chunk.id}")
+        print(f"  chars   : {chunk.metadata.get('char_start')}–{chunk.metadata.get('char_end')}")
+        print(f"  content : {chunk.content[:200].replace(chr(10), ' ')}")
+        if show_embeddings and chunk.embedding:
+            vec = chunk.embedding
+            head = ", ".join(f"{v:.5f}" for v in vec[:6])
+            tail = ", ".join(f"{v:.5f}" for v in vec[-3:])
+            print(f"  embed   : [{head} ... {tail}]  (dim={len(vec)})")
+
+def print_stats(result):
+    section("Pipeline Summary")
+    print(f"\n  PDFs processed      : {result.stats['num_pdfs']}")
+    print(f"  Documents parsed    : {result.stats['num_documents']}")
+    print(f"  Chunks created      : {result.stats['num_chunks']}")
+    print(f"  Chunks embedded     : {len(result.embedded_chunks)}")
+    print(f"  Embedding dim       : {result.stats['embedding_dim']}")
+    print(f"  Detected language   : {result.detected_language}")
+    print(f"  Intermediate model  : {result.intermediate_model_used}")
+    print(f"  Final model         : {result.final_model_used}")
+    print(f"  FAISS index saved   : {result.vector_store_path}/")
+    print()
+
+
+# ── Main ──────────────────────────────────────────────────────────────────────
+
+async def run(pdf_paths, config: IngestionConfig):
+    # ── Step 1: Parse ─────────────────────────────────────────────────────────
+    section(f"Step 1 · Parsing  ({len(pdf_paths)} PDF(s))")
+    for p in pdf_paths:
+        print(f"  • {p}")
+
+    pipeline = IngestionPipeline(config)
+
+    # Run parse + chunk manually first so we can print intermediate results,
+    # then call pipeline.run() for the full flow.
+    ctx_preview = __import__(
+        "packages.core.context", fromlist=["ExecutionContext"]
+    ).ExecutionContext()
+
+    docs = await pipeline._parse(pdf_paths, ctx_preview)
+    print_documents(docs)
+
+    # ── Step 2: Chunk ─────────────────────────────────────────────────────────
+    section(f"Step 2 · Chunking  (size={config.chunk_size}, overlap={config.chunk_overlap})")
+    chunks = await pipeline._chunk(docs, ctx_preview)
+    print(f"\n  Total chunks: {len(chunks)}")
+    print_chunks(chunks, show_embeddings=False)
+
+    # ── Step 3: Model Selection ───────────────────────────────────────────────
+    section("Step 3 · Model Selection")
+    language = pipeline.model_selector.detect_language(chunks)
+    strategy = pipeline.model_selector.select_intermediate_strategy(language, config)
+    print(f"\n  Detected language    : {language}")
+    print(f"  Intermediate model   : {config.intermediate_model}  (strategy={strategy})")
+    print(f"  Final model          : {config.final_model}  (strategy=bge_multilingual)")
+
+    # ── Step 3a: Intermediate Embed (Nomic) ───────────────────────────────────
+    section(f"Step 3a · Intermediate Embedding  [{config.intermediate_model}]")
+    print(f"\n  Loading model — first run will download weights...")
+    chunks = await pipeline._embed_intermediate(chunks, strategy, ctx_preview)
+    print(f"\n  Done. Sample (first chunk):")
+    print_chunks(chunks[:1], show_embeddings=True)
+
+    # ── Step 3b: Final Embed (BGE-M3) ─────────────────────────────────────────
+    section(f"Step 3b · Final Embedding  [{config.final_model}]")
+    print(f"\n  Loading model — first run will download weights...")
+    chunks = await pipeline._embed_final(chunks, ctx_preview)
+    print(f"\n  Done. All chunks with final embeddings:")
+    print_chunks(chunks, show_embeddings=True)
+
+    # ── Step 4: Store in FAISS ────────────────────────────────────────────────
+    section(f"Step 4 · Store in FAISS  →  {config.faiss_index_path}/")
+    pipeline.vector_store.add(chunks)
+    pipeline.vector_store.save()
+    print(f"\n  Stored {pipeline.vector_store.total_chunks} chunks in FAISS index.")
+    print(f"  Files written:")
+    print(f"    {config.faiss_index_path}/index.faiss")
+    print(f"    {config.faiss_index_path}/chunks.pkl")
+
+    # ── Summary ───────────────────────────────────────────────────────────────
+    from packages.ingestion.pipeline import IngestionResult
+    result = IngestionResult(
+        pdf_paths=pdf_paths,
+        documents=docs,
+        chunks=chunks,
+        embedded_chunks=[c for c in chunks if c.embedding],
+        detected_language=language,
+        intermediate_model_used=config.intermediate_model,
+        final_model_used=config.final_model,
+        vector_store_path=config.faiss_index_path,
+        stats={
+            "num_pdfs":      len(pdf_paths),
+            "num_documents": len(docs),
+            "num_chunks":    len(chunks),
+            "embedding_dim": len(chunks[0].embedding) if chunks and chunks[0].embedding else 0,
+        },
+    )
+    print_stats(result)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Run the full ingestion pipeline on PDF files."
+    )
+    parser.add_argument("pdfs", nargs="+", help="One or more PDF file paths")
+    parser.add_argument("--chunk-size",  type=int,  default=300)
+    parser.add_argument("--overlap",     type=int,  default=50)
+    parser.add_argument("--device",      default="cpu")
+    parser.add_argument("--index-path",  default="faiss_index")
+    parser.add_argument("--batch-size",  type=int,  default=16)
+    args = parser.parse_args()
+
+    for p in args.pdfs:
+        if not os.path.isfile(p):
+            print(f"Error: file not found — {p}", file=sys.stderr)
+            sys.exit(1)
+
+    config = IngestionConfig(
+        chunk_size=args.chunk_size,
+        chunk_overlap=args.overlap,
+        device=args.device,
+        faiss_index_path=args.index_path,
+        batch_size=args.batch_size,
+    )
+
+    asyncio.run(run(args.pdfs, config))
+
+
+if __name__ == "__main__":
+    main()
