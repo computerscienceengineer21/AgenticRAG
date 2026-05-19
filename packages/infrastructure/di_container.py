@@ -41,6 +41,7 @@ from packages.orchestration.trace_manager import InMemoryTraceManager, TraceMana
 from packages.retrieval.query_transform_agent import QueryTransformAgent
 from packages.retrieval.reranking_agent import ReRankingAgent
 from packages.retrieval.retrieval_agent import RetrievalAgent
+from scripts.register_strategies import register_all_strategies
 from packages.shared.config import Settings, get_settings
 
 logger = structlog.get_logger(__name__)
@@ -185,6 +186,10 @@ class CoreModule(Module):
     def provide_strategy_registry(self) -> StrategyRegistry:
         """Provide strategy registry."""
         registry = StrategyRegistry()
+
+        # Register all strategies
+        register_all_strategies(registry)
+
         logger.info("strategy_registry_initialized")
         return registry
 
@@ -250,6 +255,14 @@ class OrchestrationModule(Module):
         state_store: RuntimeStateStore,
         metrics_collector: MetricsCollector,
         trace_manager: TraceManager,
+        parsing_agent: ParsingAgent,
+        chunking_agent: ChunkingAgent,
+        embedding_agent: EmbeddingAgent,
+        retrieval_agent: RetrievalAgent,
+        query_transform_agent: QueryTransformAgent,
+        reranking_agent: ReRankingAgent,
+        generation_agent: GenerationAgent,
+        evaluation_agent: EvaluationAgent,
     ) -> GlobalOrchestrator:
         """Provide global orchestrator."""
         orchestrator = GlobalOrchestrator(
@@ -259,6 +272,16 @@ class OrchestrationModule(Module):
             metrics_collector=metrics_collector,
             trace_manager=trace_manager,
         )
+
+        orchestrator.register_agent("ParsingAgent", parsing_agent)
+        orchestrator.register_agent("ChunkingAgent", chunking_agent)
+        orchestrator.register_agent("EmbeddingAgent", embedding_agent)
+        orchestrator.register_agent("RetrievalAgent", retrieval_agent)
+        orchestrator.register_agent("QueryTransformAgent", query_transform_agent)
+        orchestrator.register_agent("ReRankingAgent", reranking_agent)
+        orchestrator.register_agent("GenerationAgent", generation_agent)
+        orchestrator.register_agent("EvaluationAgent", evaluation_agent)
+        
         logger.info("global_orchestrator_initialized")
         return orchestrator
 
