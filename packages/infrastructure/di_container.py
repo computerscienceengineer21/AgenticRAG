@@ -14,6 +14,10 @@ import os
 from pathlib import Path
 from typing import Optional
 
+import os
+from pathlib import Path
+from typing import Optional
+
 import structlog
 import yaml
 from injector import Injector, Module, provider, singleton
@@ -38,7 +42,9 @@ from packages.orchestration.orchestrator import GlobalOrchestrator
 from packages.orchestration.planner import PlannerAgent
 from packages.orchestration.runtime_state import InMemoryStateStore, RuntimeStateStore
 from packages.orchestration.trace_manager import InMemoryTraceManager, TraceManager
-from packages.retrieval.query_transform_agent import QueryTransformAgent
+from packages.retrieval.query_transform.agent import QueryTransformAgent
+from packages.retrieval.query_transform.factory import QueryTransformAgentFactory
+from packages.retrieval.query_transform.schemas import QueryTransformConfig
 from packages.retrieval.reranking_agent import ReRankingAgent
 from packages.retrieval.retrieval_agent import RetrievalAgent
 from scripts.register_strategies import register_all_strategies
@@ -164,6 +170,142 @@ class ObservabilityModule(Module):
 # ---------------------------------------------------------------------------
 # Core Module
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Config loaders
+# ---------------------------------------------------------------------------
+
+_DEFAULT_QT_CONFIG = (
+    Path(__file__).parent.parent.parent / "configs" / "query_transform_default.yaml"
+)
+
+
+def _load_qt_config(path: Optional[str] = None) -> "QueryTransformConfig":  # type: ignore[name-defined]
+    """Load QueryTransformConfig from YAML file."""
+    from packages.retrieval.query_transform.schemas import QueryTransformConfig
+
+    config_path = Path(path or os.environ.get("QT_CONFIG_PATH", str(_DEFAULT_QT_CONFIG)))
+    if config_path.exists():
+        with open(config_path) as f:
+            data = yaml.safe_load(f)
+        logger.info("qt_config_loaded", path=str(config_path))
+        return QueryTransformConfig(**data)
+    logger.warning("qt_config_not_found_using_defaults", path=str(config_path))
+    from packages.retrieval.query_transform.schemas import QueryTransformConfig
+    return QueryTransformConfig(tools=[])
+
+
+# ---------------------------------------------------------------------------
+# Observability Module
+# ---------------------------------------------------------------------------
+
+
+class ObservabilityModule(Module):
+    """
+    Provides all observability infrastructure.
+
+    Wires:
+      - ObservabilityConfig (from YAML)
+      - ObservabilityManager (singleton, bootstraps OTel + Phoenix)
+      - PhoenixTraceManager (replaces InMemoryTraceManager)
+      - OTelMetricsCollector (replaces InMemoryMetricsCollector)
+      - DatasetGenerator
+      - ExperimentTracker
+    """
+
+    @provider
+    @singleton
+    def provide_observability_config(self) -> ObservabilityConfig:
+        """Load observability config from YAML."""
+        return load_observability_config()
+
+    @provider
+    @singleton
+    def provide_observability_manager(
+        self,
+        obs_config: ObservabilityConfig,
+    ) -> ObservabilityManager:
+        """Bootstrap and return the ObservabilityManager singleton."""
+        manager = setup_observability(obs_config)
+        logger.info("observability_manager_provided")
+        return manager
+
+    @provider
+    @singleton
+    def provide_trace_manager(
+        self,
+        obs_manager: ObservabilityManager,
+    ) -> TraceManager:
+        """
+        Provide Phoenix-backed TraceManager.
+
+        Falls back to InMemoryTraceManager if tracing is disabled.
+        """
+        if obs_manager.config.tracing.enabled and obs_manager.config.phoenix.enabled:
+            logger.info("using_phoenix_trace_manager")
+            return PhoenixTraceManager(obs_manager)
+        logger.info("using_in_memory_trace_manager")
+        return InMemoryTraceManager()
+
+    @provider
+    @singleton
+    def provide_metrics_collector(
+        self,
+        obs_manager: ObservabilityManager,
+    ) -> MetricsCollector:
+        """
+        Provide OTel-backed MetricsCollector.
+
+        Falls back to InMemoryMetricsCollector if metrics are disabled.
+        """
+        if obs_manager.config.metrics.enabled and obs_manager.config.phoenix.enabled:
+            logger.info("using_otel_metrics_collector")
+            return OTelMetricsCollector(obs_manager.config)
+        logger.info("using_in_memory_metrics_collector")
+        return InMemoryMetricsCollector()
+
+    @provider
+    @singleton
+    def provide_dataset_generator(
+        self,
+        obs_config: ObservabilityConfig,
+    ) -> DatasetGenerator:
+        """Provide dataset generator for evaluation dataset creation."""
+        return DatasetGenerator(
+            storage_path=obs_config.evaluation.dataset_storage_path,
+            sample_rate=obs_config.evaluation.dataset_sample_rate,
+        )
+
+    @provider
+    @singleton
+    def provide_experiment_tracker(
+        self,
+        obs_config: ObservabilityConfig,
+    ) -> ExperimentTracker:
+        """Provide experiment tracker."""
+        return ExperimentTracker(storage_path=obs_config.experiment.storage_path)
+
+
+# ---------------------------------------------------------------------------
+# Core Module
+# ---------------------------------------------------------------------------
+
+# Default config path — override via QT_CONFIG_PATH env var
+_DEFAULT_QT_CONFIG = (
+    Path(__file__).parent.parent.parent / "configs" / "query_transform_default.yaml"
+)
+
+
+def _load_qt_config(path: Optional[str] = None) -> QueryTransformConfig:
+    """Load QueryTransformConfig from YAML file."""
+    config_path = Path(path or os.environ.get("QT_CONFIG_PATH", str(_DEFAULT_QT_CONFIG)))
+    if config_path.exists():
+        with open(config_path) as f:
+            data = yaml.safe_load(f)
+        logger.info("qt_config_loaded", path=str(config_path))
+        return QueryTransformConfig(**data)
+    logger.warning("qt_config_not_found_using_defaults", path=str(config_path))
+    return QueryTransformConfig(tools=[])
 
 
 class CoreModule(Module):
@@ -336,6 +478,12 @@ class AgentModule(Module):
 
     @provider
     @singleton
+    def provide_query_transform_config(self) -> QueryTransformConfig:
+        """Load QueryTransformConfig from YAML."""
+        return _load_qt_config()
+
+    @provider
+    @singleton
     def provide_query_transform_config(self) -> "QueryTransformConfig":  # type: ignore[name-defined]
         """Load QueryTransformConfig from YAML."""
         return _load_qt_config()
@@ -343,6 +491,7 @@ class AgentModule(Module):
     @provider
     def provide_query_transform_agent(
         self,
+        qt_config: QueryTransformConfig,
         tool_registry: ToolRegistry,
         metrics_collector: MetricsCollector,
     ) -> QueryTransformAgent:

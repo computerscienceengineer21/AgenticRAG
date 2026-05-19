@@ -1,0 +1,142 @@
+# ============================================================
+# QueryTransformAgent — Default Configuration
+# ============================================================
+# All behaviour is driven by this file.
+# No hardcoded logic in source code.
+# ============================================================
+
+# ---- LLM provider --------------------------------------------------
+llm:
+  provider: openai
+  model: gpt-4o-mini
+  temperature: 0.0        # deterministic outputs
+  max_tokens: 1024
+  timeout_seconds: 30.0
+  max_retries: 3
+
+# ---- Retrieval strategy defaults -----------------------------------
+default_retrieval_strategy: hybrid
+strategy_selection_enabled: true
+
+# ---- Query generation limits ---------------------------------------
+max_rewritten_queries: 3
+max_keyword_queries: 3
+max_semantic_queries: 3
+max_decomposed_queries: 5
+
+# ---- Quality thresholds --------------------------------------------
+ambiguity_threshold: 0.6    # trigger rewrite above this score
+confidence_threshold: 0.5   # warn if output confidence is below this
+
+# ---- Prompt management ---------------------------------------------
+prompt_version: v1
+prompt_overrides: {}        # override any prompt key here
+
+# ---- Domain injection (optional) -----------------------------------
+domain_context: null        # e.g. "enterprise software documentation"
+ontology_terms: []          # e.g. ["RAG", "LLM", "vector store"]
+
+# ---- Observability -------------------------------------------------
+enable_tracing: true
+enable_token_tracking: true
+
+# ---- Tool pipeline -------------------------------------------------
+# Tools execute in ascending `order`.
+# Set enabled: false to disable a tool without removing it.
+# depends_on: tool is skipped if any listed tool failed.
+# Extra keys under `config:` are passed to the tool as ToolConfig extras.
+tools:
+  - name: ambiguity_detection
+    enabled: true
+    order: 10
+    depends_on: []
+    config:
+      timeout_seconds: 15.0
+
+  - name: acronym_expansion
+    enabled: true
+    order: 20
+    depends_on: []
+    config:
+      timeout_seconds: 15.0
+
+  - name: entity_extraction
+    enabled: true
+    order: 30
+    depends_on: []
+    config:
+      timeout_seconds: 20.0
+
+  - name: temporal_constraint
+    enabled: true
+    order: 40
+    depends_on: []
+    config:
+      timeout_seconds: 15.0
+
+  - name: query_rewrite
+    enabled: true
+    order: 50
+    depends_on: []
+    config:
+      max_queries: 3
+      timeout_seconds: 20.0
+
+  - name: keyword_generation
+    enabled: true
+    order: 60
+    depends_on: []
+    config:
+      max_queries: 3
+      timeout_seconds: 20.0
+
+  - name: semantic_expansion
+    enabled: true
+    order: 70
+    depends_on: []
+    config:
+      max_queries: 3
+      timeout_seconds: 20.0
+
+  - name: synonym_expansion
+    enabled: true
+    order: 80
+    depends_on: []
+    config:
+      timeout_seconds: 15.0
+
+  - name: query_expansion
+    enabled: true
+    order: 90
+    depends_on: []   # LLM-free, no deps needed
+    config: {}
+
+  - name: decomposition
+    enabled: true
+    order: 100
+    depends_on: []
+    config:
+      max_queries: 5
+      timeout_seconds: 25.0
+
+  - name: metadata_inference
+    enabled: true
+    order: 110
+    depends_on: [entity_extraction]
+    config:
+      timeout_seconds: 20.0
+
+  - name: hyde
+    enabled: true
+    order: 120
+    depends_on: []
+    config:
+      timeout_seconds: 20.0
+
+  - name: retrieval_strategy
+    enabled: true
+    order: 130
+    # Runs last — uses all accumulated state signals
+    depends_on: [entity_extraction, temporal_constraint]
+    config:
+      timeout_seconds: 20.0
