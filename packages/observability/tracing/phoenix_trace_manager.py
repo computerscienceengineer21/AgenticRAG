@@ -24,7 +24,6 @@ from opentelemetry import trace as otel_trace
 from opentelemetry.trace import SpanKind, StatusCode
 
 from packages.observability.attributes import SpanAttributes
-from packages.observability.manager import ObservabilityManager
 from packages.orchestration.trace_manager import Span, TraceManager
 
 logger = structlog.get_logger(__name__)
@@ -49,7 +48,7 @@ class PhoenixTraceManager(TraceManager):
         await trace_manager.end_span(span)
     """
 
-    def __init__(self, obs_manager: ObservabilityManager) -> None:
+    def __init__(self, obs_manager) -> None:
         """
         Args:
             obs_manager: The platform ObservabilityManager.
