@@ -28,6 +28,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from packages.core.context import ExecutionContext
 from packages.core.registry import StrategyRegistry, ToolRegistry
+from packages.shared.types import Document
 from packages.ingestion.parsing_agent import ParsingAgent
 from packages.ingestion.chunking_agent import ChunkingAgent
 from packages.ingestion.embedding_agent import EmbeddingAgent
@@ -90,8 +91,9 @@ async def run(pdf_path: str, chunk_size: int, overlap: int,
     # ── 1. Parse ─────────────────────────────────────────────────────────────
     print_section(f"Step 1 · Parsing  →  {pdf_path}")
 
+    seed_documents = [Document(id=os.path.basename(pdf_path), content="", source=pdf_path)]
     documents = await parsing_agent.parse(
-        documents=pdf_path,
+        documents=seed_documents,
         strategy="pypdf",
         context=context,
     )

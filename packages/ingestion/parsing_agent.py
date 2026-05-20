@@ -521,7 +521,8 @@ class ParsingAgent(BaseAgent):
         self.strategy_registry = strategy_registry
 
     @trace_agent()
-    def _resolve_strategy_name(self, input_data: AgentInput, path: str, hints: Dict[str, Any]) -> tuple[str, List[str]]:
+    @trace_agent()
+    async def _resolve_strategy_name(self, input_data: AgentInput, path: str, hints: Dict[str, Any]) -> tuple[str, List[str]]:
         forced = input_data.parameters.get("strategy")
         if forced:
             return str(forced), [f"forced_strategy={forced}"]
@@ -549,7 +550,7 @@ class ParsingAgent(BaseAgent):
         traces: List[List[str]] = []
 
         for task in tasks:
-            strategy_name, decision_path = self._resolve_strategy_name(input_data, task.path, task.hints)
+            strategy_name, decision_path = await self._resolve_strategy_name(input_data, task.path, task.hints)
             strategies_used.append(strategy_name)
             traces.append(decision_path)
             try:
