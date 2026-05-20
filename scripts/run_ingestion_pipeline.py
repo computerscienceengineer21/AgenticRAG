@@ -26,7 +26,7 @@ import os
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from packages.ingestion.pipeline import IngestionConfig, IngestionPipeline
+from agentic_rag.ingestion import DocumentIngestionPipeline, IngestionConfig, IngestionResult
 
 
 # ── Printers ──────────────────────────────────────────────────────────────────
@@ -83,7 +83,7 @@ async def run(pdf_paths, config: IngestionConfig):
     for p in pdf_paths:
         print(f"  • {p}")
 
-    pipeline = IngestionPipeline(config)
+    pipeline = DocumentIngestionPipeline(config)
 
     # Run parse + chunk manually first so we can print intermediate results,
     # then call pipeline.run() for the full flow.
@@ -132,7 +132,6 @@ async def run(pdf_paths, config: IngestionConfig):
     print(f"    {config.faiss_index_path}/chunks.pkl")
 
     # ── Summary ───────────────────────────────────────────────────────────────
-    from packages.ingestion.pipeline import IngestionResult
     result = IngestionResult(
         pdf_paths=pdf_paths,
         documents=docs,

@@ -7,6 +7,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from agentic_rag.query import UserQueryPipeline
 from packages.core.context import ExecutionContext
 from packages.orchestration.orchestrator import GlobalOrchestrator
 from packages.shared.types import GenerationResult, Query
@@ -48,10 +49,17 @@ def get_orchestrator(request: Request) -> GlobalOrchestrator:
     return injector.get(GlobalOrchestrator)
 
 
+def get_query_pipeline(
+    orchestrator: GlobalOrchestrator = Depends(get_orchestrator),
+) -> UserQueryPipeline:
+    """Get modular query pipeline facade."""
+    return UserQueryPipeline(orchestrator=orchestrator)
+
+
 @router.post("/query", response_model=QueryResponse)
 async def execute_query(
     request: QueryRequest,
-    orchestrator: GlobalOrchestrator = Depends(get_orchestrator),
+    query_pipeline: UserQueryPipeline = Depends(get_query_pipeline),
 ) -> QueryResponse:
     """
     Execute a query through the RAG pipeline.
@@ -80,7 +88,7 @@ async def execute_query(
         )
         
         # Execute query
-        result = await orchestrator.execute_query(query, context)
+        result = await query_pipeline.run(query, context)
         
         if not result.success:
             raise HTTPException(status_code=500, detail=result.error)
