@@ -8,7 +8,7 @@ from packages.core.strategies.base import Strategy
 from packages.shared.types import Chunk, GenerationResult
 
 
-class GenerationStrategy(ABC, Strategy[dict[str, Any], GenerationResult]):
+class GenerationStrategy(Strategy[dict[str, Any], GenerationResult]):
     """
     Abstract base class for generation strategies.
 

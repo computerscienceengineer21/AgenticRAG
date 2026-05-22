@@ -2,7 +2,7 @@
 Ingestion Pipeline
 ==================
 
-Implements the full ingestion flow from the diagram:
+Implements the full ingestion flow:
 
     PDF-1, PDF-2, PDF-3
           │
@@ -19,18 +19,13 @@ Implements the full ingestion flow from the diagram:
         Chunks
           │
           ▼
-    Model Selection
-     ┌────┴────┐
-  English   (Multilingual — skipped per requirements)
-     │
-   NOMIC  ──generalise──►  BAAI/bge-m3  (BGEMultilingualEmbedding)
-                                │
-                                ▼
-                           Embeddings
-                                │
-                                ▼
-                     Store in FAISS vector index
-                     (PCA / multilingual branch skipped)
+    Embedding (BAAI/bge-m3)
+          │
+          ▼
+     Embeddings
+          │
+          ▼
+    Store in Qdrant vector store
 """
 
 import asyncio
@@ -64,33 +59,30 @@ class IngestionConfig:
         chunk_size          Characters per chunk
         chunk_overlap       Overlap between consecutive chunks
         device              Inference device for embedding models
-        intermediate_model  English-path model (Nomic) — used for selection step
-        final_model         Converging model (BGE-M3) — used for final embeddings
-        faiss_index_path    Where to persist the FAISS index
+        embedding_model     Embedding model (BGE-M3) — used for embeddings
+        qdrant_url          Qdrant server URL (use ":memory:" for in-memory mode)
+        qdrant_collection   Qdrant collection name
         batch_size          Chunks per embedding batch
+        use_in_memory       Use in-memory Qdrant (no server needed)
     """
     chunk_size: int = 300
     chunk_overlap: int = 50
     device: str = "cpu"
-    intermediate_model: str = "nomic-ai/nomic-embed-text-v1.5"
-    final_model: str = "BAAI/bge-m3"
-    faiss_index_path: str = "faiss_index"
+    embedding_model: str = "BAAI/bge-m3"
+    qdrant_url: str = "http://localhost:6333"
+    qdrant_collection: str = "documents"
     batch_size: int = 16
+    use_in_memory: bool = False
 
 
-# ── Model Selector ────────────────────────────────────────────────────────────
+# ── Language Detector ─────────────────────────────────────────────────────────
 
-class ModelSelector:
+class LanguageDetector:
     """
-    Decides which embedding strategy to use based on document language.
-
-    From the diagram:
-      English documents  →  Nomic  →  generalise  →  BGE-multilingual
-      Multilingual docs  →  (skipped per requirements)  →  BGE-multilingual
-
-    In both cases the FINAL embedding model is BGEMultilingualEmbedding (bge-m3).
-    The intermediate Nomic step is the "E Model selection" node — it acts as a
-    quality gate / generalisation step before handing off to bge-m3.
+    Detects document language for logging and analytics purposes.
+    
+    Note: With BGE-M3, we use the same embedding model for all languages,
+    so this is primarily for observability and metadata.
     """
 
     @staticmethod
@@ -106,85 +98,133 @@ class ModelSelector:
         ratio = non_ascii / max(len(sample), 1)
         return "multilingual" if ratio > 0.15 else "english"
 
-    @staticmethod
-    def select_intermediate_strategy(language: str, config: IngestionConfig) -> str:
-        """
-        Returns the strategy name for the intermediate (selection) step.
-        English → nomic.  Multilingual branch is skipped per requirements.
-        """
-        # Both paths converge to bge_multilingual; for English we run Nomic first.
-        return "nomic" if language == "english" else "bge_multilingual"
 
+# ── Vector Store (Qdrant) ────────────────────────────────────────────────────
 
-# ── Vector Store (FAISS) ──────────────────────────────────────────────────────
-
-class FAISSVectorStore:
+class QdrantVectorStore:
     """
-    Lightweight FAISS wrapper for storing and persisting chunk embeddings.
-
-    Stores:
-      - The FAISS flat-IP index (inner-product on unit vectors = cosine sim)
-      - A parallel list of Chunk objects for metadata retrieval
+    Qdrant vector store for storing and retrieving chunk embeddings.
+    
+    Features:
+      - Automatic collection creation with proper configuration
+      - Batch insertion for efficiency
+      - Metadata storage alongside vectors
+      - Cosine similarity search
+      - In-memory mode for development (no server needed)
     """
 
-    def __init__(self, index_path: str) -> None:
-        self.index_path = index_path
-        self._index = None
+    def __init__(self, url: str, collection_name: str, use_in_memory: bool = False) -> None:
+        self.url = url if not use_in_memory else ":memory:"
+        self.collection_name = collection_name
+        self.use_in_memory = use_in_memory
+        self._client = None
         self._chunks: List[Chunk] = []
 
-    def _get_or_create_index(self, dim: int):
-        try:
-            import faiss  # type: ignore
-        except ImportError as exc:
-            raise ImportError(
-                "faiss-cpu is required for vector storage.\n"
-                "Install it with:  pip install faiss-cpu"
-            ) from exc
+    def _get_client(self):
+        """Lazy initialization of Qdrant client."""
+        if self._client is None:
+            try:
+                from qdrant_client import QdrantClient  # type: ignore
+            except ImportError as exc:
+                raise ImportError(
+                    "qdrant-client is required for vector storage.\n"
+                    "Install it with:  pip install qdrant-client"
+                ) from exc
+            
+            if self.use_in_memory:
+                logger.info("qdrant_using_in_memory_mode")
+                self._client = QdrantClient(":memory:")
+            else:
+                self._client = QdrantClient(url=self.url)
+        return self._client
 
-        if self._index is None:
-            self._index = faiss.IndexFlatIP(dim)  # inner product on unit vectors
-        return self._index
+    def _ensure_collection(self, dim: int) -> None:
+        """Create collection if it doesn't exist."""
+        from qdrant_client.models import Distance, VectorParams  # type: ignore
+
+        client = self._get_client()
+        
+        # Check if collection exists
+        collections = client.get_collections().collections
+        exists = any(c.name == self.collection_name for c in collections)
+        
+        if not exists:
+            client.create_collection(
+                collection_name=self.collection_name,
+                vectors_config=VectorParams(
+                    size=dim,
+                    distance=Distance.COSINE,
+                ),
+            )
+            logger.info("qdrant_collection_created", 
+                       collection=self.collection_name, 
+                       dimension=dim)
 
     def add(self, chunks: List[Chunk]) -> None:
-        """Add embedded chunks to the index."""
-        import numpy as np
+        """Add embedded chunks to Qdrant."""
+        from qdrant_client.models import PointStruct  # type: ignore
 
         embedded = [c for c in chunks if c.embedding is not None]
         if not embedded:
             return
 
         dim = len(embedded[0].embedding)
-        index = self._get_or_create_index(dim)
+        self._ensure_collection(dim)
 
-        vectors = np.array([c.embedding for c in embedded], dtype="float32")
-        index.add(vectors)
+        client = self._get_client()
+        
+        # Prepare points for batch insertion
+        points = []
+        for idx, chunk in enumerate(embedded):
+            point = PointStruct(
+                id=len(self._chunks) + idx,
+                vector=chunk.embedding,
+                payload={
+                    "chunk_id": chunk.id,
+                    "content": chunk.content,
+                    "document_id": chunk.document_id,
+                    "chunk_index": chunk.chunk_index,
+                    "metadata": chunk.metadata,
+                }
+            )
+            points.append(point)
+
+        # Batch insert
+        client.upsert(
+            collection_name=self.collection_name,
+            points=points,
+        )
+        
         self._chunks.extend(embedded)
+        logger.info("qdrant_chunks_added", 
+                   count=len(embedded), 
+                   total=len(self._chunks),
+                   collection=self.collection_name)
 
-        logger.info("faiss_chunks_added", count=len(embedded), total=len(self._chunks))
-
-    def save(self) -> None:
-        """Persist the index and chunk metadata to disk."""
-        import pickle
-        import faiss  # type: ignore
-
-        os.makedirs(self.index_path, exist_ok=True)
-        faiss.write_index(self._index, os.path.join(self.index_path, "index.faiss"))
-
-        with open(os.path.join(self.index_path, "chunks.pkl"), "wb") as f:
-            pickle.dump(self._chunks, f)
-
-        logger.info("faiss_index_saved", path=self.index_path, total=len(self._chunks))
-
-    def load(self) -> None:
-        """Load a previously saved index from disk."""
-        import pickle
-        import faiss  # type: ignore
-
-        self._index = faiss.read_index(os.path.join(self.index_path, "index.faiss"))
-        with open(os.path.join(self.index_path, "chunks.pkl"), "rb") as f:
-            self._chunks = pickle.load(f)
-
-        logger.info("faiss_index_loaded", path=self.index_path, total=len(self._chunks))
+    def search(self, query_vector: List[float], top_k: int = 5) -> List[Chunk]:
+        """Search for similar chunks."""
+        client = self._get_client()
+        
+        results = client.search(
+            collection_name=self.collection_name,
+            query_vector=query_vector,
+            limit=top_k,
+        )
+        
+        # Convert results back to Chunk objects
+        chunks = []
+        for result in results:
+            chunk = Chunk(
+                id=result.payload["chunk_id"],
+                content=result.payload["content"],
+                document_id=result.payload["document_id"],
+                chunk_index=result.payload["chunk_index"],
+                metadata=result.payload["metadata"],
+                embedding=result.vector,
+            )
+            chunks.append(chunk)
+        
+        return chunks
 
     @property
     def total_chunks(self) -> int:
@@ -201,9 +241,9 @@ class IngestionResult:
     chunks: List[Chunk]
     embedded_chunks: List[Chunk]
     detected_language: str
-    intermediate_model_used: str
-    final_model_used: str
-    vector_store_path: str
+    embedding_model_used: str
+    vector_store_url: str
+    vector_store_collection: str
     stats: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -211,10 +251,10 @@ class IngestionResult:
 
 class IngestionPipeline:
     """
-    Full ingestion pipeline matching the diagram:
+    Full ingestion pipeline using BGE-M3 embeddings and Qdrant vector store.
 
-        PDFs → Parse → Chunk → Model Selection → Embed (Nomic) →
-        Generalise → Embed (BGE-M3) → Store in FAISS
+    Pipeline flow:
+        PDFs → Parse → Chunk → Embed (BGE-M3) → Store in Qdrant
 
     Usage:
         pipeline = IngestionPipeline(config)
@@ -224,8 +264,12 @@ class IngestionPipeline:
     def __init__(self, config: Optional[IngestionConfig] = None) -> None:
         self.config = config or IngestionConfig()
         self._build_agents()
-        self.vector_store = FAISSVectorStore(self.config.faiss_index_path)
-        self.model_selector = ModelSelector()
+        self.vector_store = QdrantVectorStore(
+            url=self.config.qdrant_url,
+            collection_name=self.config.qdrant_collection,
+            use_in_memory=self.config.use_in_memory
+        )
+        self.language_detector = LanguageDetector()
 
     def _build_agents(self) -> None:
         """Wire up agents and register all strategies."""
@@ -238,8 +282,7 @@ class IngestionPipeline:
         # Chunking
         registry.register_strategy("chunking", "fixed", FixedChunking)
 
-        # Embedding — both models registered
-        registry.register_strategy("embedding", "nomic",            NomicEmbedding)
+        # Embedding — BGE-M3 for all documents
         registry.register_strategy("embedding", "bge_multilingual", BGEMultilingualEmbedding)
 
         self.parsing_agent   = ParsingAgent(registry, tool_registry)
@@ -254,7 +297,14 @@ class IngestionPipeline:
         logger.info("pipeline_step_parse", num_files=len(pdf_paths))
         documents: List[Document] = []
         for path in pdf_paths:
-            docs = await self.parsing_agent.parse(documents=path, strategy="pypdf", context=ctx)
+            # Create a Document object with the file path
+            input_doc = Document(
+                id=f"input_{os.path.basename(path)}",
+                content="",  # Content will be populated by the parser
+                source=path,  # Set source to the file path
+                metadata={"path": path, "type": "pdf"}
+            )
+            docs = await self.parsing_agent.parse(documents=[input_doc], strategy="pypdf", context=ctx)
             documents.extend(docs)
         logger.info("parse_complete", num_documents=len(documents))
         return documents
@@ -271,63 +321,37 @@ class IngestionPipeline:
         logger.info("chunk_complete", num_chunks=len(chunks))
         return chunks
 
-    async def _embed_intermediate(
-        self, chunks: List[Chunk], strategy: str, ctx: ExecutionContext
-    ) -> List[Chunk]:
+    async def _embed(self, chunks: List[Chunk], ctx: ExecutionContext) -> List[Chunk]:
         """
-        Step 3a — Intermediate embedding (Model Selection node in diagram).
-        For English docs this runs Nomic as the selection/generalisation step.
-        """
-        from packages.shared.types import AgentInput
-
-        model_name = (
-            self.config.intermediate_model if strategy == "nomic"
-            else self.config.final_model
-        )
-        logger.info("pipeline_step_intermediate_embed", strategy=strategy, model=model_name)
-
-        agent_input = AgentInput(
-            data=chunks,
-            parameters={
-                "strategy":   strategy,
-                "model_name": model_name,
-                "device":     self.config.device,
-                "batch_size": self.config.batch_size,
-            },
-        )
-        result = await self.embedding_agent.execute(agent_input, ctx)
-        if not result.success:
-            raise RuntimeError(f"Intermediate embedding failed: {result.error}")
-        return result.data
-
-    async def _embed_final(self, chunks: List[Chunk], ctx: ExecutionContext) -> List[Chunk]:
-        """
-        Step 3b — Final embedding with BGE-M3 (converging node in diagram).
-        Overwrites the intermediate embeddings with the final production vectors.
+        Step 3 — Embed chunks using BGE-M3.
+        
+        BGE-M3 is a multilingual embedding model that works well for all languages,
+        so we use it directly without intermediate steps.
         """
         from packages.shared.types import AgentInput
 
-        logger.info("pipeline_step_final_embed", model=self.config.final_model)
+        logger.info("pipeline_step_embed", model=self.config.embedding_model)
 
         agent_input = AgentInput(
             data=chunks,
             parameters={
                 "strategy":   "bge_multilingual",
-                "model_name": self.config.final_model,
+                "model_name": self.config.embedding_model,
                 "device":     self.config.device,
                 "batch_size": self.config.batch_size,
             },
         )
         result = await self.embedding_agent.execute(agent_input, ctx)
         if not result.success:
-            raise RuntimeError(f"Final embedding failed: {result.error}")
+            raise RuntimeError(f"Embedding failed: {result.error}")
         return result.data
 
     async def _store(self, chunks: List[Chunk]) -> None:
-        """Step 4 — Store embeddings in FAISS."""
-        logger.info("pipeline_step_store")
+        """Step 4 — Store embeddings in Qdrant."""
+        logger.info("pipeline_step_store", 
+                   collection=self.config.qdrant_collection,
+                   url=self.config.qdrant_url)
         self.vector_store.add(chunks)
-        self.vector_store.save()
 
     # ── Public entry point ────────────────────────────────────────────────────
 
@@ -350,21 +374,14 @@ class IngestionPipeline:
         # 2. Chunk
         chunks = await self._chunk(documents, ctx)
 
-        # 3. Model selection — detect language
-        language = self.model_selector.detect_language(chunks)
-        intermediate_strategy = self.model_selector.select_intermediate_strategy(
-            language, self.config
-        )
-        logger.info("model_selection", detected_language=language,
-                    intermediate_strategy=intermediate_strategy)
+        # 3. Detect language (for observability)
+        language = self.language_detector.detect_language(chunks)
+        logger.info("language_detected", language=language)
 
-        # 3a. Intermediate embedding (Nomic for English)
-        chunks = await self._embed_intermediate(chunks, intermediate_strategy, ctx)
+        # 4. Embed with BGE-M3
+        chunks = await self._embed(chunks, ctx)
 
-        # 3b. Final embedding — BGE-M3 (converging node)
-        chunks = await self._embed_final(chunks, ctx)
-
-        # 4. Store in FAISS
+        # 5. Store in Qdrant
         await self._store(chunks)
 
         result = IngestionResult(
@@ -373,9 +390,9 @@ class IngestionPipeline:
             chunks=chunks,
             embedded_chunks=[c for c in chunks if c.embedding is not None],
             detected_language=language,
-            intermediate_model_used=self.config.intermediate_model,
-            final_model_used=self.config.final_model,
-            vector_store_path=self.config.faiss_index_path,
+            embedding_model_used=self.config.embedding_model,
+            vector_store_url=self.config.qdrant_url,
+            vector_store_collection=self.config.qdrant_collection,
             stats={
                 "num_pdfs":      len(pdf_paths),
                 "num_documents": len(documents),
