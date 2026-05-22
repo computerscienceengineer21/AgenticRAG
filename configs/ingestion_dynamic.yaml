@@ -1,0 +1,56 @@
+defaults:
+  parsers: ["unstructured", "tika_parser"]
+  chunkers: ["fixed", "hierarchical"]
+  fallback_chain: ["unstructured_hi_res", "pytesseract", "tika_parser"]
+
+extensions:
+  pdf:
+    parsers: ["unstructured_fast", "pdfplumber", "unstructured_hi_res"]
+    chunkers: ["hierarchical", "semantic", "fixed"]
+    table_mode: "adaptive"
+    multimodal_mode: "layout_aware"
+  docx:
+    parsers: ["unstructured", "tika_parser"]
+    chunkers: ["hierarchical", "fixed"]
+  md:
+    parsers: ["marker_txt", "text_parser"]
+    chunkers: ["fixed", "semantic"]
+  markdown:
+    parsers: ["marker_txt", "text_parser"]
+    chunkers: ["fixed", "semantic"]
+  html:
+    parsers: ["unstructured", "tika_parser"]
+    chunkers: ["hierarchical", "fixed"]
+  htm:
+    parsers: ["unstructured", "tika_parser"]
+    chunkers: ["hierarchical", "fixed"]
+
+categories:
+  academic_paper:
+    parsers: ["unstructured_hi_res", "pdfplumber", "unstructured_fast"]
+    chunkers: ["hierarchical", "semantic"]
+    table_mode: "docling_like"
+  legal_contract:
+    parsers: ["unstructured_hi_res", "unstructured"]
+    chunkers: ["hierarchical", "fixed"]
+  financial_report:
+    parsers: ["pdfplumber", "unstructured_hi_res", "unstructured"]
+    chunkers: ["structure_aware", "hierarchical", "fixed"]
+    table_mode: "high_precision"
+  technical_documentation:
+    parsers: ["unstructured", "marker_txt"]
+    chunkers: ["hierarchical", "semantic", "fixed"]
+  markdown_knowledge_base:
+    parsers: ["marker_txt", "text_parser"]
+    chunkers: ["fixed", "semantic"]
+  structured_tables:
+    parsers: ["pdfplumber", "unstructured"]
+    chunkers: ["structure_aware", "fixed"]
+  scanned_document:
+    parsers: ["pytesseract", "unstructured_hi_res", "sarvam_vision"]
+    chunkers: ["fixed", "hierarchical"]
+    require_ocr: true
+  mixed_multimodal_document:
+    parsers: ["unstructured_hi_res", "unstructured"]
+    chunkers: ["hierarchical", "semantic"]
+    multimodal_mode: "mixed"
