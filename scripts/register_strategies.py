@@ -10,6 +10,7 @@ from packages.generation.strategies import (
     StructuredGeneration,
 )
 from packages.ingestion.strategies.chunking import (
+    AgenticChunking,
     FixedChunking,
     HierarchicalChunking,
     LateChunking,

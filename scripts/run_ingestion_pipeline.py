@@ -9,14 +9,20 @@ Usage:
     python scripts/run_ingestion_pipeline.py <pdf1> [pdf2] [pdf3] [options]
 
 Options:
-    --chunk-size   INT   Characters per chunk          (default: 300)
-    --overlap      INT   Overlap chars between chunks  (default: 50)
-    --device       STR   cpu | cuda | mps              (default: cpu)
-    --index-path   STR   FAISS index output directory  (default: faiss_index)
-    --batch-size   INT   Embedding batch size          (default: 16)
+    --chunk-size        INT   Characters per chunk          (default: 300)
+    --overlap           INT   Overlap chars between chunks  (default: 50)
+    --device            STR   cpu | cuda | mps              (default: cpu)
+    --qdrant-url        STR   Qdrant server URL             (default: http://localhost:6333)
+    --qdrant-collection STR   Qdrant collection name        (default: documents)
+    --batch-size        INT   Embedding batch size          (default: 16)
+    --in-memory               Use in-memory Qdrant (no server needed)
 
 Example:
+    # With Qdrant server
     python scripts/run_ingestion_pipeline.py docs/doc1.pdf docs/doc2.pdf --chunk-size 300
+    
+    # Without Qdrant server (in-memory mode)
+    python scripts/run_ingestion_pipeline.py docs/doc1.pdf --in-memory
 """
 
 import asyncio
@@ -25,7 +31,7 @@ import sys
 import os
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
+from packages.observability.decorators import trace_agent, trace_ingestion
 from agentic_rag.ingestion import DocumentIngestionPipeline, IngestionConfig, IngestionResult
 
 
@@ -69,9 +75,10 @@ def print_stats(result):
     print(f"  Chunks embedded     : {len(result.embedded_chunks)}")
     print(f"  Embedding dim       : {result.stats['embedding_dim']}")
     print(f"  Detected language   : {result.detected_language}")
-    print(f"  Intermediate model  : {result.intermediate_model_used}")
-    print(f"  Final model         : {result.final_model_used}")
-    print(f"  FAISS index saved   : {result.vector_store_path}/")
+    print(f"  Embedding model     : {result.embedding_model_used}")
+    print(f"  Vector store        : Qdrant")
+    print(f"  Qdrant URL          : {result.vector_store_url}")
+    print(f"  Collection          : {result.vector_store_collection}")
     print()
 
 
@@ -100,36 +107,25 @@ async def run(pdf_paths, config: IngestionConfig):
     print(f"\n  Total chunks: {len(chunks)}")
     print_chunks(chunks, show_embeddings=False)
 
-    # ── Step 3: Model Selection ───────────────────────────────────────────────
-    section("Step 3 · Model Selection")
-    language = pipeline.model_selector.detect_language(chunks)
-    strategy = pipeline.model_selector.select_intermediate_strategy(language, config)
+    # ── Step 3: Language Detection ────────────────────────────────────────────
+    section("Step 3 · Language Detection")
+    language = pipeline.language_detector.detect_language(chunks)
     print(f"\n  Detected language    : {language}")
-    print(f"  Intermediate model   : {config.intermediate_model}  (strategy={strategy})")
-    print(f"  Final model          : {config.final_model}  (strategy=bge_multilingual)")
+    print(f"  Embedding model      : {config.embedding_model}")
 
-    # ── Step 3a: Intermediate Embed (Nomic) ───────────────────────────────────
-    section(f"Step 3a · Intermediate Embedding  [{config.intermediate_model}]")
+    # ── Step 4: Embedding (BGE-M3) ────────────────────────────────────────────
+    section(f"Step 4 · Embedding  [{config.embedding_model}]")
     print(f"\n  Loading model — first run will download weights...")
-    chunks = await pipeline._embed_intermediate(chunks, strategy, ctx_preview)
-    print(f"\n  Done. Sample (first chunk):")
-    print_chunks(chunks[:1], show_embeddings=True)
-
-    # ── Step 3b: Final Embed (BGE-M3) ─────────────────────────────────────────
-    section(f"Step 3b · Final Embedding  [{config.final_model}]")
-    print(f"\n  Loading model — first run will download weights...")
-    chunks = await pipeline._embed_final(chunks, ctx_preview)
-    print(f"\n  Done. All chunks with final embeddings:")
+    chunks = await pipeline._embed(chunks, ctx_preview)
+    print(f"\n  Done. All chunks with embeddings:")
     print_chunks(chunks, show_embeddings=True)
 
-    # ── Step 4: Store in FAISS ────────────────────────────────────────────────
-    section(f"Step 4 · Store in FAISS  →  {config.faiss_index_path}/")
-    pipeline.vector_store.add(chunks)
-    pipeline.vector_store.save()
-    print(f"\n  Stored {pipeline.vector_store.total_chunks} chunks in FAISS index.")
-    print(f"  Files written:")
-    print(f"    {config.faiss_index_path}/index.faiss")
-    print(f"    {config.faiss_index_path}/chunks.pkl")
+    # ── Step 5: Store in Qdrant ───────────────────────────────────────────────
+    section(f"Step 5 · Store in Qdrant")
+    print(f"\n  URL        : {config.qdrant_url}")
+    print(f"  Collection : {config.qdrant_collection}")
+    await pipeline._store(chunks)
+    print(f"\n  Stored {pipeline.vector_store.total_chunks} chunks in Qdrant.")
 
     # ── Summary ───────────────────────────────────────────────────────────────
     result = IngestionResult(
@@ -138,9 +134,9 @@ async def run(pdf_paths, config: IngestionConfig):
         chunks=chunks,
         embedded_chunks=[c for c in chunks if c.embedding],
         detected_language=language,
-        intermediate_model_used=config.intermediate_model,
-        final_model_used=config.final_model,
-        vector_store_path=config.faiss_index_path,
+        embedding_model_used=config.embedding_model,
+        vector_store_url=config.qdrant_url,
+        vector_store_collection=config.qdrant_collection,
         stats={
             "num_pdfs":      len(pdf_paths),
             "num_documents": len(docs),
@@ -156,11 +152,14 @@ def main():
         description="Run the full ingestion pipeline on PDF files."
     )
     parser.add_argument("pdfs", nargs="+", help="One or more PDF file paths")
-    parser.add_argument("--chunk-size",  type=int,  default=300)
-    parser.add_argument("--overlap",     type=int,  default=50)
-    parser.add_argument("--device",      default="cpu")
-    parser.add_argument("--index-path",  default="faiss_index")
-    parser.add_argument("--batch-size",  type=int,  default=16)
+    parser.add_argument("--chunk-size",        type=int,  default=300)
+    parser.add_argument("--overlap",           type=int,  default=50)
+    parser.add_argument("--device",            default="cpu")
+    parser.add_argument("--qdrant-url",        default="http://localhost:6333")
+    parser.add_argument("--qdrant-collection", default="documents")
+    parser.add_argument("--batch-size",        type=int,  default=16)
+    parser.add_argument("--in-memory",         action="store_true", 
+                       help="Use in-memory Qdrant (no server needed)")
     args = parser.parse_args()
 
     for p in args.pdfs:
@@ -172,8 +171,10 @@ def main():
         chunk_size=args.chunk_size,
         chunk_overlap=args.overlap,
         device=args.device,
-        faiss_index_path=args.index_path,
+        qdrant_url=args.qdrant_url,
+        qdrant_collection=args.qdrant_collection,
         batch_size=args.batch_size,
+        use_in_memory=args.in_memory,
     )
 
     asyncio.run(run(args.pdfs, config))

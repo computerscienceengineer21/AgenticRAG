@@ -14,6 +14,11 @@ from packages.retrieval.bootstrap import register_retrieval_strategies
 from packages.retrieval.corpus_store import InMemoryCorpusStore
 from packages.retrieval.routing import resolve_retrieval_parameters
 from packages.shared.types import AgentInput, AgentResult, Query, RetrievalResult
+from packages.observability.decorators import (
+    trace_agent, trace_tool, trace_llm, trace_retrieval, 
+    trace_reranker, trace_pipeline, trace_generation, 
+    trace_ingestion, trace_evaluation
+)
 
 logger = structlog.get_logger(__name__)
 
