@@ -1,7 +1,7 @@
 """Ingestion endpoints."""
 
 import structlog
-from typing import Any, Dict, List
+from typing import Any, Dict, List,Annotated
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
@@ -9,6 +9,9 @@ from pydantic import BaseModel, Field
 
 from packages.core.context import ExecutionContext
 from packages.orchestration.orchestrator import GlobalOrchestrator
+import os
+import tempfile
+from packages.shared.types import Document
 
 logger = structlog.get_logger(__name__)
 
@@ -78,60 +81,54 @@ async def ingest_documents(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/ingest/upload")
+@router.post("/ingest/upload", response_model=IngestionResponse)
 async def upload_documents(
-    files: List[UploadFile] = File(...),
+    file: UploadFile = File(...),
     orchestrator: GlobalOrchestrator = Depends(get_orchestrator),
 ) -> IngestionResponse:
-    """
-    Upload and ingest documents.
-    
-    Args:
-        files: Uploaded files
-        orchestrator: Global orchestrator
-        
-    Returns:
-        Ingestion response
-    """
-    logger.info("file_upload_received", num_files=len(files))
-    
+
+    logger.info("file_upload_received", filename=file.filename)
+
     try:
-        # TODO: Process uploaded files
-        # - Save files temporarily
-        # - Extract content
-        # - Create document objects
-        
-        documents = []
-        for file in files:
-            content = await file.read()
-            # TODO: Process file content
-            documents.append({
-                "filename": file.filename,
-                "content": content,
-            })
-        
-        # Create execution context
+        content = await file.read()
+
+        suffix = os.path.splitext(file.filename)[1]
+
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+            tmp.write(content)
+            temp_path = tmp.name
+
+        documents = [
+            Document(
+                id=str(uuid4()),
+                content="",
+                source=temp_path,
+                metadata={
+                    "filename": file.filename,
+                    "content_type": file.content_type,
+                },
+            )
+           ]
+
         context = ExecutionContext()
-        
-        # Execute ingestion
+
         result = await orchestrator.execute_ingestion(documents, context)
-        
+
         if not result.success:
             raise HTTPException(status_code=500, detail=result.error)
-        
+
         ingestion_id = str(uuid4())
-        
+
         return IngestionResponse(
             ingestion_id=ingestion_id,
-            num_documents=len(documents),
+            num_documents=1,
             status="completed",
             metadata=result.metadata,
         )
-        
+
     except Exception as e:
         logger.error("file_upload_failed", error=str(e), exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
-
 
 @router.get("/ingest/{ingestion_id}")
 async def get_ingestion_status(ingestion_id: str) -> Dict[str, Any]:
