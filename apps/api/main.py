@@ -11,7 +11,7 @@ from __future__ import annotations
 import structlog
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
-
+from packages.observability.middleware import instrument_fastapi
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -43,15 +43,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """
     logger.info("application_starting")
 
-    # ---- 1. Observability bootstrap ------------------------------------
-    obs_config = load_observability_config()
-    obs_manager = setup_observability(obs_config)
-    app.state.obs_manager = obs_manager
-
-    # ---- 2. FastAPI instrumentation ------------------------------------
-    from packages.observability.middleware import instrument_fastapi
-    instrument_fastapi(app, obs_manager)
-
     # ---- 3. DI container -----------------------------------------------
     injector = get_injector()
     app.state.injector = injector
@@ -60,10 +51,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     yield
 
-    # ---- Shutdown -------------------------------------------------------
     logger.info("application_shutting_down")
-    obs_manager.shutdown()
+    app.state.obs_manager.shutdown()
     logger.info("application_shutdown_complete")
+
 
 
 def create_app() -> FastAPI:
@@ -75,12 +66,17 @@ def create_app() -> FastAPI:
     """
     settings = get_settings()
 
+    obs_config = load_observability_config()
+    obs_manager = setup_observability(obs_config)
+
     app = FastAPI(
         title=settings.app_name,
         version=settings.app_version,
         description="Enterprise Agentic RAG Platform",
         lifespan=lifespan,
     )
+
+    app.state.obs_manager = obs_manager
 
     # CORS middleware
     app.add_middleware(
@@ -90,6 +86,9 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    # Observability middleware
+    instrument_fastapi(app, obs_manager)
 
     # Include routers
     app.include_router(health.router, prefix="/api/v1", tags=["health"])
