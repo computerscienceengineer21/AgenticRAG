@@ -1,41 +1,10 @@
-"""
-Ingestion Pipeline
-==================
+"""Dynamic agent-driven document ingestion pipeline."""
 
-Implements the full ingestion flow from the diagram:
+from __future__ import annotations
 
-    PDF-1, PDF-2, PDF-3
-          │
-          ▼
-       Parsing  (PyPDFParser)
-          │
-          ▼
-    Parsed Documents
-          │
-          ▼
-       Chunking  (FixedChunking)
-          │
-          ▼
-        Chunks
-          │
-          ▼
-    Model Selection
-     ┌────┴────┐
-  English   (Multilingual — skipped per requirements)
-     │
-   NOMIC  ──generalise──►  BAAI/bge-m3  (BGEMultilingualEmbedding)
-                                │
-                                ▼
-                           Embeddings
-                                │
-                                ▼
-                     Store in FAISS vector index
-                     (PCA / multilingual branch skipped)
-"""
-
-import asyncio
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import structlog
@@ -43,89 +12,22 @@ import structlog
 from packages.core.context import ExecutionContext
 from packages.core.registry import StrategyRegistry, ToolRegistry
 from packages.ingestion.chunking_agent import ChunkingAgent
+from packages.ingestion.decisioning import (
+    DocumentClassifierEngine,
+    IngestionPolicyRouter,
+    ParseQualityEvaluator,
+    detect_document_features,
+)
 from packages.ingestion.embedding_agent import EmbeddingAgent
 from packages.ingestion.parsing_agent import ParsingAgent
-from packages.ingestion.strategies.chunking import FixedChunking
-from packages.ingestion.strategies.embedding import BGEMultilingualEmbedding, NomicEmbedding
-from packages.ingestion.strategies.parsing import PyPDFParser
-from packages.shared.types import Chunk, Document
+from packages.shared.types import AgentInput, Chunk, Document
+from scripts.register_strategies import register_all_strategies
 
 logger = structlog.get_logger(__name__)
 
 
-# ── Config ────────────────────────────────────────────────────────────────────
-
-@dataclass
-class IngestionConfig:
-    """
-    Configuration for the ingestion pipeline.
-
-    Attributes:
-        chunk_size          Characters per chunk
-        chunk_overlap       Overlap between consecutive chunks
-        device              Inference device for embedding models
-        intermediate_model  English-path model (Nomic) — used for selection step
-        final_model         Converging model (BGE-M3) — used for final embeddings
-        faiss_index_path    Where to persist the FAISS index
-        batch_size          Chunks per embedding batch
-    """
-    chunk_size: int = 300
-    chunk_overlap: int = 50
-    device: str = "cpu"
-    intermediate_model: str = "nomic-ai/nomic-embed-text-v1.5"
-    final_model: str = "BAAI/bge-m3"
-    faiss_index_path: str = "faiss_index"
-    batch_size: int = 16
-
-
-# ── Model Selector ────────────────────────────────────────────────────────────
-
-class ModelSelector:
-    """
-    Decides which embedding strategy to use based on document language.
-
-    From the diagram:
-      English documents  →  Nomic  →  generalise  →  BGE-multilingual
-      Multilingual docs  →  (skipped per requirements)  →  BGE-multilingual
-
-    In both cases the FINAL embedding model is BGEMultilingualEmbedding (bge-m3).
-    The intermediate Nomic step is the "E Model selection" node — it acts as a
-    quality gate / generalisation step before handing off to bge-m3.
-    """
-
-    @staticmethod
-    def detect_language(chunks: List[Chunk]) -> str:
-        """
-        Simple heuristic: sample the first chunk and check for non-ASCII ratio.
-        Returns "english" or "multilingual".
-        """
-        if not chunks:
-            return "english"
-        sample = " ".join(c.content for c in chunks[:5])
-        non_ascii = sum(1 for ch in sample if ord(ch) > 127)
-        ratio = non_ascii / max(len(sample), 1)
-        return "multilingual" if ratio > 0.15 else "english"
-
-    @staticmethod
-    def select_intermediate_strategy(language: str, config: IngestionConfig) -> str:
-        """
-        Returns the strategy name for the intermediate (selection) step.
-        English → nomic.  Multilingual branch is skipped per requirements.
-        """
-        # Both paths converge to bge_multilingual; for English we run Nomic first.
-        return "nomic" if language == "english" else "bge_multilingual"
-
-
-# ── Vector Store (FAISS) ──────────────────────────────────────────────────────
-
 class FAISSVectorStore:
-    """
-    Lightweight FAISS wrapper for storing and persisting chunk embeddings.
-
-    Stores:
-      - The FAISS flat-IP index (inner-product on unit vectors = cosine sim)
-      - A parallel list of Chunk objects for metadata retrieval
-    """
+    """Minimal FAISS wrapper kept for backward compatibility with existing scripts."""
 
     def __init__(self, index_path: str) -> None:
         self.index_path = index_path
@@ -133,69 +35,58 @@ class FAISSVectorStore:
         self._chunks: List[Chunk] = []
 
     def _get_or_create_index(self, dim: int):
-        try:
-            import faiss  # type: ignore
-        except ImportError as exc:
-            raise ImportError(
-                "faiss-cpu is required for vector storage.\n"
-                "Install it with:  pip install faiss-cpu"
-            ) from exc
+        import faiss  # type: ignore
 
         if self._index is None:
-            self._index = faiss.IndexFlatIP(dim)  # inner product on unit vectors
+            self._index = faiss.IndexFlatIP(dim)
         return self._index
 
     def add(self, chunks: List[Chunk]) -> None:
-        """Add embedded chunks to the index."""
         import numpy as np
 
         embedded = [c for c in chunks if c.embedding is not None]
         if not embedded:
             return
-
         dim = len(embedded[0].embedding)
         index = self._get_or_create_index(dim)
-
         vectors = np.array([c.embedding for c in embedded], dtype="float32")
         index.add(vectors)
         self._chunks.extend(embedded)
 
-        logger.info("faiss_chunks_added", count=len(embedded), total=len(self._chunks))
-
     def save(self) -> None:
-        """Persist the index and chunk metadata to disk."""
-        import pickle
         import faiss  # type: ignore
+        import pickle
 
+        if self._index is None:
+            return
         os.makedirs(self.index_path, exist_ok=True)
         faiss.write_index(self._index, os.path.join(self.index_path, "index.faiss"))
-
         with open(os.path.join(self.index_path, "chunks.pkl"), "wb") as f:
             pickle.dump(self._chunks, f)
-
-        logger.info("faiss_index_saved", path=self.index_path, total=len(self._chunks))
-
-    def load(self) -> None:
-        """Load a previously saved index from disk."""
-        import pickle
-        import faiss  # type: ignore
-
-        self._index = faiss.read_index(os.path.join(self.index_path, "index.faiss"))
-        with open(os.path.join(self.index_path, "chunks.pkl"), "rb") as f:
-            self._chunks = pickle.load(f)
-
-        logger.info("faiss_index_loaded", path=self.index_path, total=len(self._chunks))
 
     @property
     def total_chunks(self) -> int:
         return len(self._chunks)
 
 
-# ── Pipeline Result ───────────────────────────────────────────────────────────
+@dataclass
+class IngestionConfig:
+    chunk_size: int = 512
+    chunk_overlap: int = 50
+    device: str = "cpu"
+    intermediate_model: str = "nomic-ai/nomic-embed-text-v1.5"
+    final_model: str = "BAAI/bge-m3"
+    faiss_index_path: str = "faiss_index"
+    batch_size: int = 16
+    policy_path: str = "configs/ingestion_dynamic.yaml"
+    quality_min_score: float = 0.5
+    quality_max_garbled_ratio: float = 0.25
+    enable_embeddings: bool = True
+    persist_index: bool = False
+
 
 @dataclass
 class IngestionResult:
-    """Summary of a completed ingestion run."""
     pdf_paths: List[str]
     documents: List[Document]
     chunks: List[Chunk]
@@ -207,182 +98,217 @@ class IngestionResult:
     stats: Dict[str, Any] = field(default_factory=dict)
 
 
-# ── Pipeline ──────────────────────────────────────────────────────────────────
-
 class IngestionPipeline:
-    """
-    Full ingestion pipeline matching the diagram:
-
-        PDFs → Parse → Chunk → Model Selection → Embed (Nomic) →
-        Generalise → Embed (BGE-M3) → Store in FAISS
-
-    Usage:
-        pipeline = IngestionPipeline(config)
-        result   = await pipeline.run(["doc1.pdf", "doc2.pdf", "doc3.pdf"])
-    """
+    """Dynamic ingestion pipeline with classifier/routing/quality/fallback execution."""
 
     def __init__(self, config: Optional[IngestionConfig] = None) -> None:
         self.config = config or IngestionConfig()
-        self._build_agents()
+        policy_path = Path(self.config.policy_path)
+        if not policy_path.exists():
+            project_root = Path(__file__).resolve().parents[2]
+            candidate = project_root / self.config.policy_path
+            if candidate.exists():
+                self.config.policy_path = str(candidate)
+        self.registry = StrategyRegistry()
+        register_all_strategies(self.registry)
+        self.tool_registry = ToolRegistry()
+        self.parsing_agent = ParsingAgent(self.registry, self.tool_registry)
+        self.chunking_agent = ChunkingAgent(self.registry, self.tool_registry)
+        self.embedding_agent = EmbeddingAgent(self.registry, self.tool_registry)
+        self.classifier = DocumentClassifierEngine()
+        self.router = IngestionPolicyRouter(self.config.policy_path)
+        self.quality = ParseQualityEvaluator(
+            min_score=self.config.quality_min_score,
+            max_garbled_ratio=self.config.quality_max_garbled_ratio,
+        )
         self.vector_store = FAISSVectorStore(self.config.faiss_index_path)
-        self.model_selector = ModelSelector()
 
-    def _build_agents(self) -> None:
-        """Wire up agents and register all strategies."""
-        registry = StrategyRegistry()
-        tool_registry = ToolRegistry()
+    def _detect_language(self, chunks: List[Chunk]) -> str:
+        sample = " ".join(c.content for c in chunks[:5])
+        if not sample:
+            return "english"
+        non_ascii = sum(1 for c in sample if ord(c) > 127)
+        ratio = non_ascii / max(len(sample), 1)
+        return "multilingual" if ratio > 0.15 else "english"
 
-        # Parsing
-        registry.register_strategy("parsing", "pypdf", PyPDFParser)
+    def _to_parse_input_docs(self, path: str, metadata: Dict[str, Any]) -> List[Document]:
+        return [Document(id=path, content="", source=path, metadata=metadata)]
 
-        # Chunking
-        registry.register_strategy("chunking", "fixed", FixedChunking)
+    async def _parse(self, paths: List[str], ctx: ExecutionContext) -> List[Document]:
+        parsed_docs: List[Document] = []
+        for path in paths:
+            features = detect_document_features(path)
+            cls = self.classifier.classify(features)
+            routing = self.router.route(features, cls)
+            parser_chain = routing.parser_candidates + routing.fallback_chain
+            metadata = {
+                "detected_extension": features.extension,
+                "detected_mime_type": features.mime_type,
+                "document_category": cls.category,
+                "classification_confidence": cls.confidence,
+                "routing_confidence": routing.confidence,
+                "routing_parser_chain": parser_chain,
+                "routing_chunker_chain": routing.chunker_candidates,
+                "require_ocr": routing.require_ocr,
+                "table_mode": routing.table_mode,
+                "multimodal_mode": routing.multimodal_mode,
+            }
+            parse_errors: List[str] = []
+            parsed: Optional[List[Document]] = None
 
-        # Embedding — both models registered
-        registry.register_strategy("embedding", "nomic",            NomicEmbedding)
-        registry.register_strategy("embedding", "bge_multilingual", BGEMultilingualEmbedding)
+            for parser_key in parser_chain:
+                result = await self.parsing_agent.execute(
+                    AgentInput(
+                        data=self._to_parse_input_docs(path, metadata),
+                        parameters={"strategy": parser_key},
+                    ),
+                    ctx,
+                )
+                if not result.success or not result.data:
+                    parse_errors.append(f"{parser_key}:{result.error or 'no_output'}")
+                    continue
 
-        self.parsing_agent   = ParsingAgent(registry, tool_registry)
-        self.chunking_agent  = ChunkingAgent(registry, tool_registry)
-        self.embedding_agent = EmbeddingAgent(registry, tool_registry)
-        self._registry = registry
+                candidate_docs: List[Document] = result.data
+                merged_content = "\n\n".join(d.content for d in candidate_docs if d.content)
+                quality = self.quality.evaluate(merged_content, page_count_hint=features.page_count_hint or 1)
+                if quality.should_fallback:
+                    parse_errors.append(f"{parser_key}:low_quality(score={quality.score:.3f})")
+                    continue
 
-    # ── Pipeline steps ────────────────────────────────────────────────────────
+                for d in candidate_docs:
+                    d.metadata.update(
+                        {
+                            **metadata,
+                            "selected_parser": parser_key,
+                            "parse_quality_score": quality.score,
+                            "parse_quality": {
+                                "text_coverage": quality.text_coverage,
+                                "garbled_ratio": quality.garbled_ratio,
+                                "heading_quality": quality.heading_quality,
+                                "table_signal": quality.table_signal,
+                                "empty_ratio": quality.empty_ratio,
+                            },
+                            "parse_failures": parse_errors,
+                        }
+                    )
+                parsed = candidate_docs
+                break
 
-    async def _parse(self, pdf_paths: List[str], ctx: ExecutionContext) -> List[Document]:
-        """Step 1 — Parse all PDFs into Documents."""
-        logger.info("pipeline_step_parse", num_files=len(pdf_paths))
-        documents: List[Document] = []
-        for path in pdf_paths:
-            docs = await self.parsing_agent.parse(documents=path, strategy="pypdf", context=ctx)
-            documents.extend(docs)
-        logger.info("parse_complete", num_documents=len(documents))
-        return documents
+            if parsed is None:
+                raise RuntimeError(f"All parsers failed for {path}: {parse_errors}")
+            parsed_docs.extend(parsed)
+        return parsed_docs
 
     async def _chunk(self, documents: List[Document], ctx: ExecutionContext) -> List[Chunk]:
-        """Step 2 — Chunk all documents."""
-        logger.info("pipeline_step_chunk")
-        chunks = await self.chunking_agent.chunk(
-            documents=documents,
-            strategy="fixed",
-            chunk_size=self.config.chunk_size,
-            context=ctx,
-        )
-        logger.info("chunk_complete", num_chunks=len(chunks))
-        return chunks
+        all_chunks: List[Chunk] = []
+        for doc in documents:
+            chain = list(doc.metadata.get("routing_chunker_chain", ["fixed"]))
+            errors: List[str] = []
+            doc_chunks: Optional[List[Chunk]] = None
+            for chunker in chain:
+                result = await self.chunking_agent.execute(
+                    AgentInput(
+                        data=[doc],
+                        parameters={
+                            "strategy": chunker,
+                            "chunk_size": self.config.chunk_size,
+                            "overlap": self.config.chunk_overlap,
+                        },
+                    ),
+                    ctx,
+                )
+                if not result.success or not result.data:
+                    errors.append(f"{chunker}:{result.error or 'no_chunks'}")
+                    continue
+                doc_chunks = result.data
+                for c in doc_chunks:
+                    c.metadata.update(
+                        {
+                            "selected_chunking_strategy": chunker,
+                            "chunking_failures": errors,
+                            "parser_used": doc.metadata.get("selected_parser"),
+                            "source_path": doc.source,
+                            "document_category": doc.metadata.get("document_category"),
+                            "classification_confidence": doc.metadata.get("classification_confidence"),
+                        }
+                    )
+                break
+            if doc_chunks is None:
+                raise RuntimeError(f"All chunkers failed for doc={doc.id}: {errors}")
+            all_chunks.extend(doc_chunks)
+        return all_chunks
 
-    async def _embed_intermediate(
-        self, chunks: List[Chunk], strategy: str, ctx: ExecutionContext
-    ) -> List[Chunk]:
-        """
-        Step 3a — Intermediate embedding (Model Selection node in diagram).
-        For English docs this runs Nomic as the selection/generalisation step.
-        """
-        from packages.shared.types import AgentInput
-
-        model_name = (
-            self.config.intermediate_model if strategy == "nomic"
-            else self.config.final_model
+    async def _embed_intermediate(self, chunks: List[Chunk], strategy: str, ctx: ExecutionContext) -> List[Chunk]:
+        result = await self.embedding_agent.execute(
+            AgentInput(
+                data=chunks,
+                parameters={
+                    "strategy": strategy,
+                    "model_name": self.config.intermediate_model if strategy == "nomic" else self.config.final_model,
+                    "device": self.config.device,
+                    "batch_size": self.config.batch_size,
+                },
+            ),
+            ctx,
         )
-        logger.info("pipeline_step_intermediate_embed", strategy=strategy, model=model_name)
-
-        agent_input = AgentInput(
-            data=chunks,
-            parameters={
-                "strategy":   strategy,
-                "model_name": model_name,
-                "device":     self.config.device,
-                "batch_size": self.config.batch_size,
-            },
-        )
-        result = await self.embedding_agent.execute(agent_input, ctx)
         if not result.success:
             raise RuntimeError(f"Intermediate embedding failed: {result.error}")
         return result.data
 
     async def _embed_final(self, chunks: List[Chunk], ctx: ExecutionContext) -> List[Chunk]:
-        """
-        Step 3b — Final embedding with BGE-M3 (converging node in diagram).
-        Overwrites the intermediate embeddings with the final production vectors.
-        """
-        from packages.shared.types import AgentInput
-
-        logger.info("pipeline_step_final_embed", model=self.config.final_model)
-
-        agent_input = AgentInput(
-            data=chunks,
-            parameters={
-                "strategy":   "bge_multilingual",
-                "model_name": self.config.final_model,
-                "device":     self.config.device,
-                "batch_size": self.config.batch_size,
-            },
+        result = await self.embedding_agent.execute(
+            AgentInput(
+                data=chunks,
+                parameters={
+                    "strategy": "bge_multilingual",
+                    "model_name": self.config.final_model,
+                    "device": self.config.device,
+                    "batch_size": self.config.batch_size,
+                },
+            ),
+            ctx,
         )
-        result = await self.embedding_agent.execute(agent_input, ctx)
         if not result.success:
             raise RuntimeError(f"Final embedding failed: {result.error}")
         return result.data
 
-    async def _store(self, chunks: List[Chunk]) -> None:
-        """Step 4 — Store embeddings in FAISS."""
-        logger.info("pipeline_step_store")
-        self.vector_store.add(chunks)
-        self.vector_store.save()
-
-    # ── Public entry point ────────────────────────────────────────────────────
-
     async def run(self, pdf_paths: List[str]) -> IngestionResult:
-        """
-        Run the full ingestion pipeline on a list of PDF paths.
-
-        Args:
-            pdf_paths: List of paths to PDF files
-
-        Returns:
-            IngestionResult with all intermediate and final data
-        """
+        if not pdf_paths:
+            raise ValueError("No document paths provided")
         ctx = ExecutionContext()
-        logger.info("ingestion_pipeline_started", num_files=len(pdf_paths))
-
-        # 1. Parse
+        logger.info("dynamic_ingestion_started", num_documents=len(pdf_paths))
         documents = await self._parse(pdf_paths, ctx)
-
-        # 2. Chunk
         chunks = await self._chunk(documents, ctx)
+        language = self._detect_language(chunks)
 
-        # 3. Model selection — detect language
-        language = self.model_selector.detect_language(chunks)
-        intermediate_strategy = self.model_selector.select_intermediate_strategy(
-            language, self.config
-        )
-        logger.info("model_selection", detected_language=language,
-                    intermediate_strategy=intermediate_strategy)
+        if self.config.enable_embeddings:
+            inter = "nomic" if language == "english" else "bge_multilingual"
+            chunks = await self._embed_intermediate(chunks, inter, ctx)
+            chunks = await self._embed_final(chunks, ctx)
 
-        # 3a. Intermediate embedding (Nomic for English)
-        chunks = await self._embed_intermediate(chunks, intermediate_strategy, ctx)
+        if self.config.persist_index:
+            self.vector_store.add(chunks)
+            self.vector_store.save()
 
-        # 3b. Final embedding — BGE-M3 (converging node)
-        chunks = await self._embed_final(chunks, ctx)
-
-        # 4. Store in FAISS
-        await self._store(chunks)
-
-        result = IngestionResult(
-            pdf_paths=pdf_paths,
+        embedded = [c for c in chunks if c.embedding is not None]
+        stats = {
+            "num_pdfs": len(pdf_paths),
+            "num_documents": len(documents),
+            "num_chunks": len(chunks),
+            "embedded_chunks": len(embedded),
+            "embedding_dim": len(embedded[0].embedding) if embedded else 0,
+            "ocr_required_docs": len([d for d in documents if d.metadata.get("require_ocr")]),
+            "parser_fallback_docs": len([d for d in documents if d.metadata.get("parse_failures")]),
+        }
+        logger.info("dynamic_ingestion_completed", **stats)
+        return IngestionResult(
+            pdf_paths=[str(Path(p)) for p in pdf_paths],
             documents=documents,
             chunks=chunks,
-            embedded_chunks=[c for c in chunks if c.embedding is not None],
+            embedded_chunks=embedded,
             detected_language=language,
             intermediate_model_used=self.config.intermediate_model,
             final_model_used=self.config.final_model,
             vector_store_path=self.config.faiss_index_path,
-            stats={
-                "num_pdfs":      len(pdf_paths),
-                "num_documents": len(documents),
-                "num_chunks":    len(chunks),
-                "embedding_dim": len(chunks[0].embedding) if chunks and chunks[0].embedding else 0,
-            },
+            stats=stats,
         )
-
-        logger.info("ingestion_pipeline_complete", **result.stats)
-        return result
