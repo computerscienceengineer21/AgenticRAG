@@ -1,36 +1,10 @@
-"""
-Ingestion Pipeline
-==================
+"""Dynamic agent-driven document ingestion pipeline."""
 
-Implements the full ingestion flow:
+from __future__ import annotations
 
-    PDF-1, PDF-2, PDF-3
-          │
-          ▼
-       Parsing  (PyPDFParser)
-          │
-          ▼
-    Parsed Documents
-          │
-          ▼
-       Chunking  (FixedChunking)
-          │
-          ▼
-        Chunks
-          │
-          ▼
-    Embedding (BAAI/bge-m3)
-          │
-          ▼
-     Embeddings
-          │
-          ▼
-    Store in Qdrant vector store
-"""
-
-import asyncio
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import structlog
@@ -38,12 +12,16 @@ import structlog
 from packages.core.context import ExecutionContext
 from packages.core.registry import StrategyRegistry, ToolRegistry
 from packages.ingestion.chunking_agent import ChunkingAgent
+from packages.ingestion.decisioning import (
+    DocumentClassifierEngine,
+    IngestionPolicyRouter,
+    ParseQualityEvaluator,
+    detect_document_features,
+)
 from packages.ingestion.embedding_agent import EmbeddingAgent
 from packages.ingestion.parsing_agent import ParsingAgent
-from packages.ingestion.strategies.chunking import FixedChunking
-from packages.ingestion.strategies.embedding import BGEMultilingualEmbedding, NomicEmbedding
-from packages.ingestion.strategies.parsing import PyPDFParser
-from packages.shared.types import Chunk, Document
+from packages.shared.types import AgentInput, Chunk, Document
+from scripts.register_strategies import register_all_strategies
 
 logger = structlog.get_logger(__name__)
 
@@ -64,8 +42,10 @@ class IngestionConfig:
         qdrant_collection   Qdrant collection name
         batch_size          Chunks per embedding batch
         use_in_memory       Use in-memory Qdrant (no server needed)
+        faiss_index_path    Where to persist the FAISS index
+        batch_size          Chunks per embedding batch
     """
-    chunk_size: int = 300
+    chunk_size: int = 512
     chunk_overlap: int = 50
     device: str = "cpu"
     embedding_model: str = "BAAI/bge-m3"
@@ -73,6 +53,9 @@ class IngestionConfig:
     qdrant_collection: str = "documents"
     batch_size: int = 16
     use_in_memory: bool = False
+    policy_path: str = "configs/ingestion_dynamic.yaml"
+    quality_min_score: float = 0.5
+    quality_max_garbled_ratio: float = 0.25
 
 
 # ── Language Detector ─────────────────────────────────────────────────────────
@@ -229,8 +212,7 @@ class QdrantVectorStore:
     @property
     def total_chunks(self) -> int:
         return len(self._chunks)
-
-
+    
 # ── Pipeline Result ───────────────────────────────────────────────────────────
 
 @dataclass
@@ -247,12 +229,9 @@ class IngestionResult:
     stats: Dict[str, Any] = field(default_factory=dict)
 
 
-# ── Pipeline ──────────────────────────────────────────────────────────────────
-
 class IngestionPipeline:
     """
-    Full ingestion pipeline using BGE-M3 embeddings and Qdrant vector store.
-
+    Dynamic ingestion pipeline with classifier/routing/quality/fallback execution.
     Pipeline flow:
         PDFs → Parse → Chunk → Embed (BGE-M3) → Store in Qdrant
 
@@ -260,67 +239,140 @@ class IngestionPipeline:
         pipeline = IngestionPipeline(config)
         result   = await pipeline.run(["doc1.pdf", "doc2.pdf", "doc3.pdf"])
     """
-
     def __init__(self, config: Optional[IngestionConfig] = None) -> None:
         self.config = config or IngestionConfig()
-        self._build_agents()
+        policy_path = Path(self.config.policy_path)
+        if not policy_path.exists():
+            project_root = Path(__file__).resolve().parents[2]
+            candidate = project_root / self.config.policy_path
+            if candidate.exists():
+                self.config.policy_path = str(candidate)
+        self.registry = StrategyRegistry()
+        register_all_strategies(self.registry)
+        self.tool_registry = ToolRegistry()
+        self.parsing_agent = ParsingAgent(self.registry, self.tool_registry)
+        self.chunking_agent = ChunkingAgent(self.registry, self.tool_registry)
+        self.embedding_agent = EmbeddingAgent(self.registry, self.tool_registry)
+        self.classifier = DocumentClassifierEngine()
+        self.router = IngestionPolicyRouter(self.config.policy_path)
+        self.quality = ParseQualityEvaluator(
+            min_score=self.config.quality_min_score,
+            max_garbled_ratio=self.config.quality_max_garbled_ratio,
+        )
         self.vector_store = QdrantVectorStore(
             url=self.config.qdrant_url,
             collection_name=self.config.qdrant_collection,
             use_in_memory=self.config.use_in_memory
         )
         self.language_detector = LanguageDetector()
+      
+    def _to_parse_input_docs(self, path: str, metadata: Dict[str, Any]) -> List[Document]:
+        return [Document(id=path, content="", source=path, metadata=metadata)]
 
-    def _build_agents(self) -> None:
-        """Wire up agents and register all strategies."""
-        registry = StrategyRegistry()
-        tool_registry = ToolRegistry()
+    async def _parse(self, paths: List[str], ctx: ExecutionContext) -> List[Document]:
+        parsed_docs: List[Document] = []
+        for path in paths:
+            features = detect_document_features(path)
+            cls = self.classifier.classify(features)
+            routing = self.router.route(features, cls)
+            parser_chain = routing.parser_candidates + routing.fallback_chain
+            metadata = {
+                "detected_extension": features.extension,
+                "detected_mime_type": features.mime_type,
+                "document_category": cls.category,
+                "classification_confidence": cls.confidence,
+                "routing_confidence": routing.confidence,
+                "routing_parser_chain": parser_chain,
+                "routing_chunker_chain": routing.chunker_candidates,
+                "require_ocr": routing.require_ocr,
+                "table_mode": routing.table_mode,
+                "multimodal_mode": routing.multimodal_mode,
+            }
+            parse_errors: List[str] = []
+            parsed: Optional[List[Document]] = None
 
-        # Parsing
-        registry.register_strategy("parsing", "pypdf", PyPDFParser)
+            for parser_key in parser_chain:
+                result = await self.parsing_agent.execute(
+                    AgentInput(
+                        data=self._to_parse_input_docs(path, metadata),
+                        parameters={"strategy": parser_key},
+                    ),
+                    ctx,
+                )
+                if not result.success or not result.data:
+                    parse_errors.append(f"{parser_key}:{result.error or 'no_output'}")
+                    continue
 
-        # Chunking
-        registry.register_strategy("chunking", "fixed", FixedChunking)
+                candidate_docs: List[Document] = result.data
+                merged_content = "\n\n".join(d.content for d in candidate_docs if d.content)
+                quality = self.quality.evaluate(merged_content, page_count_hint=features.page_count_hint or 1)
+                if quality.should_fallback:
+                    parse_errors.append(f"{parser_key}:low_quality(score={quality.score:.3f})")
+                    continue
 
-        # Embedding — BGE-M3 for all documents
-        registry.register_strategy("embedding", "bge_multilingual", BGEMultilingualEmbedding)
+                for d in candidate_docs:
+                    d.metadata.update(
+                        {
+                            **metadata,
+                            "selected_parser": parser_key,
+                            "parse_quality_score": quality.score,
+                            "parse_quality": {
+                                "text_coverage": quality.text_coverage,
+                                "garbled_ratio": quality.garbled_ratio,
+                                "heading_quality": quality.heading_quality,
+                                "table_signal": quality.table_signal,
+                                "empty_ratio": quality.empty_ratio,
+                            },
+                            "parse_failures": parse_errors,
+                        }
+                    )
+                parsed = candidate_docs
+                break
 
-        self.parsing_agent   = ParsingAgent(registry, tool_registry)
-        self.chunking_agent  = ChunkingAgent(registry, tool_registry)
-        self.embedding_agent = EmbeddingAgent(registry, tool_registry)
-        self._registry = registry
-
-    # ── Pipeline steps ────────────────────────────────────────────────────────
-
-    async def _parse(self, pdf_paths: List[str], ctx: ExecutionContext) -> List[Document]:
-        """Step 1 — Parse all PDFs into Documents."""
-        logger.info("pipeline_step_parse", num_files=len(pdf_paths))
-        documents: List[Document] = []
-        for path in pdf_paths:
-            # Create a Document object with the file path
-            input_doc = Document(
-                id=f"input_{os.path.basename(path)}",
-                content="",  # Content will be populated by the parser
-                source=path,  # Set source to the file path
-                metadata={"path": path, "type": "pdf"}
-            )
-            docs = await self.parsing_agent.parse(documents=[input_doc], strategy="pypdf", context=ctx)
-            documents.extend(docs)
-        logger.info("parse_complete", num_documents=len(documents))
-        return documents
-
+            if parsed is None:
+                raise RuntimeError(f"All parsers failed for {path}: {parse_errors}")
+            parsed_docs.extend(parsed)
+        return parsed_docs
+    
     async def _chunk(self, documents: List[Document], ctx: ExecutionContext) -> List[Chunk]:
-        """Step 2 — Chunk all documents."""
-        logger.info("pipeline_step_chunk")
-        chunks = await self.chunking_agent.chunk(
-            documents=documents,
-            strategy="fixed",
-            chunk_size=self.config.chunk_size,
-            context=ctx,
-        )
-        logger.info("chunk_complete", num_chunks=len(chunks))
-        return chunks
-
+        all_chunks: List[Chunk] = []
+        for doc in documents:
+            chain = list(doc.metadata.get("routing_chunker_chain", ["fixed"]))
+            errors: List[str] = []
+            doc_chunks: Optional[List[Chunk]] = None
+            for chunker in chain:
+                result = await self.chunking_agent.execute(
+                    AgentInput(
+                        data=[doc],
+                        parameters={
+                            "strategy": chunker,
+                            "chunk_size": self.config.chunk_size,
+                            "overlap": self.config.chunk_overlap,
+                        },
+                    ),
+                    ctx,
+                )
+                if not result.success or not result.data:
+                    errors.append(f"{chunker}:{result.error or 'no_chunks'}")
+                    continue
+                doc_chunks = result.data
+                for c in doc_chunks:
+                    c.metadata.update(
+                        {
+                            "selected_chunking_strategy": chunker,
+                            "chunking_failures": errors,
+                            "parser_used": doc.metadata.get("selected_parser"),
+                            "source_path": doc.source,
+                            "document_category": doc.metadata.get("document_category"),
+                            "classification_confidence": doc.metadata.get("classification_confidence"),
+                        }
+                    )
+                break
+            if doc_chunks is None:
+                raise RuntimeError(f"All chunkers failed for doc={doc.id}: {errors}")
+            all_chunks.extend(doc_chunks)
+        return all_chunks
+    
     async def _embed(self, chunks: List[Chunk], ctx: ExecutionContext) -> List[Chunk]:
         """
         Step 3 — Embed chunks using BGE-M3.
@@ -353,21 +405,21 @@ class IngestionPipeline:
                    url=self.config.qdrant_url)
         self.vector_store.add(chunks)
 
-    # ── Public entry point ────────────────────────────────────────────────────
+   # ── Public entry point ────────────────────────────────────────────────────
 
     async def run(self, pdf_paths: List[str]) -> IngestionResult:
         """
         Run the full ingestion pipeline on a list of PDF paths.
-
         Args:
             pdf_paths: List of paths to PDF files
 
         Returns:
             IngestionResult with all intermediate and final data
         """
+        if not pdf_paths:
+            raise ValueError("No document paths provided")
         ctx = ExecutionContext()
         logger.info("ingestion_pipeline_started", num_files=len(pdf_paths))
-
         # 1. Parse
         documents = await self._parse(pdf_paths, ctx)
 
@@ -385,21 +437,27 @@ class IngestionPipeline:
         await self._store(chunks)
 
         result = IngestionResult(
-            pdf_paths=pdf_paths,
-            documents=documents,
-            chunks=chunks,
-            embedded_chunks=[c for c in chunks if c.embedding is not None],
-            detected_language=language,
-            embedding_model_used=self.config.embedding_model,
-            vector_store_url=self.config.qdrant_url,
-            vector_store_collection=self.config.qdrant_collection,
-            stats={
-                "num_pdfs":      len(pdf_paths),
-                "num_documents": len(documents),
-                "num_chunks":    len(chunks),
-                "embedding_dim": len(chunks[0].embedding) if chunks and chunks[0].embedding else 0,
-            },
-        )
+                pdf_paths=pdf_paths,
+                documents=documents,
+                chunks=chunks,
+                embedded_chunks=[c for c in chunks if c.embedding is not None],
+                detected_language=language,
+                embedding_model_used=self.config.embedding_model,
+                vector_store_url=self.config.qdrant_url,
+                vector_store_collection=self.config.qdrant_collection,
+                stats={
+                    "num_pdfs":      len(pdf_paths),
+                    "num_documents": len(documents),
+                    "num_chunks":    len(chunks),
+                    "embedding_dim": len(chunks[0].embedding) if chunks and chunks[0].embedding else 0,
+                },
+            )
 
         logger.info("ingestion_pipeline_complete", **result.stats)
         return result
+
+
+
+        
+
+

@@ -10,9 +10,12 @@ from packages.generation.strategies import (
     StructuredGeneration,
 )
 from packages.ingestion.strategies.chunking import (
+    AgenticChunking,
     FixedChunking,
     HierarchicalChunking,
+    LateChunking,
     SemanticChunking,
+    StructureAwareChunking,
 )
 from packages.ingestion.strategies.embedding import (
     BGEEmbedding,
@@ -66,6 +69,9 @@ def register_all_strategies(registry: StrategyRegistry) -> None:
     registry.register_strategy("chunking", "fixed", FixedChunking)
     registry.register_strategy("chunking", "semantic", SemanticChunking)
     registry.register_strategy("chunking", "hierarchical", HierarchicalChunking)
+    registry.register_strategy("chunking", "late_chunking", LateChunking)
+    registry.register_strategy("chunking", "structure_aware", StructureAwareChunking)
+    registry.register_strategy("chunking", "agentic", AgenticChunking)
 
     # Register embedding strategies
     registry.register_strategy("embedding", "openai",           OpenAIEmbedding)
