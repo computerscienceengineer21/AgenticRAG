@@ -202,6 +202,17 @@ All dependencies are injected via the DI container.
 ### Observer Pattern
 Event-driven architecture for extensibility and monitoring.
 
+## Ingestion Architecture (Single Path)
+
+Document ingestion uses a single authoritative runtime path:
+
+`API -> GlobalOrchestrator.execute_ingestion -> PlannerAgent.build_ingestion_plan -> ParsingAgent -> ChunkingAgent -> EmbeddingAgent`
+
+- Planner/orchestrator owns dynamic strategy reasoning and fallback ordering.
+- Parsing/chunking agents are pure executors of planner-assigned strategies.
+
+See: `docs/ingestion-architecture-current.md`
+
 ## Observability
 
 ### Tracing

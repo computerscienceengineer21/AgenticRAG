@@ -12,5 +12,5 @@ Primary entrypoint:
 - `agentic_rag.ingestion.pipelines.DocumentIngestionPipeline`
 
 Notes:
-- This facade delegates to `packages.ingestion.pipeline` to preserve runtime behavior.
-- No ingestion business logic is duplicated here.
+- This facade delegates to `GlobalOrchestrator.execute_ingestion` (single ingestion path).
+- Planner/orchestrator remains the only source of strategy decisions.

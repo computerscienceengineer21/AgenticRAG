@@ -1,4 +1,4 @@
-%% Document ingestion - user journey (sequence)
+%% Document ingestion - user journey (single orchestrator path)
 
 sequenceDiagram
     autonumber
@@ -26,18 +26,20 @@ sequenceDiagram
 
     Orch->>Orch: WorkflowContext()
     Orch->>Planner: build_ingestion_plan(documents, ...)
-    Planner-->>Orch: ExecutionPlan (3 steps, linear deps)
+    Planner->>Planner: document classification + policy routing
+    Planner->>Planner: parser chain + chunker chain + fallbacks
+    Planner-->>Orch: ExecutionPlan + decision metadata
 
     Orch->>Parse: Step 1 — documents in
-    Note over Parse: strategy: auto<br/>PyPDF / Unstructured / OCR / Tika
+    Note over Parse: strategy assigned by planner<br/>(executor only; no self-routing)
     Parse-->>Orch: parsed Documents
 
     Orch->>Chunk: Step 2 — depends on Parse
-    Note over Chunk: strategy: semantic, chunk_size: 512<br/>Fixed / Semantic / Hierarchical / Agentic
+    Note over Chunk: strategy assigned by planner<br/>(executor only; no self-routing)
     Chunk-->>Orch: Chunks
 
     Orch->>Embed: Step 3 — depends on Chunk
-    Note over Embed: strategy: openai<br/>OpenAI / BGE / Qwen / Nomic
+    Note over Embed: strategy assigned by planner
     Embed-->>Orch: Chunks + embeddings
 
     Orch->>VS: insert / upsert (architectural; not a separate plan step yet)

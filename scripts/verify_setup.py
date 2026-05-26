@@ -100,11 +100,11 @@ def check_model():
 
 
 def check_pipeline():
-    """Check if the ingestion pipeline can be imported."""
+    """Check if the orchestrator ingestion facade can be imported."""
     print("\nChecking ingestion pipeline...")
     
     try:
-        from packages.ingestion.pipeline import IngestionConfig, IngestionPipeline
+        from agentic_rag.ingestion import DocumentIngestionPipeline, IngestionConfig
         print("  ✓ Pipeline imports successfully")
         
         # Create a config
@@ -120,8 +120,8 @@ def check_pipeline():
         print("  ✓ Configuration created successfully")
         
         # Create pipeline instance
-        pipeline = IngestionPipeline(config)
-        print("  ✓ Pipeline instance created successfully")
+        pipeline = DocumentIngestionPipeline(config)
+        print("  ✓ Orchestrator ingestion facade created successfully")
         return True
     except Exception as e:
         print(f"  ✗ Error with pipeline: {e}")

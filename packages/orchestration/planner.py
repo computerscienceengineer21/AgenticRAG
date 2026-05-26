@@ -1,18 +1,33 @@
 """Planner agent for building execution plans."""
 
+from pathlib import Path
 import structlog
 from typing import Any, List, Optional
+import os
 
 from packages.core.agents.base import BaseAgent
 from packages.core.agents.capability import AgentCapability
 from packages.core.context import ExecutionContext
 from packages.core.metrics import MetricsCollector
 from packages.core.registry import ToolRegistry
+from packages.ingestion.decisioning import (
+    DocumentClassifierEngine,
+    IngestionPolicyRouter,
+    detect_document_features,
+)
+from packages.ingestion.tools.document_analysis import (
+    DetectDocumentFeaturesTool,
+    InferPdfTextualityTool,
+    SummarizeRoutingSignalsTool,
+)
+from packages.orchestration.tools.ingestion_strategy_selector import (
+    LLMSelectIngestionStrategiesTool,
+)
 from packages.orchestration.decision_engine import DecisionEngine
 from packages.orchestration.execution_plan import ExecutionPlan, ExecutionMode
 from packages.orchestration.feedback_manager import FeedbackManager
 from packages.orchestration.workflow_context import WorkflowContext
-from packages.shared.types import AgentInput, AgentResult, Query
+from packages.shared.types import AgentInput, AgentResult, Document, Query
 
 logger = structlog.get_logger(__name__)
 
@@ -68,6 +83,26 @@ class PlannerAgent(BaseAgent):
         
         self.decision_engine = decision_engine
         self.feedback_manager = feedback_manager
+        self.classifier = DocumentClassifierEngine()
+        policy_path = Path("configs/ingestion_dynamic.yaml")
+        if not policy_path.exists():
+            project_root = Path(__file__).resolve().parents[2]
+            candidate = project_root / "configs" / "ingestion_dynamic.yaml"
+            if candidate.exists():
+                policy_path = candidate
+        self.router = IngestionPolicyRouter(str(policy_path))
+        self._register_ingestion_tools(tool_registry)
+
+    def _register_ingestion_tools(self, tool_registry: ToolRegistry) -> None:
+        # Planner registers its own analysis tools.
+        for tool in (
+            DetectDocumentFeaturesTool(),
+            InferPdfTextualityTool(),
+            SummarizeRoutingSignalsTool(),
+            LLMSelectIngestionStrategiesTool(),
+        ):
+            if not tool_registry.contains(tool.name):
+                tool_registry.register_tool(tool)
 
     async def _execute_internal(
         self,
@@ -192,33 +227,125 @@ class PlannerAgent(BaseAgent):
             ExecutionPlan for ingestion
         """
         self.logger.info("building_ingestion_plan", num_documents=len(documents))
-        
+
+        if not documents:
+            raise ValueError("No documents provided for ingestion planning")
+
+        # Normalize supported input shape from API route.
+        normalized_docs: List[Document] = []
+        for item in documents:
+            if isinstance(item, Document):
+                normalized_docs.append(item)
+
+        if not normalized_docs:
+            raise ValueError("Ingestion planner expects List[Document]")
+
+        primary = normalized_docs[0]
+        source_path = primary.source or (
+            primary.metadata.get("path") if isinstance(primary.metadata, dict) else None
+        )
+        if not source_path:
+            raise ValueError("Document source path is required for ingestion planning")
+
+        features = detect_document_features(str(source_path))
+        cls = self.classifier.classify(features)
+        routing = self.router.route(features, cls)
+        parser_chain = list(routing.parser_candidates) + list(routing.fallback_chain)
+        chunker_chain = list(routing.chunker_candidates)
+
+        # ---- Agentic planner step: use tools to gather signals before selecting.
+        features_tool = self.tool_registry.get_tool("detect_document_features")
+        pdf_text_tool = self.tool_registry.get_tool("infer_pdf_textuality")
+        summarize_tool = self.tool_registry.get_tool("summarize_routing_signals")
+
+        raw_features = features_tool.run(path=str(source_path))
+        pdf_textuality = pdf_text_tool.run(path=str(source_path)) if raw_features.get("extension") == "pdf" else {}
+        signals = summarize_tool.run(features=raw_features, pdf_textuality=pdf_textuality)
+
+        # Strategy selection stays in planner: choose first viable candidate; allow signal-based override.
+        selected_parser = parser_chain[0] if parser_chain else "unstructured"
+        selected_chunker = chunker_chain[0] if chunker_chain else "fixed"
+
+        if signals.get("pdf_is_textual") is False and "pytesseract" in parser_chain:
+            selected_parser = "pytesseract"
+        if cls.category == "financial_report" and "structure_aware" in chunker_chain:
+            selected_chunker = "structure_aware"
+
+        # Optional agentic loop: LLM proposes selection, planner validates against candidates.
+        planner_mode = os.environ.get("INGESTION_PLANNER_MODE", "heuristic").lower()
+        llm_decision = None
+        if planner_mode in ("llm", "agentic"):
+            try:
+                llm_tool = self.tool_registry.get_tool("llm_select_ingestion_strategies")
+                llm_decision = llm_tool.run(
+                    document_path=str(source_path),
+                    document_category=cls.category,
+                    signals=signals,
+                    parser_candidates=parser_chain,
+                    chunker_candidates=chunker_chain,
+                )
+                proposed_parser = llm_decision.get("parser_strategy")
+                proposed_chunker = llm_decision.get("chunking_strategy")
+                if proposed_parser in parser_chain:
+                    selected_parser = proposed_parser
+                if proposed_chunker in chunker_chain:
+                    selected_chunker = proposed_chunker
+            except Exception as exc:
+                self.logger.warning("llm_planner_unavailable_falling_back", error=str(exc))
+
+        self.logger.info(
+            "ingestion_execution_plan_created",
+            source_path=str(source_path),
+            document_category=cls.category,
+            classification_confidence=cls.confidence,
+            parser_chain=parser_chain,
+            chunker_chain=chunker_chain,
+            selected_parser=selected_parser,
+            selected_chunker=selected_chunker,
+            require_ocr=routing.require_ocr,
+            table_mode=routing.table_mode,
+            multimodal_mode=routing.multimodal_mode,
+            planner_tools_used=[features_tool.name, pdf_text_tool.name, summarize_tool.name],
+            planner_signals=signals,
+            llm_decision=llm_decision,
+        )
+
         # Create execution plan
         plan = ExecutionPlan(execution_mode=ExecutionMode.ASYNC)
-        
-        # TODO: Implement intelligent ingestion planning
-        
+
         # Step 1: Parsing
         parse_step = plan.add_step(
             agent_name="ParsingAgent",
-            input_data={"documents": documents},
-            parameters={"strategy": "auto"},
+            input_data={"documents": normalized_docs},
+            parameters={"strategy": selected_parser},
         )
-        
+
         # Step 2: Chunking
         chunk_step = plan.add_step(
             agent_name="ChunkingAgent",
             input_data={},
             dependencies=[parse_step.step_id],
-            parameters={"strategy": "semantic", "chunk_size": 512},
+            parameters={"strategy": selected_chunker, "chunk_size": 512},
         )
         
         # Step 3: Embedding
-        plan.add_step(
+        embed_step = plan.add_step(
             agent_name="EmbeddingAgent",
             input_data={},
             dependencies=[chunk_step.step_id],
-            parameters={"strategy": "openai"},
+            parameters={"strategy": "bge_multilingual", "model_name": "BAAI/bge-m3"},
+        )
+
+        # Step 4: Persist to vector store (Qdrant)
+        plan.add_step(
+            agent_name="VectorStoreAgent",
+            input_data={},
+            dependencies=[embed_step.step_id],
+            parameters={
+                "backend": "qdrant",
+                "qdrant_url": "http://localhost:6333",
+                "qdrant_collection": "documents",
+            },
         )
         
         plan.estimated_cost = await self._estimate_cost(plan)

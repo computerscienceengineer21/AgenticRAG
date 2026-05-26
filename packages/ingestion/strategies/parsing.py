@@ -200,6 +200,29 @@ class TikaParser(ParserStrategy):
 
 class UnstructuredFastParser(ParserStrategy):
     """Unstructured partition with ``strategy='fast'``."""
+
+    def __init__(self, config: Dict[str, Any]) -> None:
+        super().__init__(name="unstructured_fast", config=config)
+
+    async def execute(self, input_data: Any, context: ExecutionContext) -> List[Document]:
+        path = _as_path(input_data)
+
+        def _load() -> List[Document]:
+            text, meta = _partition_with_pdf_fallback(
+                path, "fast", **self.config.get("partition_kwargs", {})
+            )
+            return [
+                _to_document(
+                    source=path,
+                    text=text,
+                    parser_strategy=self.name,
+                    extra_metadata=meta,
+                )
+            ]
+
+        return await asyncio.to_thread(_load)
+
+
 class PyPDFParser(ParserStrategy):
     """
     PDF parser using PyPDF library.
@@ -213,7 +236,7 @@ class PyPDFParser(ParserStrategy):
     """
 
     def __init__(self, config: Dict[str, Any]) -> None:
-        super().__init__(name="unstructured_fast", config=config)
+        super().__init__(name="pypdf_parser", config=config)
 
     async def execute(self, input_data: Any, context: ExecutionContext) -> List[Document]:
         """Parse PDF file(s) and return one Document per file."""
@@ -250,22 +273,6 @@ class PyPDFParser(ParserStrategy):
             )
 
         return documents
-        path = _as_path(input_data)
-
-        def _load() -> List[Document]:
-            text, meta = _partition_with_pdf_fallback(
-                path, "fast", **self.config.get("partition_kwargs", {})
-            )
-            return [
-                _to_document(
-                    source=path,
-                    text=text,
-                    parser_strategy=self.name,
-                    extra_metadata=meta,
-                )
-            ]
-
-        return await asyncio.to_thread(_load)
 
 
 class UnstructuredParser(ParserStrategy):

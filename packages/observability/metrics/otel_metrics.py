@@ -22,7 +22,7 @@ from opentelemetry.sdk.metrics.export import (
 )
 
 from packages.core.metrics import MetricsCollector
-from packages.observability.config import ObservabilityConfig
+from packages.observability.config import ExporterProtocol, ObservabilityConfig
 
 logger = structlog.get_logger(__name__)
 
@@ -71,16 +71,22 @@ class OTelMetricsCollector(MetricsCollector):
     def _build_exporter(self, config: ObservabilityConfig):
         """Build OTLP metrics exporter."""
         try:
-            from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import (
-                OTLPMetricExporter,
+            # Phoenix's built-in collector is primarily for traces.
+            # Avoid noisy connection errors by defaulting to console metrics unless the
+            # user explicitly points OTLP metrics at a compatible collector.
+            if config.phoenix.otlp_http_endpoint.endswith(":6006"):
+                logger.info("otel_metrics_using_console_exporter_for_phoenix")
+                return ConsoleMetricExporter()
+
+            from opentelemetry.exporter.otlp.proto.http.metric_exporter import (
+                OTLPMetricExporter as HTTPMetricExporter,
             )
-            return OTLPMetricExporter(
-                endpoint=config.phoenix.otlp_grpc_endpoint,
-                insecure=config.phoenix.insecure,
+            return HTTPMetricExporter(
+                endpoint=f"{config.phoenix.otlp_http_endpoint}/v1/metrics",
                 timeout=int(config.phoenix.timeout_seconds),
             )
         except ImportError:
-            logger.warning("otlp_grpc_metrics_exporter_not_available_using_console")
+            logger.warning("otlp_metrics_exporter_not_available_using_console")
             return ConsoleMetricExporter()
 
     def _get_counter(self, name: str) -> metrics.Counter:

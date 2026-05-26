@@ -1,4 +1,4 @@
-.PHONY: help install dev-install test test-unit test-integration test-e2e test-coverage lint format typecheck check run-api run-api-prod run-worker run-scheduler migrate clean docs
+.PHONY: help install dev-install test test-unit test-integration test-e2e test-coverage lint format typecheck check run-api run-api-prod run-worker run-scheduler run-phoenix run-phoenix-logs stop-phoenix migrate clean docs
 
 help:
 	@echo "Available commands:"
@@ -17,6 +17,9 @@ help:
 	@echo "  run-api-prod     Run API server (production)"
 	@echo "  run-worker       Run Celery worker"
 	@echo "  run-scheduler    Run Celery scheduler"
+	@echo "  run-phoenix      Start Arize Phoenix (UI:6006, OTLP gRPC:4317, OTLP HTTP:4318)"
+	@echo "  run-phoenix-logs Tail Arize Phoenix logs"
+	@echo "  stop-phoenix     Stop Arize Phoenix"
 	@echo "  migrate          Run database migrations"
 	@echo "  clean            Clean temporary files"
 	@echo "  docs             Build documentation"
@@ -66,6 +69,18 @@ run-worker:
 
 run-scheduler:
 	celery -A apps.worker.celery_app beat --loglevel=info
+
+run-phoenix:
+	docker compose up -d phoenix
+	@echo "Phoenix UI: http://localhost:6006"
+	@echo "OTLP gRPC: http://localhost:4317"
+	@echo "OTLP HTTP: http://localhost:4318"
+
+run-phoenix-logs:
+	docker compose logs -f phoenix
+
+stop-phoenix:
+	docker compose stop phoenix
 
 migrate:
 	alembic upgrade head

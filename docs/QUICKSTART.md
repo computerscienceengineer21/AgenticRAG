@@ -257,7 +257,25 @@ ANTHROPIC_API_KEY=your-key
 # Observability
 ENABLE_TRACING=true
 ENABLE_METRICS=true
+PHOENIX_COLLECTOR_ENDPOINT=http://localhost:6006
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317
+OTEL_EXPORTER_OTLP_HTTP_ENDPOINT=http://localhost:4318
 ```
+
+### Start Arize Phoenix
+
+```bash
+# Start Phoenix only (Docker)
+make run-phoenix
+
+# Tail logs (optional)
+make run-phoenix-logs
+```
+
+Phoenix endpoints used by this project:
+- UI: `http://localhost:6006`
+- OTLP gRPC traces: `http://localhost:4317`
+- OTLP HTTP traces: `http://localhost:4318`
 
 ### YAML Configuration
 

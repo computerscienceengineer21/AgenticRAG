@@ -128,6 +128,7 @@ Build AI assistants that can reason over large document collections.
 
 ## Next Steps
 
+- [Ingestion Architecture (Current)](ingestion-architecture-current.md)
 - [Installation Guide](getting-started/installation.md)
 - [Quick Start Tutorial](getting-started/quickstart.md)
 - [Architecture Overview](architecture/overview.md)

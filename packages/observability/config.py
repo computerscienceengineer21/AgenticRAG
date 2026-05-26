@@ -82,10 +82,14 @@ class PhoenixConfig(BaseModel):
             "OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4317"
         )
     )
-    # OTLP HTTP endpoint (Phoenix listens on 4318 by default)
-    otlp_http_endpoint: str = "http://localhost:4318"
+    # OTLP HTTP trace collector base URL (Phoenix listens on 6006 by default).
+    otlp_http_endpoint: str = Field(
+        default_factory=lambda: os.environ.get(
+            "OTEL_EXPORTER_OTLP_HTTP_ENDPOINT", "http://localhost:6006"
+        )
+    )
     # Which protocol to use for OTLP export
-    exporter_protocol: ExporterProtocol = ExporterProtocol.GRPC
+    exporter_protocol: ExporterProtocol = ExporterProtocol.HTTP
     timeout_seconds: float = 10.0
     max_export_batch_size: int = 512
     export_interval_ms: int = 5000

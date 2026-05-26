@@ -7,7 +7,7 @@ from packages.shared.types import AgentResult, Query
 
 
 class IngestionPipelineContract(Protocol):
-    """Contract for an independently executable ingestion pipeline."""
+    """Contract for the orchestrator-backed ingestion facade."""
 
     async def run(self, pdf_paths: list[str]) -> Any:
         """Run ingestion for the supplied PDF paths."""

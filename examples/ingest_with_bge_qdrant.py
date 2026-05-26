@@ -2,8 +2,7 @@
 Example: Document Ingestion with BGE-M3 and Qdrant
 ===================================================
 
-This example demonstrates how to use the ingestion pipeline with
-BGE-M3 embeddings and Qdrant vector store.
+This example demonstrates orchestrator-driven document ingestion.
 
 Prerequisites:
     1. Install dependencies: pip install -e .
@@ -20,7 +19,7 @@ import os
 # Add project root to path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from packages.ingestion.pipeline import IngestionConfig, IngestionPipeline
+from agentic_rag.ingestion import DocumentIngestionPipeline, IngestionConfig
 
 
 async def main():
@@ -38,7 +37,7 @@ async def main():
     )
     
     # Initialize pipeline
-    pipeline = IngestionPipeline(config)
+    pipeline = DocumentIngestionPipeline(config)
     
     # PDF files to ingest
     pdf_paths = [
@@ -56,8 +55,7 @@ async def main():
     print(f"  PDFs: {len(pdf_paths)}")
     print(f"  Chunk size: {config.chunk_size}")
     print(f"  Embedding model: {config.embedding_model}")
-    print(f"  Vector store: Qdrant ({config.qdrant_url})")
-    print(f"  Collection: {config.qdrant_collection}")
+    print("  Path: GlobalOrchestrator -> PlannerAgent -> agents")
     print()
     
     # Run the pipeline
@@ -69,22 +67,10 @@ async def main():
     print("="*60)
     print(f"Documents processed: {result.stats['num_documents']}")
     print(f"Chunks created: {result.stats['num_chunks']}")
-    print(f"Chunks embedded: {len(result.embedded_chunks)}")
-    print(f"Embedding dimension: {result.stats['embedding_dim']}")
-    print(f"Detected language: {result.detected_language}")
-    print(f"Vector store: {result.vector_store_url}")
-    print(f"Collection: {result.vector_store_collection}")
+    print(f"Metadata keys: {list(result.metadata.keys())}")
     print()
-    
-    # Example: Access individual chunks
-    print("Sample chunks:")
-    for i, chunk in enumerate(result.embedded_chunks[:3]):
-        print(f"\nChunk {i+1}:")
-        print(f"  ID: {chunk.id}")
-        print(f"  Content: {chunk.content[:100]}...")
-        print(f"  Embedding dim: {len(chunk.embedding)}")
-    
-    print("\n✓ Documents successfully ingested into Qdrant!")
+
+    print("\n✓ Documents successfully ingested through orchestrator path!")
 
 
 if __name__ == "__main__":

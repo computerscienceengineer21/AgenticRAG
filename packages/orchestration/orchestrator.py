@@ -277,6 +277,8 @@ class GlobalOrchestrator:
         base_input = dict(step.input_data)
 
         if not dependency_results:
+            if step.agent_name == "ParsingAgent" and "documents" in base_input:
+                return base_input["documents"]
             return base_input
 
         if step.agent_name == "ReRankingAgent":

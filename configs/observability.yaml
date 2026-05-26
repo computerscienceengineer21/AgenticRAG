@@ -16,9 +16,10 @@ phoenix:
   project_name: agentic-rag
   # OTLP gRPC endpoint (Phoenix default: 4317)
   otlp_grpc_endpoint: "http://localhost:4317"
-  # OTLP HTTP endpoint (Phoenix default: 4318)
-  otlp_http_endpoint: "http://localhost:4318"
-  exporter_protocol: grpc   # grpc | http
+  # OTLP HTTP trace collector endpoint (Phoenix default: 6006)
+  # Phoenix accepts OTLP/HTTP traces at http://localhost:6006/v1/traces
+  otlp_http_endpoint: "http://localhost:6006"
+  exporter_protocol: http   # grpc | http
   timeout_seconds: 10.0
   max_export_batch_size: 512
   export_interval_ms: 5000

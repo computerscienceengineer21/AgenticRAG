@@ -58,7 +58,7 @@ class EmbeddingAgent(BaseAgent):
         """Execute embedding."""
         self.logger.info("embedding_started")
         
-        strategy_name = input_data.parameters.get("strategy", "openai")
+        strategy_name = input_data.parameters.get("strategy", "bge_multilingual")
         
         try:
             strategy_class = self.strategy_registry.get_strategy("embedding", strategy_name)
@@ -86,7 +86,7 @@ class EmbeddingAgent(BaseAgent):
     async def embed(
         self,
         chunks: List[Chunk],
-        strategy: str = "openai",
+        strategy: str = "bge_multilingual",
         context: Optional[ExecutionContext] = None,
     ) -> List[Chunk]:
         """
