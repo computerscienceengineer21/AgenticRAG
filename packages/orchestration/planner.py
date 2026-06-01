@@ -154,31 +154,11 @@ RERANKER MODEL RULES
 5. Code docs:
 - code-aware reranker
 
-TOKEN BUDGET RULES
-
-1. If token budget constrained:
-- compress chunks if compression enabled
-- otherwise apply hard token cap
-
-2. If long-context model available:
-- allow final_k up to 50
-
-3. Standard context:
-- final_k 10 to 30
-
-LATENCY RULES
-
-1. If latency budget is tight:
-- reduce rerank depth
-- skip extra diversity passes
-- reduce final_k to 10 to 20
 
 FINAL K RULES
 
 1. Compute final_k using:
 - rerank results
-- token budget
-- latency budget
 
 2. Minimum final_k:
 - never below 3 to 5
@@ -875,9 +855,11 @@ class PlannerAgent(BaseAgent):
             mode = "none"
             model = "none"
 
-        final_k = int(context.get("final_k", 10))
+        final_k = context.get("final_k")
         if final_k is None:
             final_k = 10
+        else:
+            final_k = int(final_k)
         final_k = min(max(final_k, 3), 50)
 
         return {
