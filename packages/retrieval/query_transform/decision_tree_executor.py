@@ -188,8 +188,8 @@ class QueryTransformDecisionTreeExecutor:
         return QueryTransformConfig(
             tools=tools,
             llm=LLMProviderConfig(
-                provider="openai",
-                model="gpt-4o-mini",
+                provider="ollama",
+                model="llama3.1:latest",
                 temperature=0.0,
             ),
             enable_token_tracking=True,
