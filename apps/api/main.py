@@ -8,6 +8,10 @@ automatically traced via RequestTracingMiddleware.
 
 from __future__ import annotations
 
+# Load environment variables BEFORE any other imports
+from dotenv import load_dotenv
+load_dotenv()
+
 import structlog
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
