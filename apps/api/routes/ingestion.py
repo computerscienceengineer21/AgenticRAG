@@ -29,6 +29,8 @@ class IngestionResponse(BaseModel):
     """Ingestion response model."""
 
     ingestion_id: str
+    request_id: str
+    response_id: str
     num_documents: int
     status: str
     metadata: Dict[str, Any] = Field(default_factory=dict)
@@ -43,6 +45,7 @@ def get_orchestrator(request: Request) -> GlobalOrchestrator:
 @router.post("/ingest", response_model=IngestionResponse)
 async def ingest_documents(
     request: IngestionRequest,
+    http_request: Request,
     orchestrator: GlobalOrchestrator = Depends(get_orchestrator),
 ) -> IngestionResponse:
     """
@@ -60,6 +63,8 @@ async def ingest_documents(
     try:
         # Create execution context
         context = ExecutionContext()
+        context.add_metadata("request_id", getattr(http_request.state, "request_id", ""))
+        context.add_metadata("response_id", getattr(http_request.state, "response_id", ""))
         
         # Execute ingestion
         result = await orchestrator.execute_ingestion(request.documents, context)
@@ -71,6 +76,8 @@ async def ingest_documents(
         
         return IngestionResponse(
             ingestion_id=ingestion_id,
+            request_id=getattr(http_request.state, "request_id", ""),
+            response_id=getattr(http_request.state, "response_id", ""),
             num_documents=len(request.documents),
             status="completed",
             metadata=result.metadata,
@@ -83,6 +90,7 @@ async def ingest_documents(
 
 @router.post("/ingest/upload", response_model=IngestionResponse)
 async def upload_documents(
+    http_request: Request,
     file: UploadFile = File(...),
     orchestrator: GlobalOrchestrator = Depends(get_orchestrator),
 ) -> IngestionResponse:
@@ -111,6 +119,8 @@ async def upload_documents(
            ]
 
         context = ExecutionContext()
+        context.add_metadata("request_id", getattr(http_request.state, "request_id", ""))
+        context.add_metadata("response_id", getattr(http_request.state, "response_id", ""))
 
         result = await orchestrator.execute_ingestion(documents, context)
 
@@ -121,6 +131,8 @@ async def upload_documents(
 
         return IngestionResponse(
             ingestion_id=ingestion_id,
+            request_id=getattr(http_request.state, "request_id", ""),
+            response_id=getattr(http_request.state, "response_id", ""),
             num_documents=1,
             status="completed",
             metadata=result.metadata,

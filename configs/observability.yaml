@@ -19,7 +19,7 @@ phoenix:
   # OTLP HTTP trace collector endpoint (Phoenix default: 6006)
   # Phoenix accepts OTLP/HTTP traces at http://localhost:6006/v1/traces
   otlp_http_endpoint: "http://localhost:6006"
-  exporter_protocol: http   # grpc | http
+  exporter_protocol: grpc   # grpc | http
   timeout_seconds: 10.0
   max_export_batch_size: 512
   export_interval_ms: 5000
@@ -56,7 +56,7 @@ metrics:
   enabled: true
   export_interval_seconds: 60.0
   prometheus_port: 9090
-  expose_prometheus: true
+  expose_prometheus: false
 
 # ---- Privacy & redaction ---------------------------------------------
 privacy:

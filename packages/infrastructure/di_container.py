@@ -136,15 +136,13 @@ class ObservabilityModule(Module):
         obs_manager: ObservabilityManager,
     ) -> MetricsCollector:
         """
-        Provide OTel-backed MetricsCollector.
-
-        Falls back to InMemoryMetricsCollector if metrics are disabled.
+        Provide the singleton metrics collector managed by ObservabilityManager.
         """
-        if obs_manager.config.metrics.enabled and obs_manager.config.phoenix.enabled:
-            logger.info("using_otel_metrics_collector")
-            return OTelMetricsCollector(obs_manager.config)
-        logger.info("using_in_memory_metrics_collector")
-        return InMemoryMetricsCollector()
+        logger.info(
+            "using_observability_manager_metrics_collector",
+            backend=type(obs_manager.metrics).__name__,
+        )
+        return obs_manager.metrics
 
     @provider
     @singleton

@@ -14,8 +14,10 @@ Design:
 
 from __future__ import annotations
 
+import os
 import time
 from collections.abc import Callable
+from uuid import uuid4
 
 import structlog
 from fastapi import FastAPI, Request, Response
@@ -79,8 +81,11 @@ class RequestTracingMiddleware(BaseHTTPMiddleware):
         incoming_ctx = extract_context_from_headers(dict(request.headers))
         token = otel_context.attach(incoming_ctx)
 
-        request_id = request.headers.get("x-request-id", "")
+        request_id = request.headers.get("x-request-id") or str(uuid4())
+        response_id = str(uuid4())
         user_id = request.headers.get("x-user-id", "")
+        request.state.request_id = request_id
+        request.state.response_id = response_id
 
         t0 = time.perf_counter()
         status_code = 500
@@ -109,6 +114,8 @@ class RequestTracingMiddleware(BaseHTTPMiddleware):
                     if status_code >= 400:
                         sb.set(SpanAttributes.ERROR_TYPE, f"HTTP_{status_code}")
 
+                    response.headers["x-request-id"] = request_id
+                    response.headers["x-response-id"] = response_id
                     return response
 
                 except Exception as exc:
@@ -162,6 +169,19 @@ def instrument_fastapi(
     except Exception as exc:
         logger.warning("fastapi_otel_instrumentation_failed", error=str(exc))
 
-    # 2. Custom RAG middleware
-    app.add_middleware(RequestTracingMiddleware, obs_manager=obs_manager)
-    logger.info("request_tracing_middleware_added")
+    # 2. Custom request middleware
+    #
+    # By default we keep a single HTTP entry span source (FastAPI OTel
+    # auto-instrumentation) to avoid duplicate root spans such as:
+    #   - "POST /api/v1/ingest/upload"
+    #   - "http.post./api/v1/ingest/upload"
+    #
+    # Set OBS_ENABLE_REQUEST_TRACING_MIDDLEWARE=true to opt back in.
+    enable_request_tracing_mw = (
+        os.environ.get("OBS_ENABLE_REQUEST_TRACING_MIDDLEWARE", "false").lower() == "true"
+    )
+    if enable_request_tracing_mw:
+        app.add_middleware(RequestTracingMiddleware, obs_manager=obs_manager)
+        logger.info("request_tracing_middleware_added")
+    else:
+        logger.info("request_tracing_middleware_disabled_to_avoid_duplicate_http_spans")

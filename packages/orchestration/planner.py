@@ -1,19 +1,23 @@
 """Planner agent for building execution plans."""
 
 from pathlib import Path
+import json
 import structlog
 from typing import Any, List, Optional
 import os,json
 
+from opentelemetry import trace
 from packages.core.agents.base import BaseAgent
 from packages.core.agents.capability import AgentCapability
 from packages.core.context import ExecutionContext
 from packages.core.metrics import MetricsCollector
 from packages.core.registry import ToolRegistry
+from packages.observability.attributes import SpanAttributes
 from packages.ingestion.decisioning import (
+    ClassificationResult,
+    DocumentFeatures,
     DocumentClassifierEngine,
     IngestionPolicyRouter,
-    detect_document_features,
 )
 from packages.ingestion.tools.document_analysis import (
     DetectDocumentFeaturesTool,
@@ -250,6 +254,26 @@ class PlannerAgent(BaseAgent):
         self.router = IngestionPolicyRouter(str(policy_path))
         self._register_ingestion_tools(tool_registry)
 
+    @staticmethod
+    def _features_from_dict(features: dict[str, Any]) -> DocumentFeatures:
+        """Build a strongly-typed feature object from planner tool output."""
+        return DocumentFeatures(
+            path=str(features.get("path", "")),
+            extension=str(features.get("extension", "")),
+            mime_type=str(features.get("mime_type", "application/octet-stream")),
+            file_size_bytes=int(features.get("file_size_bytes", 0) or 0),
+            text_sample=str(features.get("text_sample", "")),
+            page_count_hint=int(features.get("page_count_hint", 0) or 0),
+            char_density_hint=float(features.get("char_density_hint", 0.0) or 0.0),
+            heading_density=float(features.get("heading_density", 0.0) or 0.0),
+            table_density=float(features.get("table_density", 0.0) or 0.0),
+            image_ratio_hint=float(features.get("image_ratio_hint", 0.0) or 0.0),
+            citation_density=float(features.get("citation_density", 0.0) or 0.0),
+            code_block_density=float(features.get("code_block_density", 0.0) or 0.0),
+            ocr_confidence_hint=float(features.get("ocr_confidence_hint", 0.0) or 0.0),
+            metadata=dict(features.get("metadata", {}) or {}),
+        )
+
     def _register_ingestion_tools(self, tool_registry: ToolRegistry) -> None:
         # Planner registers its own analysis tools.
         for tool in (
@@ -260,6 +284,17 @@ class PlannerAgent(BaseAgent):
         ):
             if not tool_registry.contains(tool.name):
                 tool_registry.register_tool(tool)
+
+    @staticmethod
+    def _set_span_attr_json(key: str, value: Any) -> None:
+        """Set JSON-serialized attribute on active span if tracing is active."""
+        span = trace.get_current_span()
+        if not span or not span.is_recording():
+            return
+        try:
+            span.set_attribute(key, json.dumps(value, default=str)[:4000])
+        except Exception:
+            span.set_attribute(key, str(value)[:4000])
 
     async def _execute_internal(
         self,
@@ -467,20 +502,27 @@ class PlannerAgent(BaseAgent):
         if not source_path:
             raise ValueError("Document source path is required for ingestion planning")
 
-        features = detect_document_features(str(source_path))
-        cls = self.classifier.classify(features)
-        routing = self.router.route(features, cls)
-        parser_chain = list(routing.parser_candidates) + list(routing.fallback_chain)
-        chunker_chain = list(routing.chunker_candidates)
-
         # ---- Agentic planner step: use tools to gather signals before selecting.
         features_tool = self.tool_registry.get_tool("detect_document_features")
         pdf_text_tool = self.tool_registry.get_tool("infer_pdf_textuality")
         summarize_tool = self.tool_registry.get_tool("summarize_routing_signals")
 
         raw_features = features_tool.run(path=str(source_path))
+        features = self._features_from_dict(raw_features)
         pdf_textuality = pdf_text_tool.run(path=str(source_path)) if raw_features.get("extension") == "pdf" else {}
         signals = summarize_tool.run(features=raw_features, pdf_textuality=pdf_textuality)
+
+        # Document evaluation mode:
+        # - heuristic: rules-only classification
+        # - hybrid: heuristic signals + LLM final classification
+        evaluation_mode = os.environ.get("INGESTION_EVALUATION_MODE", "hybrid").lower()
+        cls = self.classifier.classify(features)
+        llm_decision = None
+
+        # Compute initial candidate chains using heuristic category.
+        routing = self.router.route(features, cls)
+        parser_chain = list(routing.parser_candidates) + list(routing.fallback_chain)
+        chunker_chain = list(routing.chunker_candidates)
 
         # Strategy selection stays in planner: choose first viable candidate; allow signal-based override.
         selected_parser = parser_chain[0] if parser_chain else "unstructured"
@@ -491,10 +533,10 @@ class PlannerAgent(BaseAgent):
         if cls.category == "financial_report" and "structure_aware" in chunker_chain:
             selected_chunker = "structure_aware"
 
-        # Optional agentic loop: LLM proposes selection, planner validates against candidates.
-        planner_mode = os.environ.get("INGESTION_PLANNER_MODE", "heuristic").lower()
-        llm_decision = None
-        if planner_mode in ("llm", "agentic"):
+        # Optional hybrid evaluation loop:
+        # LLM performs final document classification using heuristic signals,
+        # and can also propose parser/chunker; planner validates against candidates.
+        if evaluation_mode == "hybrid":
             try:
                 llm_tool = self.tool_registry.get_tool("llm_select_ingestion_strategies")
                 llm_decision = llm_tool.run(
@@ -504,6 +546,25 @@ class PlannerAgent(BaseAgent):
                     parser_candidates=parser_chain,
                     chunker_candidates=chunker_chain,
                 )
+                proposed_document_type = llm_decision.get("document_type")
+                if isinstance(proposed_document_type, str):
+                    policy_categories = set((self.router.policy.get("categories") or {}).keys())
+                    if proposed_document_type in policy_categories:
+                        cls = ClassificationResult(
+                            category=proposed_document_type,  # type: ignore[arg-type]
+                            confidence=cls.confidence,
+                            signals=cls.signals,
+                            labels={**cls.labels, "classification_mode": "hybrid_llm_final"},
+                        )
+                        # Rebuild candidates from final LLM document type.
+                        routing = self.router.route(features, cls)
+                        parser_chain = list(routing.parser_candidates) + list(routing.fallback_chain)
+                        chunker_chain = list(routing.chunker_candidates)
+                        # Keep previously selected fallback defaults but ensure they stay valid.
+                        if selected_parser not in parser_chain and parser_chain:
+                            selected_parser = parser_chain[0]
+                        if selected_chunker not in chunker_chain and chunker_chain:
+                            selected_chunker = chunker_chain[0]
                 proposed_parser = llm_decision.get("parser_strategy")
                 proposed_chunker = llm_decision.get("chunking_strategy")
                 if proposed_parser in parser_chain:
@@ -511,11 +572,12 @@ class PlannerAgent(BaseAgent):
                 if proposed_chunker in chunker_chain:
                     selected_chunker = proposed_chunker
             except Exception as exc:
-                self.logger.warning("llm_planner_unavailable_falling_back", error=str(exc))
+                self.logger.warning("hybrid_evaluation_unavailable_falling_back", error=str(exc))
 
         self.logger.info(
             "ingestion_execution_plan_created",
             source_path=str(source_path),
+            evaluation_mode=evaluation_mode,
             document_category=cls.category,
             classification_confidence=cls.confidence,
             parser_chain=parser_chain,
@@ -529,6 +591,16 @@ class PlannerAgent(BaseAgent):
             planner_signals=signals,
             llm_decision=llm_decision,
         )
+        # Mirror planner decisions into tracing attributes for Phoenix filtering.
+        span = trace.get_current_span()
+        if span and span.is_recording():
+            span.set_attribute(SpanAttributes.INGESTION_EVALUATION_MODE, evaluation_mode)
+            span.set_attribute(SpanAttributes.INGESTION_DOCUMENT_CATEGORY, cls.category)
+            span.set_attribute(SpanAttributes.INGESTION_CLASSIFICATION_CONFIDENCE, float(cls.confidence))
+            span.set_attribute(SpanAttributes.INGESTION_PARSER_STRATEGY, selected_parser)
+            span.set_attribute(SpanAttributes.INGESTION_CHUNKING_STRATEGY, selected_chunker)
+            self._set_span_attr_json(SpanAttributes.INGESTION_PLANNER_SIGNALS, signals)
+            self._set_span_attr_json(SpanAttributes.INGESTION_LLM_DECISION, llm_decision or {})
 
         # Create execution plan
         plan = ExecutionPlan(execution_mode=ExecutionMode.ASYNC)

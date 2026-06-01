@@ -170,6 +170,13 @@ class SpanAttributes:
     INGESTION_PARSER_STRATEGY = "rag.ingestion.parser_strategy"
     INGESTION_CHUNKING_STRATEGY = "rag.ingestion.chunking_strategy"
     INGESTION_EMBEDDING_STRATEGY = "rag.ingestion.embedding_strategy"
+    INGESTION_EVALUATION_MODE = "rag.ingestion.evaluation_mode"
+    INGESTION_DOCUMENT_CATEGORY = "rag.ingestion.document_category"
+    INGESTION_CLASSIFICATION_CONFIDENCE = "rag.ingestion.classification_confidence"
+    INGESTION_PARSER_CHAIN = "rag.ingestion.parser_chain"
+    INGESTION_CHUNKER_CHAIN = "rag.ingestion.chunker_chain"
+    INGESTION_PLANNER_SIGNALS = "rag.ingestion.planner.signals"
+    INGESTION_LLM_DECISION = "rag.ingestion.planner.llm_decision"
     INGESTION_LATENCY_MS = "rag.ingestion.latency_ms"
     INGESTION_ERROR = "rag.ingestion.error"
 
