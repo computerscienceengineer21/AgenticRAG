@@ -277,6 +277,11 @@ class GlobalOrchestrator:
         base_input = dict(step.input_data)
 
         if not dependency_results:
+            if step.agent_name == "RetrievalAgent":
+                if workflow_context.query is not None:
+                    return workflow_context.query
+                query_text = base_input.get("query", "")
+                return Query(id="", text=query_text)
             if step.agent_name == "ParsingAgent" and "documents" in base_input:
                 return base_input["documents"]
             return base_input

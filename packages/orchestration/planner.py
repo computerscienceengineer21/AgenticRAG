@@ -403,25 +403,15 @@ class PlannerAgent(BaseAgent):
             parameters={
                 "strategy": strategy["retrieval"]["retrieval_type"],
                 "top_k": strategy["retrieval"]["initial_k"],
+                "use_mmr": strategy["mmr"]["enabled"],
+                "fetch_k": strategy["mmr"]["fetch_k"],
+                "lambda_mult": strategy["mmr"]["lambda_mult"],
             },
         )
 
         current_step = retrieval_step
 
-        # Step 3: Optional MMR
-        if strategy["mmr"]["enabled"]:
-            mmr_step = plan.add_step(
-                agent_name="MMRAgent",
-                input_data={},
-                dependencies=[current_step.step_id],
-                parameters={
-                    "fetch_k": strategy["mmr"]["fetch_k"],
-                    "lambda_mult": strategy["mmr"]["lambda_mult"],
-                },
-            )
-            current_step = mmr_step
-
-        # Step 4: Optional Reranking
+        # Step 3: Optional Reranking
         if strategy["reranking"]["enabled"]:
             rerank_step = plan.add_step(
                 agent_name="ReRankingAgent",
@@ -435,7 +425,7 @@ class PlannerAgent(BaseAgent):
             )
             current_step = rerank_step
 
-        # Step 5: Generation
+        # Step 4: Generation
         plan.add_step(
             agent_name="GenerationAgent",
             input_data={"query": query.text},
@@ -934,6 +924,21 @@ class PlannerAgent(BaseAgent):
             final_k = int(final_k)
         final_k = min(max(final_k, 3), 50)
 
+        raw_generation_strategy = generation.get("strategy", "clear_explanatory_answer")
+        generation_strategy_aliases = {
+            "concise_grounded_answer": "standard",
+            "clear_explanatory_answer": "standard",
+            "reasoned_answer_synthesis": "standard",
+            "structured_comparison": "structured",
+            "condensed_summary": "standard",
+            "code_aware_answer": "citation",
+            # keep canonical strategy names untouched
+            "standard": "standard",
+            "structured": "structured",
+            "citation": "citation",
+        }
+        generation_strategy = generation_strategy_aliases.get(raw_generation_strategy, "standard")
+
         return {
             "query_type": strategy.get("query_type"),
 
@@ -980,7 +985,7 @@ class PlannerAgent(BaseAgent):
             },
 
             "generation": {
-                "strategy": generation.get("strategy", "clear_explanatory_answer")
+                "strategy": generation_strategy
             },
 
             "reason": strategy.get("reason", ""),
