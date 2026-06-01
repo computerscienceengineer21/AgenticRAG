@@ -30,6 +30,8 @@ class QueryResponse(BaseModel):
     """Query response model."""
 
     query_id: str
+    request_id: str
+    response_id: str
     response: str
     citations: List[str] = Field(default_factory=list)
     metadata: Dict[str, Any] = Field(default_factory=dict)
@@ -59,6 +61,7 @@ def get_query_pipeline(
 @router.post("/query", response_model=QueryResponse)
 async def execute_query(
     request: QueryRequest,
+    http_request: Request,
     query_pipeline: UserQueryPipeline = Depends(get_query_pipeline),
 ) -> QueryResponse:
     """
@@ -86,6 +89,8 @@ async def execute_query(
             user_id=request.user_id,
             session_id=request.session_id,
         )
+        context.add_metadata("request_id", getattr(http_request.state, "request_id", ""))
+        context.add_metadata("response_id", getattr(http_request.state, "response_id", ""))
         
         # Execute query
         result = await query_pipeline.run(query, context)
@@ -108,6 +113,8 @@ async def execute_query(
         
         return QueryResponse(
             query_id=query.id,
+            request_id=getattr(http_request.state, "request_id", ""),
+            response_id=getattr(http_request.state, "response_id", ""),
             response=response_text,
             citations=citations,
             metadata=response_metadata,

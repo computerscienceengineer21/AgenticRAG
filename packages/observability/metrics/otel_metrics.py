@@ -15,9 +15,9 @@ from __future__ import annotations
 
 import structlog
 from opentelemetry import metrics
+from opentelemetry.sdk.resources import SERVICE_NAME, SERVICE_VERSION, Resource
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import (
-    ConsoleMetricExporter,
     PeriodicExportingMetricReader,
 )
 
@@ -57,7 +57,15 @@ class OTelMetricsCollector(MetricsCollector):
                     config.metrics.export_interval_seconds * 1000
                 ),
             )
-            provider = MeterProvider(metric_readers=[reader])
+            resource = Resource.create(
+                {
+                    SERVICE_NAME: config.service_name,
+                    SERVICE_VERSION: config.service_version,
+                    "deployment.environment": config.environment,
+                    "rag.platform": "agentic-rag",
+                }
+            )
+            provider = MeterProvider(metric_readers=[reader], resource=resource)
             metrics.set_meter_provider(provider)
             return provider.get_meter(
                 config.service_name,
@@ -71,12 +79,17 @@ class OTelMetricsCollector(MetricsCollector):
     def _build_exporter(self, config: ObservabilityConfig):
         """Build OTLP metrics exporter."""
         try:
-            # Phoenix's built-in collector is primarily for traces.
-            # Avoid noisy connection errors by defaulting to console metrics unless the
-            # user explicitly points OTLP metrics at a compatible collector.
-            if config.phoenix.otlp_http_endpoint.endswith(":6006"):
-                logger.info("otel_metrics_using_console_exporter_for_phoenix")
-                return ConsoleMetricExporter()
+            # Phoenix commonly accepts metrics over OTLP gRPC on 4317.
+            # OTLP HTTP metrics on :6006 may return 405 in some Phoenix setups.
+            if config.phoenix.exporter_protocol == ExporterProtocol.GRPC:
+                from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import (
+                    OTLPMetricExporter as GRPCMetricExporter,
+                )
+                return GRPCMetricExporter(
+                    endpoint=config.phoenix.otlp_grpc_endpoint,
+                    insecure=config.phoenix.insecure,
+                    timeout=int(config.phoenix.timeout_seconds),
+                )
 
             from opentelemetry.exporter.otlp.proto.http.metric_exporter import (
                 OTLPMetricExporter as HTTPMetricExporter,
@@ -86,8 +99,8 @@ class OTelMetricsCollector(MetricsCollector):
                 timeout=int(config.phoenix.timeout_seconds),
             )
         except ImportError:
-            logger.warning("otlp_metrics_exporter_not_available_using_console")
-            return ConsoleMetricExporter()
+            logger.warning("otlp_metrics_exporter_not_available")
+            raise
 
     def _get_counter(self, name: str) -> metrics.Counter:
         if name not in self._counters:
