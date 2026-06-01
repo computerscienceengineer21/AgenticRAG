@@ -147,7 +147,7 @@ class SemanticChunking(ChunkingStrategy):
         # Initialize Ollama embedding model
         ollama_base_url = config.get(
             "ollama_base_url",
-            os.getenv("OLLAMA_BASE_URL", "https://ollama.icicilabs.com")
+            os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
         )
         ollama_embedding_model = config.get(
             "ollama_embedding_model",

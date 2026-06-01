@@ -3,7 +3,7 @@
 from pathlib import Path
 import structlog
 from typing import Any, List, Optional
-import os
+import os,json
 
 from packages.core.agents.base import BaseAgent
 from packages.core.agents.capability import AgentCapability
@@ -27,10 +27,166 @@ from packages.orchestration.decision_engine import DecisionEngine
 from packages.orchestration.execution_plan import ExecutionPlan, ExecutionMode
 from packages.orchestration.feedback_manager import FeedbackManager
 from packages.orchestration.workflow_context import WorkflowContext
+from packages.retrieval.query_transform.decision_tree_executor import QueryTransformDecisionTreeExecutor
 from packages.shared.types import AgentInput, AgentResult, Document, Query
 
 logger = structlog.get_logger(__name__)
 
+
+from langchain_community.llms import Ollama
+import json
+import os
+
+llm = Ollama(
+    model=os.getenv("OLLAMA_MODEL"),
+    base_url=os.getenv("OLLAMA_BASE_URL")
+)
+
+
+RETRIEVAL_DECISION_TREE = """
+QUERY TRANSFORM RULES
+
+1. Query clarity check:
+- If query is clear → keep original query, proceed to query type transformation
+- If query is unclear → check ambiguity type
+
+2. Ambiguity handling:
+- If too broad → apply narrow_scope transformation
+- If multiple meanings → generate query_variants
+
+3. Query transformation by query type (apply after clarity/ambiguity handling):
+- Factoid → keyword_expansion
+- Conceptual → semantic_rewrite
+- Multi-hop → sub_query_decomposition
+- Comparison → comparison_query_generation
+- Summarization → summary_focused_rewrite
+- Code docs → technical_entity_extraction
+
+RETRIEVAL RULES
+
+1. Choose retrieval type according to query type:
+- Factoid → sparse retrieval
+- Conceptual → dense retrieval
+- Multi-hop → hybrid retrieval
+- Comparison → hybrid retrieval
+- Summarization → dense retrieval
+- Code docs → hybrid retrieval
+
+2. Choose base initial_k according to query type:
+- Factoid → 5 to 10
+- Conceptual → 10 to 20
+- Multi-hop → 30 to 50
+- Comparison → 20 to 40
+- Summarization → 20 to 50
+- Code docs → 10 to 20
+
+3. Ambiguity handling:
+- If ambiguity detected:
+  increase initial_k by 10 to 20
+  use exploratory retrieval
+
+4. Multi-hop handling:
+- If multi-hop reasoning needed:
+  increase initial_k to 50 to 100
+
+5. Query variant handling:
+- If query variants exist:
+  split K equally across variants
+  aggregate retrieved results
+
+6. Hybrid retrieval:
+- If hybrid retrieval enabled:
+  combine BM25 + dense retrieval
+  increase initial_k by 20 to 30 percent
+
+MMR RULES
+
+1. Use MMR before reranking when:
+- query type is conceptual
+- query type is multi-hop
+- query type is comparison
+- query type is summarization
+
+2. MMR settings:
+- fetch_k = initial_k
+- lambda = 0.5 to 0.8
+- preserve chunk diversity
+
+RERANKING RULES
+
+1. Skip reranking when:
+- fewer than 5 documents
+- dense retrieval confidence > 0.88
+
+2. Use reranking when:
+- query type is multi-hop
+- query type is comparison
+- query type is analytical
+- query type is code docs
+- retrieval is sparse
+- retrieval is hybrid
+
+3. Candidate pool rules:
+- candidate_k = initial_k
+- if candidate pool >= 50:
+  consider cascading reranking
+
+4. Cascading reranking:
+- first-stage reranker:
+  MiniLM or BGE-base
+- rerank top 20 to 50 docs
+- then apply stronger reranker
+
+RERANKER MODEL RULES
+
+1. Low latency:
+- cross-encoder/ms-marco-MiniLM-L-6-v2
+
+2. Balanced accuracy:
+- bge-reranker-base
+
+3. High accuracy:
+- bge-reranker-large
+
+4. Multilingual:
+- bge-reranker-v2-m3
+
+5. Code docs:
+- code-aware reranker
+
+
+FINAL K RULES
+
+1. Compute final_k using:
+- rerank results
+
+2. Minimum final_k:
+- never below 3 to 5
+
+GENERATION RULES
+
+1. Factoid:
+- concise grounded answer
+
+2. Conceptual:
+- explanatory answer
+
+3. Multi-hop:
+- reasoned synthesis
+
+4. Comparison:
+- structured comparison
+
+5. Summarization:
+- condensed summary
+
+6. Code docs:
+- code-aware answer
+
+7. If context insufficient:
+- return partial answer
+- or explicitly say insufficient context
+"""
 
 class PlannerAgent(BaseAgent):
     """
@@ -83,6 +239,7 @@ class PlannerAgent(BaseAgent):
         
         self.decision_engine = decision_engine
         self.feedback_manager = feedback_manager
+        self.qt_decision_executor = QueryTransformDecisionTreeExecutor()
         self.classifier = DocumentClassifierEngine()
         policy_path = Path("configs/ingestion_dynamic.yaml")
         if not policy_path.exists():
@@ -165,50 +322,113 @@ class PlannerAgent(BaseAgent):
         # TODO: Implement intelligent planning logic
         # For now, create a simple linear plan
         
+        query_type = getattr(query, "query_type", None)
+
+        if query_type is None:
+            query_type = query.metadata.get("query_type", "conceptual") if hasattr(query, "metadata") else "conceptual"
+
+        strategy = self.build_retrieval_strategy_with_llm(
+            query_text="What is the difference between savings and current account?",
+            query_type="Comparison",
+        )
+
+        # Validate query transform decisions
+        qt_decisions = strategy["query_transform"]
+        if not self.qt_decision_executor.validate_decisions(qt_decisions):
+            self.logger.warning(
+                "query_transform_decisions_invalid",
+                decisions=qt_decisions,
+                message="LLM decisions are inconsistent with flowchart rules"
+            )
+
+        # Build query transform tool configuration from decisions
+        qt_tool_config = self.qt_decision_executor.build_tool_config(qt_decisions)
+
         # Step 1: Query transformation
-        plan.add_step(
+        query_transform_step = plan.add_step(
             agent_name="QueryTransformAgent",
             input_data={"query": query.text},
-            parameters={"strategy": "multi_query"},
+            parameters={
+                "query_type": strategy["query_type"],
+                "is_query_clear": qt_decisions["is_query_clear"],
+                "ambiguity_type": qt_decisions["ambiguity_type"],
+                "clarity_transformation": qt_decisions["clarity_transformation"],
+                "type_transformation": qt_decisions["type_transformation"],
+                "tool_config": qt_tool_config.model_dump(),  # Pass tool configuration
+                "query_variants": strategy["retrieval"]["query_variants"],
+                "split_k_across_variants": strategy["retrieval"]["split_k_across_variants"],
+            },
         )
-        
+
         # Step 2: Retrieval
         retrieval_step = plan.add_step(
             agent_name="RetrievalAgent",
             input_data={"query": query.text},
-            parameters={"strategy": "hybrid", "top_k": 10},
+            dependencies=[query_transform_step.step_id],
+            parameters={
+                "strategy": strategy["retrieval"]["retrieval_type"],
+                "top_k": strategy["retrieval"]["initial_k"],
+            },
         )
-        
-        # Step 3: Reranking
-        rerank_step = plan.add_step(
-            agent_name="ReRankingAgent",
-            input_data={},
-            dependencies=[retrieval_step.step_id],
-            parameters={"strategy": "cross_encoder"},
-        )
-        
-        # Step 4: Generation
+
+        current_step = retrieval_step
+
+        # Step 3: Optional MMR
+        if strategy["mmr"]["enabled"]:
+            mmr_step = plan.add_step(
+                agent_name="MMRAgent",
+                input_data={},
+                dependencies=[current_step.step_id],
+                parameters={
+                    "fetch_k": strategy["mmr"]["fetch_k"],
+                    "lambda_mult": strategy["mmr"]["lambda_mult"],
+                },
+            )
+            current_step = mmr_step
+
+        # Step 4: Optional Reranking
+        if strategy["reranking"]["enabled"]:
+            rerank_step = plan.add_step(
+                agent_name="ReRankingAgent",
+                input_data={},
+                dependencies=[current_step.step_id],
+                parameters={
+                    "strategy": strategy["reranking"]["mode"],
+                    "candidate_k": strategy["reranking"]["candidate_k"],
+                    "model": strategy["reranking"]["model"],
+                },
+            )
+            current_step = rerank_step
+
+        # Step 5: Generation
         plan.add_step(
             agent_name="GenerationAgent",
             input_data={"query": query.text},
-            dependencies=[rerank_step.step_id],
-            parameters={"strategy": "standard"},
+            dependencies=[current_step.step_id],
+            parameters={
+                "strategy": strategy["generation"]["strategy"],
+                "final_k": strategy["context"]["final_k"],
+                "token_budget_constrained": strategy["context"]["token_budget_constrained"],
+                "compression_enabled": strategy["context"]["compression_enabled"],
+                "long_context_available": strategy["context"]["long_context_available"],
+            },
         )
-        
-        # Estimate cost and latency
+
         plan.estimated_cost = await self._estimate_cost(plan)
         plan.estimated_latency = await self._estimate_latency(plan)
-        
+
         self.logger.info(
             "query_plan_built",
             plan_id=plan.plan_id,
             steps=len(plan.steps),
+            query_type=query_type,
+            strategy=strategy,
             estimated_cost=plan.estimated_cost,
             estimated_latency=plan.estimated_latency,
         )
-        
-        return plan
 
+        return plan
+    
     async def build_ingestion_plan(
         self,
         documents: List[Any],
@@ -463,3 +683,233 @@ class PlannerAgent(BaseAgent):
         # - Network latency
         
         return 1000.0
+
+
+    def build_retrieval_strategy_with_llm(
+    self,
+    query_text: str,
+    query_type: str,
+) -> dict:
+        
+        print("FUNCTION STARTED")
+
+
+        prompt = f"""
+    You are a RAG retrieval strategy planner.
+
+    You will receive:
+    1. User query
+    2. Query type
+    3. Decision tree
+
+    Your job:
+    Generate ONE retrieval strategy JSON according to the decision tree.
+
+    User query:
+    {query_text}
+
+    Query type:
+    {query_type}
+
+    Decision tree:
+    {RETRIEVAL_DECISION_TREE}
+
+    Return ONLY valid JSON with this schema:
+
+    {{
+    "query_type": "{query_type}",
+    "query_transform": {{
+        "is_query_clear": true,
+        "ambiguity_type": "none | too_broad | multiple_meanings",
+        "clarity_transformation": "none | narrow_scope | generate_variants",
+        "type_transformation": "keyword_expansion | semantic_rewrite | sub_query_decomposition | comparison_query_generation | summary_focused_rewrite | technical_entity_extraction"
+    }},
+    "retrieval": {{
+        "retrieval_type": "sparse | dense | hybrid",
+        "initial_k": 10,
+        "query_variants": [],
+        "split_k_across_variants": false
+    }},
+    "mmr": {{
+        "enabled": true,
+        "fetch_k": 10,
+        "lambda_mult": 0.7
+    }},
+    "reranking": {{
+        "enabled": true,
+        "candidate_k": 10,
+        "mode": "single | cascading | none",
+        "model": "cross-encoder/ms-marco-MiniLM-L-6-v2 | bge-reranker-base | bge-reranker-large | bge-reranker-v2-m3 | code_aware | none"
+    }},
+    "context": {{
+        "token_budget_constrained": false,
+        "compression_enabled": false,
+        "long_context_available": false,
+        "final_k": 10
+    }},
+    "generation": {{
+        "strategy": "concise_grounded_answer | clear_explanatory_answer | reasoned_answer_synthesis | structured_comparison | condensed_summary | code_aware_answer"
+    }},
+    "reason": "short reason"
+    }}
+    """
+        
+        print("CALLING LLM")
+
+        response = llm.invoke(prompt)
+
+        print("RAW LLM RESPONSE:")
+        print(repr(response))
+
+        llm_response = response  # Ollama returns string directly
+
+        if not llm_response or not llm_response.strip():
+            raise ValueError("LLM returned empty response")
+
+        # Extract JSON from response (it may have markdown code blocks)
+        import re
+        json_match = re.search(r'```json\s*(.*?)\s*```', llm_response, re.DOTALL)
+        if json_match:
+            json_str = json_match.group(1)
+        else:
+            # Try to find JSON without markdown
+            json_match = re.search(r'```\s*(.*?)\s*```', llm_response, re.DOTALL)
+            if json_match:
+                json_str = json_match.group(1)
+            else:
+                json_str = llm_response
+        
+        # Remove JSON comments (// style)
+        json_str = re.sub(r'//.*', '', json_str)
+
+        strategy = json.loads(json_str)
+
+        return self.validate_strategy(strategy)
+    
+    
+    def validate_strategy(self, strategy: dict) -> dict:
+        query_transform = strategy.get("query_transform", {})
+        retrieval = strategy.get("retrieval", {})
+        mmr = strategy.get("mmr", {})
+        reranking = strategy.get("reranking", {})
+        context = strategy.get("context", {})
+        generation = strategy.get("generation", {})
+
+        # Validate query transform
+        is_query_clear = bool(query_transform.get("is_query_clear", True))
+        ambiguity_type = query_transform.get("ambiguity_type", "none")
+        if ambiguity_type not in ["none", "too_broad", "multiple_meanings"]:
+            ambiguity_type = "none"
+        
+        clarity_transformation = query_transform.get("clarity_transformation", "none")
+        if clarity_transformation not in ["none", "narrow_scope", "generate_variants"]:
+            clarity_transformation = "none"
+        
+        type_transformation = query_transform.get("type_transformation", "semantic_rewrite")
+        allowed_transformations = [
+            "keyword_expansion",
+            "semantic_rewrite",
+            "sub_query_decomposition",
+            "comparison_query_generation",
+            "summary_focused_rewrite",
+            "technical_entity_extraction"
+        ]
+        if type_transformation not in allowed_transformations:
+            type_transformation = "semantic_rewrite"
+
+        retrieval_type = retrieval.get("retrieval_type", "hybrid")
+        if retrieval_type not in ["sparse", "dense", "hybrid"]:
+            retrieval_type = "hybrid"
+
+        initial_k = int(retrieval.get("initial_k", 20))
+        initial_k = min(max(initial_k, 5), 100)
+
+        mmr_enabled = bool(mmr.get("enabled", False))
+        mmr_fetch_k = initial_k if mmr_enabled else None
+        mmr_lambda = float(mmr.get("lambda_mult", 0.7)) if mmr_enabled else None
+        if mmr_lambda is not None:
+            mmr_lambda = min(max(mmr_lambda, 0.5), 0.8)
+
+        rerank_enabled = bool(reranking.get("enabled", False))
+
+        if rerank_enabled:
+            candidate_k = int(reranking.get("candidate_k", initial_k))
+            candidate_k = min(max(candidate_k, 5), initial_k)
+
+            mode = reranking.get("mode", "single")
+            if mode not in ["single", "cascading"]:
+                mode = "single"
+
+            model = reranking.get("model", "cross-encoder/ms-marco-MiniLM-L-6-v2")
+            allowed_models = [
+                "cross-encoder/ms-marco-MiniLM-L-6-v2",
+                "bge-reranker-base",
+                "bge-reranker-large",
+                "bge-reranker-v2-m3",
+                "code_aware",
+            ]
+            if model not in allowed_models:
+                model = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+        else:
+            candidate_k = None
+            mode = "none"
+            model = "none"
+
+        final_k = context.get("final_k")
+        if final_k is None:
+            final_k = 10
+        else:
+            final_k = int(final_k)
+        final_k = min(max(final_k, 3), 50)
+
+        return {
+            "query_type": strategy.get("query_type"),
+
+            "query_transform": {
+                "is_query_clear": is_query_clear,
+                "ambiguity_type": ambiguity_type,
+                "clarity_transformation": clarity_transformation,
+                "type_transformation": type_transformation,
+            },
+
+            "retrieval": {
+                "retrieval_type": retrieval_type,
+                "initial_k": initial_k,
+                "query_variants": retrieval.get("query_variants", []),
+                "split_k_across_variants": bool(
+                    retrieval.get("split_k_across_variants", False)
+                ),
+            },
+
+            "mmr": {
+                "enabled": mmr_enabled,
+                "fetch_k": mmr_fetch_k,
+                "lambda_mult": mmr_lambda,
+            },
+
+            "reranking": {
+                "enabled": rerank_enabled,
+                "candidate_k": candidate_k,
+                "mode": mode,
+                "model": model,
+            },
+
+            "context": {
+                "token_budget_constrained": bool(
+                    context.get("token_budget_constrained", False)
+                ),
+                "compression_enabled": bool(
+                    context.get("compression_enabled", False)
+                ),
+                "long_context_available": bool(
+                    context.get("long_context_available", False)
+                ),
+                "final_k": final_k,
+            },
+
+            "generation": {
+                "strategy": generation.get("strategy", "clear_explanatory_answer")
+            },
+
+            "reason": strategy.get("reason", ""),
+        }
