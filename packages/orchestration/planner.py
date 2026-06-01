@@ -27,34 +27,40 @@ from packages.orchestration.decision_engine import DecisionEngine
 from packages.orchestration.execution_plan import ExecutionPlan, ExecutionMode
 from packages.orchestration.feedback_manager import FeedbackManager
 from packages.orchestration.workflow_context import WorkflowContext
+from packages.retrieval.query_transform.decision_tree_executor import QueryTransformDecisionTreeExecutor
 from packages.shared.types import AgentInput, AgentResult, Document, Query
 
 logger = structlog.get_logger(__name__)
 
 
-from langchain_ollama import ChatOllama
+from langchain_community.llms import Ollama
 import json
+import os
 
-llm = ChatOllama(
-    model="llama3.1:latest",
-    base_url="https://ollama.icicilabs.com"
+llm = Ollama(
+    model=os.getenv("OLLAMA_MODEL"),
+    base_url=os.getenv("OLLAMA_BASE_URL")
 )
 
 
 RETRIEVAL_DECISION_TREE = """
 QUERY TRANSFORM RULES
 
-1. If query is unclear:
-- If too broad → narrow scope
-- If multiple meanings → generate query variants
+1. Query clarity check:
+- If query is clear → keep original query, proceed to query type transformation
+- If query is unclear → check ambiguity type
 
-2. Query transformation by query type:
-- Factoid → keyword expansion
-- Conceptual → semantic rewrite
-- Multi-hop → sub-query decomposition
-- Comparison → comparison query generation
-- Summarization → summary-focused rewrite
-- Code docs → extract technical entities
+2. Ambiguity handling:
+- If too broad → apply narrow_scope transformation
+- If multiple meanings → generate query_variants
+
+3. Query transformation by query type (apply after clarity/ambiguity handling):
+- Factoid → keyword_expansion
+- Conceptual → semantic_rewrite
+- Multi-hop → sub_query_decomposition
+- Comparison → comparison_query_generation
+- Summarization → summary_focused_rewrite
+- Code docs → technical_entity_extraction
 
 RETRIEVAL RULES
 
@@ -253,6 +259,7 @@ class PlannerAgent(BaseAgent):
         
         self.decision_engine = decision_engine
         self.feedback_manager = feedback_manager
+        self.qt_decision_executor = QueryTransformDecisionTreeExecutor()
         self.classifier = DocumentClassifierEngine()
         policy_path = Path("configs/ingestion_dynamic.yaml")
         if not policy_path.exists():
@@ -340,10 +347,22 @@ class PlannerAgent(BaseAgent):
         if query_type is None:
             query_type = query.metadata.get("query_type", "conceptual") if hasattr(query, "metadata") else "conceptual"
 
-        strategy = await self.build_retrieval_strategy_with_llm(
+        strategy = self.build_retrieval_strategy_with_llm(
             query_text="What is the difference between savings and current account?",
             query_type="Comparison",
         )
+
+        # Validate query transform decisions
+        qt_decisions = strategy["query_transform"]
+        if not self.qt_decision_executor.validate_decisions(qt_decisions):
+            self.logger.warning(
+                "query_transform_decisions_invalid",
+                decisions=qt_decisions,
+                message="LLM decisions are inconsistent with flowchart rules"
+            )
+
+        # Build query transform tool configuration from decisions
+        qt_tool_config = self.qt_decision_executor.build_tool_config(qt_decisions)
 
         # Step 1: Query transformation
         query_transform_step = plan.add_step(
@@ -351,6 +370,11 @@ class PlannerAgent(BaseAgent):
             input_data={"query": query.text},
             parameters={
                 "query_type": strategy["query_type"],
+                "is_query_clear": qt_decisions["is_query_clear"],
+                "ambiguity_type": qt_decisions["ambiguity_type"],
+                "clarity_transformation": qt_decisions["clarity_transformation"],
+                "type_transformation": qt_decisions["type_transformation"],
+                "tool_config": qt_tool_config.model_dump(),  # Pass tool configuration
                 "query_variants": strategy["retrieval"]["query_variants"],
                 "split_k_across_variants": strategy["retrieval"]["split_k_across_variants"],
             },
@@ -714,6 +738,12 @@ class PlannerAgent(BaseAgent):
 
     {{
     "query_type": "{query_type}",
+    "query_transform": {{
+        "is_query_clear": true,
+        "ambiguity_type": "none | too_broad | multiple_meanings",
+        "clarity_transformation": "none | narrow_scope | generate_variants",
+        "type_transformation": "keyword_expansion | semantic_rewrite | sub_query_decomposition | comparison_query_generation | summary_focused_rewrite | technical_entity_extraction"
+    }},
     "retrieval": {{
         "retrieval_type": "sparse | dense | hybrid",
         "initial_k": 10,
@@ -751,22 +781,61 @@ class PlannerAgent(BaseAgent):
         print("RAW LLM RESPONSE:")
         print(repr(response))
 
-        llm_response = response.content
+        llm_response = response  # Ollama returns string directly
 
         if not llm_response or not llm_response.strip():
             raise ValueError("LLM returned empty response")
 
-        strategy = json.loads(response)
+        # Extract JSON from response (it may have markdown code blocks)
+        import re
+        json_match = re.search(r'```json\s*(.*?)\s*```', llm_response, re.DOTALL)
+        if json_match:
+            json_str = json_match.group(1)
+        else:
+            # Try to find JSON without markdown
+            json_match = re.search(r'```\s*(.*?)\s*```', llm_response, re.DOTALL)
+            if json_match:
+                json_str = json_match.group(1)
+            else:
+                json_str = llm_response
+        
+        # Remove JSON comments (// style)
+        json_str = re.sub(r'//.*', '', json_str)
+
+        strategy = json.loads(json_str)
 
         return self.validate_strategy(strategy)
     
     
     def validate_strategy(self, strategy: dict) -> dict:
+        query_transform = strategy.get("query_transform", {})
         retrieval = strategy.get("retrieval", {})
         mmr = strategy.get("mmr", {})
         reranking = strategy.get("reranking", {})
         context = strategy.get("context", {})
         generation = strategy.get("generation", {})
+
+        # Validate query transform
+        is_query_clear = bool(query_transform.get("is_query_clear", True))
+        ambiguity_type = query_transform.get("ambiguity_type", "none")
+        if ambiguity_type not in ["none", "too_broad", "multiple_meanings"]:
+            ambiguity_type = "none"
+        
+        clarity_transformation = query_transform.get("clarity_transformation", "none")
+        if clarity_transformation not in ["none", "narrow_scope", "generate_variants"]:
+            clarity_transformation = "none"
+        
+        type_transformation = query_transform.get("type_transformation", "semantic_rewrite")
+        allowed_transformations = [
+            "keyword_expansion",
+            "semantic_rewrite",
+            "sub_query_decomposition",
+            "comparison_query_generation",
+            "summary_focused_rewrite",
+            "technical_entity_extraction"
+        ]
+        if type_transformation not in allowed_transformations:
+            type_transformation = "semantic_rewrite"
 
         retrieval_type = retrieval.get("retrieval_type", "hybrid")
         if retrieval_type not in ["sparse", "dense", "hybrid"]:
@@ -807,10 +876,19 @@ class PlannerAgent(BaseAgent):
             model = "none"
 
         final_k = int(context.get("final_k", 10))
+        if final_k is None:
+            final_k = 10
         final_k = min(max(final_k, 3), 50)
 
         return {
             "query_type": strategy.get("query_type"),
+
+            "query_transform": {
+                "is_query_clear": is_query_clear,
+                "ambiguity_type": ambiguity_type,
+                "clarity_transformation": clarity_transformation,
+                "type_transformation": type_transformation,
+            },
 
             "retrieval": {
                 "retrieval_type": retrieval_type,

@@ -166,15 +166,28 @@ class QueryTransformAgent(BaseAgent):
         Steps:
           1. Validate and unpack input.
           2. Initialise QueryTransformState.
-          3. Run tool pipeline via planner.
-          4. Assemble QueryTransformOutput from final state.
-          5. Emit metrics.
-          6. Return AgentResult.
+          3. Check if tool_config override is provided in parameters.
+          4. Run tool pipeline via planner (with override config if provided).
+          5. Assemble QueryTransformOutput from final state.
+          6. Emit metrics.
+          7. Return AgentResult.
         """
         t0 = time.perf_counter()
 
         # ---- 1. Unpack input ------------------------------------------------
-        qt_input: QueryTransformInput = input_data.data
+        # Handle both QueryTransformInput and dict input (from orchestrator)
+        if isinstance(input_data.data, dict):
+            # Input from orchestrator - construct QueryTransformInput
+            from uuid import uuid4
+            query_text = input_data.data.get("query", "")
+            qt_input = QueryTransformInput(
+                user_query=query_text,
+                request_id=uuid4(),
+            )
+        else:
+            # Direct QueryTransformInput
+            qt_input: QueryTransformInput = input_data.data
+            
         log = self.logger.bind(
             request_id=str(qt_input.request_id),
             query_preview=qt_input.user_query[:80],
@@ -192,13 +205,38 @@ class QueryTransformAgent(BaseAgent):
             system_constraints=qt_input.system_constraints,
         )
 
-        # ---- 3. Run tool pipeline -------------------------------------------
-        tool_results = await self._planner.execute(state)
+        # ---- 3. Check for tool_config override ------------------------------
+        tool_config_override = input_data.parameters.get("tool_config")
+        if tool_config_override:
+            # Orchestration planner provided decision-tree-based tool config
+            from packages.retrieval.query_transform.schemas import QueryTransformConfig
+            override_config = QueryTransformConfig(**tool_config_override)
+            
+            # Create a new planner with the override config
+            from packages.retrieval.query_transform.planner import QueryTransformPlanner
+            from packages.retrieval.query_transform.tool_registry import QueryTransformToolRegistry
+            
+            # Use the existing tool registry from the original planner
+            planner = QueryTransformPlanner(
+                tool_registry=self._planner._registry,
+                config=override_config,
+            )
+            log.info(
+                "using_decision_tree_tool_config",
+                num_tools=len(override_config.tools),
+                tool_names=[t.name for t in override_config.tools],
+            )
+        else:
+            # Use default planner
+            planner = self._planner
 
-        # ---- 4. Assemble output ---------------------------------------------
+        # ---- 4. Run tool pipeline -------------------------------------------
+        tool_results = await planner.execute(state)
+
+        # ---- 5. Assemble output ---------------------------------------------
         output = self._assemble_output(state, qt_input.request_id, tool_results)
 
-        # ---- 5. Metrics -----------------------------------------------------
+        # ---- 6. Metrics -----------------------------------------------------
         elapsed_ms = (time.perf_counter() - t0) * 1000
         total_tokens = sum(r.tokens_used for r in tool_results)
 
