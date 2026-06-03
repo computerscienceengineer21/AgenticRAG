@@ -7,12 +7,13 @@
 
 # ---- LLM provider --------------------------------------------------
 llm:
-  provider: openai
-  model: gpt-4o-mini
+  provider: ollama
+  model: gemma4:31b-cloud
   temperature: 0 # deterministic outputs
   max_tokens: 1024
   timeout_seconds: 30
   max_retries: 3
+  base_url: http://localhost:11434
 
 # ---- Retrieval strategy defaults -----------------------------------
 default_retrieval_strategy: hybrid

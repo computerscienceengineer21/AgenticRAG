@@ -9,17 +9,18 @@ Extends the platform's generic Registry with:
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Type
+from typing import List, Optional, Type
 
 import structlog
 
+from packages.core.registry import ToolRegistry
 from packages.retrieval.query_transform.schemas import ToolExecutionConfig
 from packages.retrieval.query_transform.tools.base import BaseTool
 
 logger = structlog.get_logger(__name__)
 
 
-class QueryTransformToolRegistry:
+class QueryTransformToolRegistry(ToolRegistry):
     """
     Registry for QueryTransform tools.
 
@@ -35,7 +36,7 @@ class QueryTransformToolRegistry:
     """
 
     def __init__(self) -> None:
-        self._tools: Dict[str, BaseTool] = {}
+        super().__init__()
         self.logger = logger.bind(component="qt_tool_registry")
 
     # ------------------------------------------------------------------
@@ -53,12 +54,12 @@ class QueryTransformToolRegistry:
         Raises:
             ValueError: If name already registered and override is False.
         """
-        if tool.name in self._tools and not override:
+        if self.contains(tool.name) and not override:
             raise ValueError(
                 f"Tool '{tool.name}' is already registered. "
                 "Pass override=True to replace it."
             )
-        self._tools[tool.name] = tool
+        self._items[tool.name] = tool
         self.logger.info("tool_registered", tool_name=tool.name)
 
     def register_many(self, tools: List[BaseTool], override: bool = False) -> None:
@@ -68,9 +69,9 @@ class QueryTransformToolRegistry:
 
     def unregister(self, name: str) -> None:
         """Remove a tool from the registry."""
-        if name not in self._tools:
+        if not self.contains(name):
             raise KeyError(f"Tool '{name}' not found in registry.")
-        del self._tools[name]
+        self._items.pop(name)
         self.logger.info("tool_unregistered", tool_name=name)
 
     # ------------------------------------------------------------------
@@ -84,20 +85,20 @@ class QueryTransformToolRegistry:
         Raises:
             KeyError: If tool not found.
         """
-        if name not in self._tools:
-            available = list(self._tools.keys())
+        if not self.contains(name):
+            available = self.list_tools()
             raise KeyError(
                 f"Tool '{name}' not found. Available tools: {available}"
             )
-        return self._tools[name]
+        return super().get_tool(name)
 
     def get_optional(self, name: str) -> Optional[BaseTool]:
         """Get a tool by name, returning None if not found."""
-        return self._tools.get(name)
+        return super().get_optional(name)
 
     def contains(self, name: str) -> bool:
         """Check if a tool is registered."""
-        return name in self._tools
+        return super().contains(name)
 
     # ------------------------------------------------------------------
     # Ordered resolution
@@ -139,10 +140,10 @@ class QueryTransformToolRegistry:
 
     def list_tools(self) -> List[str]:
         """Return all registered tool names."""
-        return list(self._tools.keys())
+        return super().list_tools()
 
     def __len__(self) -> int:
-        return len(self._tools)
+        return len(self._items)
 
     def __repr__(self) -> str:
         return f"QueryTransformToolRegistry(tools={self.list_tools()})"

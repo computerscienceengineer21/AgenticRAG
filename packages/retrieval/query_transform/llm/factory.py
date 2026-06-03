@@ -70,9 +70,11 @@ class LLMClientFactory:
 def _register_defaults() -> None:
     from packages.retrieval.query_transform.llm.openai_client import OpenAILLMClient
     from packages.retrieval.query_transform.llm.anthropic_client import AnthropicLLMClient
+    from packages.retrieval.query_transform.llm.ollama_client import OllamaLLMClient
 
     LLMClientFactory.register("openai", OpenAILLMClient)
     LLMClientFactory.register("anthropic", AnthropicLLMClient)
+    LLMClientFactory.register("ollama", OllamaLLMClient)
 
 
 _register_defaults()

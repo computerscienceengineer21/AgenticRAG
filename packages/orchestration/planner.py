@@ -1,10 +1,10 @@
 """Planner agent for building execution plans."""
 
 from pathlib import Path
-import json
 import structlog
 from typing import Any, List, Optional
-import os,json
+import json
+import os
 
 from opentelemetry import trace
 from packages.core.agents.base import BaseAgent
@@ -31,19 +31,20 @@ from packages.orchestration.decision_engine import DecisionEngine
 from packages.orchestration.execution_plan import ExecutionPlan, ExecutionMode
 from packages.orchestration.feedback_manager import FeedbackManager
 from packages.orchestration.workflow_context import WorkflowContext
-from packages.retrieval.query_transform.decision_tree_executor import QueryTransformDecisionTreeExecutor
+from packages.retrieval.query_transform.decision_tree_executor import (
+    QueryTransformDecisionTreeExecutor,
+)
 from packages.shared.types import AgentInput, AgentResult, Document, Query
 
 logger = structlog.get_logger(__name__)
 
 
 from langchain_community.llms import Ollama
-import json
-import os
 
 llm = Ollama(
-    model=os.getenv("OLLAMA_MODEL"),
-    base_url=os.getenv("OLLAMA_BASE_URL")
+    model=os.getenv("OLLAMA_MODEL", "gemma4:31b-cloud"),
+    base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
+    temperature=0.0,
 )
 
 
@@ -191,6 +192,24 @@ GENERATION RULES
 - return partial answer
 - or explicitly say insufficient context
 """
+
+
+def _extract_json_object(text: str) -> str:
+    import re
+
+    candidates = [
+        re.search(r"```json\s*(.*?)\s*```", text, re.DOTALL),
+        re.search(r"```\s*(.*?)\s*```", text, re.DOTALL),
+    ]
+    for match in candidates:
+        if match:
+            return match.group(1).strip()
+
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        return text[start : end + 1].strip()
+    return text.strip()
 
 class PlannerAgent(BaseAgent):
     """
@@ -823,30 +842,98 @@ class PlannerAgent(BaseAgent):
         print("RAW LLM RESPONSE:")
         print(repr(response))
 
-        llm_response = response  # Ollama returns string directly
+        llm_response = getattr(response, "content", None)
+        if not isinstance(llm_response, str) or not llm_response.strip():
+            llm_response = str(response)
 
         if not llm_response or not llm_response.strip():
-            raise ValueError("LLM returned empty response")
+            logger.warning("planner_llm_empty_response", query_text=query_text, query_type=query_type)
+            return self.validate_strategy(self._fallback_strategy(query_type=query_type))
 
-        # Extract JSON from response (it may have markdown code blocks)
-        import re
-        json_match = re.search(r'```json\s*(.*?)\s*```', llm_response, re.DOTALL)
-        if json_match:
-            json_str = json_match.group(1)
-        else:
-            # Try to find JSON without markdown
-            json_match = re.search(r'```\s*(.*?)\s*```', llm_response, re.DOTALL)
-            if json_match:
-                json_str = json_match.group(1)
-            else:
-                json_str = llm_response
-        
+        json_str = _extract_json_object(llm_response)
+
         # Remove JSON comments (// style)
-        json_str = re.sub(r'//.*', '', json_str)
+        import re
 
-        strategy = json.loads(json_str)
+        json_str = re.sub(r"//.*", "", json_str)
+
+        try:
+            strategy = json.loads(json_str)
+        except json.JSONDecodeError:
+            logger.warning(
+                "planner_llm_json_parse_failed",
+                query_text=query_text,
+                query_type=query_type,
+                response_preview=llm_response[:200],
+            )
+            return self.validate_strategy(self._fallback_strategy(query_type=query_type))
 
         return self.validate_strategy(strategy)
+
+    def _fallback_strategy(self, *, query_type: str) -> dict:
+        qtype = (query_type or "").strip().lower()
+        if qtype in {"comparison", "compare"}:
+            retrieval_type = "hybrid"
+            initial_k = 20
+            generation = "structured_comparison"
+            type_transformation = "comparison_query_generation"
+        elif qtype in {"multi-hop", "multihop"}:
+            retrieval_type = "hybrid"
+            initial_k = 40
+            generation = "reasoned_answer_synthesis"
+            type_transformation = "sub_query_decomposition"
+        elif qtype in {"summarization", "summary"}:
+            retrieval_type = "dense"
+            initial_k = 30
+            generation = "condensed_summary"
+            type_transformation = "summary_focused_rewrite"
+        elif qtype in {"factoid", "factual"}:
+            retrieval_type = "sparse"
+            initial_k = 10
+            generation = "concise_grounded_answer"
+            type_transformation = "keyword_expansion"
+        else:
+            retrieval_type = "hybrid"
+            initial_k = 20
+            generation = "clear_explanatory_answer"
+            type_transformation = "semantic_rewrite"
+
+        return {
+            "query_type": query_type,
+            "query_transform": {
+                "is_query_clear": True,
+                "ambiguity_type": "none",
+                "clarity_transformation": "none",
+                "type_transformation": type_transformation,
+            },
+            "retrieval": {
+                "retrieval_type": retrieval_type,
+                "initial_k": initial_k,
+                "query_variants": [],
+                "split_k_across_variants": False,
+            },
+            "mmr": {
+                "enabled": retrieval_type != "sparse",
+                "fetch_k": initial_k,
+                "lambda_mult": 0.7,
+            },
+            "reranking": {
+                "enabled": retrieval_type != "sparse",
+                "candidate_k": initial_k,
+                "mode": "single",
+                "model": "bge-reranker-base",
+            },
+            "context": {
+                "token_budget_constrained": False,
+                "compression_enabled": False,
+                "long_context_available": False,
+                "final_k": max(5, min(initial_k, 20)),
+            },
+            "generation": {
+                "strategy": generation,
+            },
+            "reason": "Fallback strategy used because Ollama returned empty or non-JSON output.",
+        }
     
     
     def validate_strategy(self, strategy: dict) -> dict:

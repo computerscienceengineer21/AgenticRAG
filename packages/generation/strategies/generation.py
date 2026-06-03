@@ -1,6 +1,9 @@
 """Generation strategy implementations."""
 
 from abc import ABC, abstractmethod
+import json
+import os
+import re
 from typing import Any, Dict, List
 
 from packages.core.context import ExecutionContext
@@ -121,6 +124,60 @@ class GenerationStrategy(Strategy[dict[str, Any], GenerationResult]):
             },
         )
 
+    def _ollama_settings(self) -> tuple[str, str, float, int]:
+        """Return Ollama connection settings from config/env."""
+        model = str(self.config.get("model", os.getenv("OLLAMA_MODEL", "llama3.1:latest")))
+        base_url = str(self.config.get("base_url", os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")))
+        temperature = float(self.config.get("temperature", 0.0))
+        max_tokens = int(self.config.get("max_tokens", 1024))
+        return model, base_url, temperature, max_tokens
+
+    async def _ollama_chat(self, prompt: str, system_prompt: str | None = None) -> str:
+        """Call a local Ollama chat endpoint asynchronously."""
+        try:
+            import httpx  # type: ignore[import]
+        except ImportError as exc:
+            raise ImportError("httpx is required for Ollama-backed generation") from exc
+
+        model, base_url, temperature, max_tokens = self._ollama_settings()
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": [],
+            "stream": False,
+            "options": {
+                "temperature": temperature,
+                "num_predict": max_tokens,
+            },
+        }
+        if system_prompt:
+            payload["messages"].append({"role": "system", "content": system_prompt})
+        payload["messages"].append({"role": "user", "content": prompt})
+
+        url = base_url.rstrip("/") + "/api/chat"
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            response = await client.post(url, json=payload)
+            response.raise_for_status()
+            data = response.json()
+
+        message = data.get("message") or {}
+        return str(message.get("content") or "")
+
+    @staticmethod
+    def _extract_json(text: str) -> dict[str, Any]:
+        """Best-effort JSON extraction from LLM output."""
+        cleaned = text.strip()
+        match = re.search(r"```json\s*(.*?)\s*```", cleaned, re.DOTALL)
+        if not match:
+            match = re.search(r"```\s*(.*?)\s*```", cleaned, re.DOTALL)
+        if match:
+            cleaned = match.group(1).strip()
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            cleaned = cleaned[start : end + 1]
+        cleaned = re.sub(r"//.*", "", cleaned)
+        return json.loads(cleaned)
+
 
 class StandardGeneration(GenerationStrategy):
     """
@@ -189,11 +246,14 @@ Question:
 Answer:"""
 
     async def _generate_with_llm(self, prompt: str) -> str:
-        """Stubbed LLM call for initial strategy wiring."""
-        return (
-            "Stub response from standard generation. "
-            f"Prompt length: {len(prompt)} characters."
+        """Generate a grounded natural-language response with Ollama."""
+        system_prompt = (
+            "You are a grounded RAG assistant. "
+            "Answer only from the provided context. "
+            "If the context is insufficient, say so explicitly."
         )
+        response = await self._ollama_chat(prompt, system_prompt=system_prompt)
+        return response.strip() or "I do not have enough grounded evidence in the retrieved context to answer that."
 
 
 class StructuredGeneration(GenerationStrategy):
@@ -263,17 +323,50 @@ Question:
 Structured Answer:"""
 
     async def _generate_with_llm(self, prompt: str, chunks: List[Chunk]) -> str:
-        """Stubbed LLM call for structured strategy wiring."""
-        sources = [chunk.id for chunk in chunks[:3]]
-        return (
-            '{'
-            f'"answer": "Stub structured response.", '
-            f'"confidence": "low", '
-            f'"missing_information": {str(not bool(chunks)).lower()}, '
-            f'"source_chunks": {sources}, '
-            f'"prompt_length": {len(prompt)}'
-            '}'
+        """Generate a JSON structured response with Ollama."""
+        system_prompt = (
+            "You are a grounded RAG assistant. "
+            "Return ONLY valid JSON. "
+            "Use the schema: "
+            '{"answer": string, "confidence": "low"|"medium"|"high", '
+            '"missing_information": boolean, "source_chunks": array, "prompt_length": number}. '
+            "Do not wrap the JSON in markdown."
         )
+        response = await self._ollama_chat(prompt, system_prompt=system_prompt)
+        if not response.strip():
+            sources = [chunk.id for chunk in chunks[:3]]
+            return json.dumps(
+                {
+                    "answer": "I do not have enough grounded evidence in the retrieved context to answer that.",
+                    "confidence": "low",
+                    "missing_information": True,
+                    "source_chunks": sources,
+                    "prompt_length": len(prompt),
+                }
+            )
+        try:
+            parsed = self._extract_json(response)
+        except Exception:
+            sources = [chunk.id for chunk in chunks[:3]]
+            return json.dumps(
+                {
+                    "answer": response.strip(),
+                    "confidence": "low" if not chunks else "medium",
+                    "missing_information": not bool(chunks),
+                    "source_chunks": sources,
+                    "prompt_length": len(prompt),
+                }
+            )
+
+        parsed.setdefault("source_chunks", [chunk.id for chunk in chunks[:3]])
+        parsed.setdefault("prompt_length", len(prompt))
+        parsed.setdefault("missing_information", not bool(chunks))
+        parsed.setdefault("confidence", "low" if not chunks else "medium")
+        parsed.setdefault(
+            "answer",
+            "I do not have enough grounded evidence in the retrieved context to answer that.",
+        )
+        return json.dumps(parsed)
 
 
 class CitationGeneration(GenerationStrategy):
@@ -363,13 +456,10 @@ Answer:"""
         return citations
 
     async def _generate_with_llm(self, prompt: str, citations: List[str]) -> str:
-        """Stubbed LLM call for citation strategy wiring."""
-        citation_suffix = ""
-        if citations:
-            citation_suffix = f" Available citations: {', '.join(citations[:3])}."
-
-        return (
-            "Stub response from citation generation."
-            f" Prompt length: {len(prompt)} characters."
-            f"{citation_suffix}"
+        """Generate a citation-focused answer with Ollama."""
+        system_prompt = (
+            "You are a grounded RAG assistant. "
+            "Answer using only the provided context and include bracketed chunk ids when relevant."
         )
+        response = await self._ollama_chat(prompt, system_prompt=system_prompt)
+        return response.strip() or "I don't have enough grounded evidence in the retrieved context to answer that."

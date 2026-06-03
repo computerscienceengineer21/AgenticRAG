@@ -6,12 +6,13 @@
 # ============================================================
 
 llm:
-  provider: openai
-  model: gpt-4o-mini
+  provider: ollama
+  model: gemma4:31b-cloud
   temperature: 0.0
   max_tokens: 512
   timeout_seconds: 10.0
   max_retries: 1
+  base_url: http://localhost:11434
 
 default_retrieval_strategy: hybrid
 strategy_selection_enabled: false   # skip LLM strategy selection

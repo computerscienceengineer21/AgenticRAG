@@ -189,8 +189,10 @@ class QueryTransformDecisionTreeExecutor:
             tools=tools,
             llm=LLMProviderConfig(
                 provider="ollama",
-                model="llama3.1:latest",
+                model="gemma4:31b-cloud",
                 temperature=0.0,
+                max_tokens=1024,
+                base_url="http://localhost:11434",
             ),
             enable_token_tracking=True,
             max_rewritten_queries=5,
