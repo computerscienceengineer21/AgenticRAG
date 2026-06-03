@@ -111,6 +111,39 @@ class GlobalOrchestrator:
         context = context or ExecutionContext()
         self.logger.info("query_execution_started", query_id=query.id)
         
+        # Extract query metadata for routing attributes
+        query_metadata = getattr(query, "metadata", {}) or {}
+        query_type = query_metadata.get("query_type", "conceptual")
+        query_confidence = query_metadata.get("confidence_score", 0.0)
+        query_ambiguity = query_metadata.get("ambiguity_score", 0.0)
+        retrieval_intent = query_metadata.get("retrieval_intent", "unknown")
+        
+        # Enrich the active span with routing metadata
+        try:
+            from opentelemetry import trace as _otel_trace
+            import json as _json
+            from packages.observability.attributes import SpanAttributes as _SA
+
+            _span = _otel_trace.get_current_span()
+            if _span and _span.is_recording():
+                _span.set_attribute(_SA.RAG_QUERY_RETRIEVAL_STRATEGY, retrieval_intent)
+                _span.set_attribute(_SA.RAG_QUERY_CONFIDENCE_SCORE, float(query_confidence))
+                _span.set_attribute(_SA.RAG_QUERY_AMBIGUITY_SCORE, float(query_ambiguity))
+                _span.set_attribute(_SA.RAG_QUERY_RETRIEVAL_INTENT, retrieval_intent)
+                
+                # Capture query type
+                if query_type:
+                    _span.set_attribute(_SA.RAG_QUERY_TYPE, query_type)
+                
+                # Capture full metadata as JSON
+                if query_metadata:
+                    _span.set_attribute(
+                        _SA.RAG_QUERY_METADATA_FILTERS, 
+                        _json.dumps(query_metadata)[:4000]
+                    )
+        except Exception:
+            pass  # tracing must never break business logic
+        
         try:
             # Create workflow context
             workflow_context = WorkflowContext(query=query)

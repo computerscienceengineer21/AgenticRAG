@@ -469,6 +469,86 @@ class ObservabilityManager:
         ) as sb:
             yield sb
 
+    @contextmanager
+    def trace_context_construction(
+        self,
+        chunks: list[dict],
+        scores: list[float],
+        max_tokens: int = 4096,
+        model: str | None = None,
+        token_counts: list[int] | None = None,
+    ) -> Generator[tuple[SpanBuilder, list[dict], list[dict]], None, None]:
+        """
+        Span for context construction (chunk selection for the LLM prompt).
+
+        Automatically selects chunks within max_tokens budget, captures
+        selected and discarded chunks, and emits truncation events.
+
+        Args:
+            chunks:       Reranked chunks to select from.
+            scores:       Rerank/retrieval scores aligned with chunks.
+            max_tokens:   Token budget for the context window.
+            model:        Model name (for context in traces).
+            token_counts: Pre-computed per-chunk token counts (optional).
+
+        Yields:
+            Tuple of (SpanBuilder, selected_chunks, discarded_chunks).
+        """
+        from packages.observability.tracing.context_builder_spans import (
+            trace_context_construction as _trace_ctx,
+        )
+
+        attrs: dict[str, Any] = {}
+        if model:
+            attrs[SpanAttributes.LLM_MODEL] = model
+
+        with self.span(
+            "context.build",
+            scope="rag.context",
+            attributes=attrs,
+        ) as sb:
+            selected, discarded = _trace_ctx(
+                sb=sb,
+                chunks=chunks,
+                scores=scores,
+                max_tokens=max_tokens,
+                model=model,
+                token_counts=token_counts,
+            )
+            yield sb, selected, discarded
+
+    def log_reranker_delta(
+        self,
+        sb: SpanBuilder,
+        pre_rerank_chunks: list[dict],
+        pre_rerank_scores: list[float],
+        post_rerank_chunks: list[dict],
+        post_rerank_scores: list[float],
+    ) -> None:
+        """
+        Attach reranker ranking delta to an existing span.
+
+        Captures which chunks moved up/down and by how much,
+        enabling analysis of retrieval vs. reranking quality.
+
+        Args:
+            sb:                  SpanBuilder for the reranker span.
+            pre_rerank_chunks:   Chunks in original retrieval order.
+            pre_rerank_scores:   Retrieval scores.
+            post_rerank_chunks:  Chunks after reranking.
+            post_rerank_scores:  Reranker scores.
+        """
+        from packages.observability.tracing.context_builder_spans import (
+            trace_reranker_delta,
+        )
+        trace_reranker_delta(
+            sb=sb,
+            pre_rerank_chunks=pre_rerank_chunks,
+            pre_rerank_scores=pre_rerank_scores,
+            post_rerank_chunks=post_rerank_chunks,
+            post_rerank_scores=post_rerank_scores,
+        )
+
     # ------------------------------------------------------------------
     # Chunk attribution helper
     # ------------------------------------------------------------------

@@ -136,12 +136,30 @@ class QueryTransformAgent(BaseAgent):
 
                 current_span = otel_trace.get_current_span()
                 if current_span and current_span.is_recording():
+                    rewritten_queries = [
+                        q.text if hasattr(q, "text") else str(q)
+                        for q in transformed_queries[:5]
+                    ]
                     current_span.set_attribute(
                         SpanAttributes.RAG_QUERY_REWRITTEN,
-                        json.dumps([
-                            q.text if hasattr(q, "text") else str(q)
-                            for q in transformed_queries[:5]
-                        ]),
+                        json.dumps(rewritten_queries),
+                    )
+                    current_span.set_attribute(
+                        SpanAttributes.RAG_QUERY_DECOMPOSED,
+                        json.dumps(rewritten_queries),
+                    )
+                    
+                    # Track rewrite quality metrics
+                    num_queries = len(transformed_queries)
+                    unique_queries = len(set(rewritten_queries))
+                    diversity_score = unique_queries / max(num_queries, 1)
+                    current_span.set_attribute(
+                        "rag.query.rewrite_quality.diversity_score",
+                        round(diversity_score, 4),
+                    )
+                    current_span.set_attribute(
+                        "rag.query.rewrite_quality.count",
+                        num_queries,
                     )
             except Exception:
                 pass

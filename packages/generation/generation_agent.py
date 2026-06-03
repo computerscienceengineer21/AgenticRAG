@@ -82,7 +82,7 @@ class GenerationAgent(BaseAgent):
             self.logger.error("generation_failed", error=str(e))
             return AgentResult(success=False, data=None, error=str(e))
 
-    @trace_generation()
+    @trace_generation(strategy="standard")
     async def generate(
         self,
         query: str,
@@ -103,6 +103,24 @@ class GenerationAgent(BaseAgent):
             GenerationResult with generated text
         """
         execution_context = execution_context or ExecutionContext()
+        
+        # Extract strategy configuration for prompt tracking
+        try:
+            from opentelemetry import trace as otel_trace
+            import json
+            
+            current_span = otel_trace.get_current_span()
+            if current_span and current_span.is_recording():
+                current_span.set_attribute(
+                    SpanAttributes.LLM_PROMPT_TEMPLATE_KEY,
+                    f"generation_{strategy}",
+                )
+                current_span.set_attribute(
+                    SpanAttributes.LLM_PROMPT_TEMPLATE_VERSION,
+                    "1.0",
+                )
+        except Exception:
+            pass
         
         input_data = AgentInput(
             data={"query": query, "context": context_chunks},
