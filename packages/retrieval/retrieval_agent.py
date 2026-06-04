@@ -167,6 +167,48 @@ class RetrievalAgent(BaseAgent):
         try:
             retrieval_result = await strategy.execute(query, context)
 
+            # Enrich the active span with routing metadata
+            try:
+                import json as _json
+                from opentelemetry import trace as _otel_trace
+                from packages.observability.attributes import SpanAttributes as _SA
+
+                _span = _otel_trace.get_current_span()
+                if _span and _span.is_recording():
+                    _span.set_attribute(_SA.RETRIEVAL_STRATEGY, strategy_name)
+                    _span.set_attribute(_SA.RETRIEVAL_TOP_K, top_k)
+                    _span.set_attribute(
+                        _SA.RETRIEVAL_NUM_RESULTS, len(retrieval_result.chunks)
+                    )
+                    if params:
+                        _span.set_attribute(
+                            "rag.retrieval.routing_params", _json.dumps(params)
+                        )
+                    # Capture scores if available
+                    scores = getattr(retrieval_result, "scores", [])
+                    if scores:
+                        _span.set_attribute(
+                            _SA.RETRIEVAL_SCORES,
+                            _json.dumps([round(float(s), 4) for s in scores[:20]]),
+                        )
+                    # Capture chunk previews
+                    chunk_summary = [
+                        {
+                            "rank": i,
+                            "id": getattr(c, "id", ""),
+                            "source": getattr(c, "source", ""),
+                            "score": round(float(scores[i]), 4) if i < len(scores) else 0.0,
+                            "preview": str(getattr(c, "content", ""))[:150],
+                        }
+                        for i, c in enumerate(retrieval_result.chunks[:20])
+                    ]
+                    if chunk_summary:
+                        _span.set_attribute(
+                            _SA.RETRIEVAL_CHUNKS, _json.dumps(chunk_summary)
+                        )
+            except Exception:
+                pass  # tracing must never break business logic
+
             return AgentResult(
                 success=True,
                 data=retrieval_result,

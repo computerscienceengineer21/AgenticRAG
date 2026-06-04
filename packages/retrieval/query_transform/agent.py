@@ -236,6 +236,79 @@ class QueryTransformAgent(BaseAgent):
         # ---- 5. Assemble output ---------------------------------------------
         output = self._assemble_output(state, qt_input.request_id, tool_results)
 
+        # ---- 5b. Write rich span attributes to current OTel span -----------
+        try:
+            import json as _json
+            from opentelemetry import trace as _otel_trace
+            from packages.observability.attributes import SpanAttributes as _SA
+
+            _span = _otel_trace.get_current_span()
+            if _span and _span.is_recording():
+                _span.set_attribute(_SA.RAG_QUERY_ORIGINAL, qt_input.user_query[:500])
+                _span.set_attribute(_SA.RAG_QUERY_NORMALIZED, output.normalized_query[:500])
+                _span.set_attribute(_SA.RAG_QUERY_AMBIGUITY_SCORE, output.ambiguity_score)
+                _span.set_attribute(_SA.RAG_QUERY_CONFIDENCE_SCORE, output.confidence_score)
+                _span.set_attribute(
+                    _SA.RAG_QUERY_RETRIEVAL_INTENT, output.retrieval_intent.value
+                )
+                _span.set_attribute(
+                    _SA.RAG_QUERY_RETRIEVAL_STRATEGY, output.retrieval_strategy.value
+                )
+
+                if output.rewritten_queries:
+                    _span.set_attribute(
+                        _SA.RAG_QUERY_REWRITTEN,
+                        _json.dumps(output.rewritten_queries[:5]),
+                    )
+                if output.keyword_queries:
+                    _span.set_attribute(
+                        _SA.RAG_QUERY_KEYWORDS,
+                        _json.dumps(output.keyword_queries[:5]),
+                    )
+                if output.semantic_queries:
+                    _span.set_attribute(
+                        _SA.RAG_QUERY_SEMANTIC,
+                        _json.dumps(output.semantic_queries[:5]),
+                    )
+                if output.decomposed_queries:
+                    _span.set_attribute(
+                        _SA.RAG_QUERY_DECOMPOSED,
+                        _json.dumps(output.decomposed_queries[:5]),
+                    )
+                if output.hypothetical_document:
+                    _span.set_attribute(
+                        _SA.RAG_QUERY_HYDE_DOC, output.hypothetical_document[:500]
+                    )
+                if output.inferred_entities:
+                    _span.set_attribute(
+                        _SA.RAG_QUERY_ENTITIES, _json.dumps(output.inferred_entities[:20])
+                    )
+                if output.inferred_topics:
+                    _span.set_attribute(
+                        _SA.RAG_QUERY_TOPICS, _json.dumps(output.inferred_topics[:10])
+                    )
+                if output.metadata_filters:
+                    _span.set_attribute(
+                        _SA.RAG_QUERY_METADATA_FILTERS,
+                        _json.dumps(output.metadata_filters),
+                    )
+                if output.temporal_constraint:
+                    _span.set_attribute(
+                        _SA.RAG_QUERY_TEMPORAL_CONSTRAINT,
+                        _json.dumps(output.temporal_constraint.model_dump()),
+                    )
+                if output.applied_tools:
+                    _span.set_attribute(
+                        "rag.query_transform.applied_tools",
+                        _json.dumps(output.applied_tools),
+                    )
+                if output.reasoning:
+                    _span.set_attribute(
+                        "rag.query_transform.reasoning", output.reasoning[:1000]
+                    )
+        except Exception:
+            pass  # tracing must never break business logic
+
         # ---- 6. Metrics -----------------------------------------------------
         elapsed_ms = (time.perf_counter() - t0) * 1000
         total_tokens = sum(r.tokens_used for r in tool_results)

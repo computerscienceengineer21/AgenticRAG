@@ -51,11 +51,15 @@ class SpanAttributes:
     RAG_QUERY_AMBIGUITY_SCORE = "rag.query.ambiguity_score"
     RAG_QUERY_CONFIDENCE_SCORE = "rag.query.confidence_score"
     RAG_QUERY_RETRIEVAL_INTENT = "rag.query.retrieval_intent"
+    RAG_QUERY_TYPE = "rag.query.type"                      # factoid | conceptual | multi_hop | comparison | summarization | code_docs
     RAG_QUERY_RETRIEVAL_STRATEGY = "rag.query.retrieval_strategy"
     RAG_QUERY_ENTITIES = "rag.query.inferred_entities"    # JSON array
     RAG_QUERY_TOPICS = "rag.query.inferred_topics"        # JSON array
     RAG_QUERY_METADATA_FILTERS = "rag.query.metadata_filters"  # JSON object
     RAG_QUERY_TEMPORAL_CONSTRAINT = "rag.query.temporal_constraint"  # JSON
+    RAG_QUERY_REWRITE_QUALITY_DIVERSITY = "rag.query.rewrite_quality.diversity_score"
+    RAG_QUERY_REWRITE_QUALITY_COUNT = "rag.query.rewrite_quality.count"
+    RAG_QUERY_ROUTING_DECISIONS = "rag.query.routing_decisions"  # JSON object
 
     # -----------------------------------------------------------------------
     # Agent
@@ -90,6 +94,7 @@ class SpanAttributes:
     LLM_TOKENS_INPUT = "rag.llm.tokens.input"
     LLM_TOKENS_OUTPUT = "rag.llm.tokens.output"
     LLM_TOKENS_TOTAL = "rag.llm.tokens.total"
+    LLM_COST = "rag.llm.cost_usd"
     LLM_LATENCY_MS = "rag.llm.latency_ms"
     LLM_FINISH_REASON = "rag.llm.finish_reason"
     LLM_RETRIES = "rag.llm.retries"
@@ -214,6 +219,25 @@ class SpanAttributes:
     PLAN_ID = "rag.plan.id"
     PLAN_STEP_NAME = "rag.plan.step_name"
     PLAN_STEP_AGENT = "rag.plan.step_agent"
+
+    # -----------------------------------------------------------------------
+    # Context construction
+    # -----------------------------------------------------------------------
+    CONTEXT_SELECTED_COUNT = "rag.context.selected_count"
+    CONTEXT_DISCARDED_COUNT = "rag.context.discarded_count"
+    CONTEXT_TOTAL_TOKENS = "rag.context.total_tokens"
+    CONTEXT_MAX_TOKENS = "rag.context.max_tokens"
+    CONTEXT_TRUNCATED = "rag.context.truncated"
+    CONTEXT_SELECTED_CHUNKS = "rag.context.selected_chunks"     # JSON array
+    CONTEXT_DISCARDED_CHUNKS = "rag.context.discarded_chunks"   # JSON array
+
+    # Extended reranker
+    RERANKER_RANK_DELTAS = "rag.reranker.rank_deltas"           # JSON array
+
+    # -----------------------------------------------------------------------
+    # Ingestion success (referenced in decorators)
+    # -----------------------------------------------------------------------
+    INGESTION_SUCCESS = "rag.ingestion.success"
 
     # -----------------------------------------------------------------------
     # Error / exception

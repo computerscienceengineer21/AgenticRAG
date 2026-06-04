@@ -13,6 +13,7 @@ from packages.core.context import ExecutionContext
 from packages.core.metrics import MetricsCollector
 from packages.core.registry import ToolRegistry
 from packages.observability.attributes import SpanAttributes
+from packages.observability.decorators import trace_agent
 from packages.ingestion.decisioning import (
     ClassificationResult,
     DocumentFeatures,
@@ -272,6 +273,8 @@ class PlannerAgent(BaseAgent):
                 policy_path = candidate
         self.router = IngestionPolicyRouter(str(policy_path))
         self._register_ingestion_tools(tool_registry)
+
+    @trace_agent(name="PlannerAgent")
 
     @staticmethod
     def _features_from_dict(features: dict[str, Any]) -> DocumentFeatures:

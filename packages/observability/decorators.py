@@ -50,6 +50,52 @@ logger = structlog.get_logger(__name__)
 F = TypeVar("F", bound=Callable[..., Any])
 
 
+def _estimate_llm_cost(provider: str, model: str, input_tokens: int, output_tokens: int) -> float:
+    """
+    Estimate LLM API cost based on provider, model, and token usage.
+    
+    Uses approximate pricing (as of 2024-2025). These are rough estimates
+    and should be updated as pricing changes.
+    
+    Args:
+        provider: LLM provider name (openai, anthropic, etc.)
+        model: Model identifier
+        input_tokens: Number of input tokens
+        output_tokens: Number of output tokens
+        
+    Returns:
+        Estimated cost in USD
+    """
+    # Common model pricing per 1M tokens (input, output)
+    # Source: provider documentation, subject to change
+    PRICING: dict[str, dict[str, tuple[float, float]]] = {
+        "openai": {
+            "gpt-4o-mini": (0.15, 0.60),      # $0.15/M input, $0.60/M output
+            "gpt-4o": (5.00, 15.00),
+            "gpt-3.5-turbo": (0.50, 1.50),
+        },
+        "anthropic": {
+            "claude-3-5-sonnet": (3.00, 15.00),
+            "claude-3-opus": (15.00, 75.00),
+        },
+        "google": {
+            "gemini-1.5-flash": (0.35, 1.05),
+            "gemini-1.5-pro": (3.50, 10.50),
+        },
+    }
+    
+    try:
+        provider_pricing = PRICING.get(provider.lower(), {})
+        model_key = model.lower().split("/")[-1]  # Extract model name from path
+        input_price, output_price = provider_pricing.get(model_key, (0.0, 0.0))
+        
+        # Calculate cost in USD
+        cost = (input_tokens * input_price + output_tokens * output_price) / 1_000_000
+        return round(cost, 6)
+    except Exception:
+        return 0.0
+
+
 def _get_manager():
     """Lazy import to avoid circular deps and allow pre-setup decoration."""
     try:
@@ -277,6 +323,20 @@ def trace_llm(
                         finish_reason = getattr(result, "finish_reason", "")
                         if finish_reason:
                             sb.set(SpanAttributes.LLM_FINISH_REASON, finish_reason)
+                        
+                        # Cost tracking
+                        input_tokens = getattr(result, "input_tokens", 0) or getattr(result, "tokens_input", 0)
+                        output_tokens = getattr(result, "output_tokens", 0) or getattr(result, "tokens_output", 0)
+                        if input_tokens:
+                            sb.set(SpanAttributes.LLM_TOKENS_INPUT, input_tokens)
+                        if output_tokens:
+                            sb.set(SpanAttributes.LLM_TOKENS_OUTPUT, output_tokens)
+                        
+                        # Calculate cost if model and provider are known
+                        cost = _estimate_llm_cost(_provider or "unknown", _model or "unknown", input_tokens, output_tokens)
+                        if cost > 0:
+                            sb.set(SpanAttributes.LLM_COST, round(cost, 6))
+                        
                         if capture_response and manager.config.tracing.capture_outputs:
                             content = getattr(result, "content", "")
                             if content:
@@ -415,6 +475,22 @@ def trace_reranker(
                         sb.set(SpanAttributes.RERANKER_OUTPUT_COUNT, len(output_chunks))
                         if output_scores:
                             sb.set_json(SpanAttributes.RERANKER_SCORES, output_scores[:20])
+                        
+                        # Log reranker delta to show ranking changes
+                        try:
+                            if len(args) > 1:
+                                input_result = args[1]
+                                pre_chunks = getattr(input_result, "chunks", [])
+                                pre_scores = getattr(input_result, "scores", [])
+                                manager.log_reranker_delta(
+                                    sb=sb,
+                                    pre_rerank_chunks=pre_chunks,
+                                    pre_rerank_scores=pre_scores,
+                                    post_rerank_chunks=output_chunks,
+                                    post_rerank_scores=output_scores,
+                                )
+                        except Exception:
+                            pass
 
                     return result
 

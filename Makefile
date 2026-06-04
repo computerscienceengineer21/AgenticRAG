@@ -1,4 +1,4 @@
-.PHONY: help install dev-install test test-unit test-integration test-e2e test-coverage lint format typecheck check run-api run-api-prod run-worker run-scheduler run-phoenix run-phoenix-logs stop-phoenix migrate clean docs
+.PHONY: help install dev-install test test-unit test-integration test-e2e test-coverage lint format typecheck check run-api run-api-prod run-worker run-scheduler run-phoenix run-phoenix-logs stop-phoenix eval eval-generate failures migrate clean docs
 
 help:
 	@echo "Available commands:"
@@ -20,6 +20,9 @@ help:
 	@echo "  run-phoenix      Start Arize Phoenix (UI:6006, OTLP gRPC:4317, OTLP HTTP:4318)"
 	@echo "  run-phoenix-logs Tail Arize Phoenix logs"
 	@echo "  stop-phoenix     Stop Arize Phoenix"
+	@echo "  eval             Run evaluation pipeline against a dataset"
+	@echo "  eval-generate    Generate synthetic evaluation dataset from corpus"
+	@echo "  failures         Analyse failures from evaluation report"
 	@echo "  migrate          Run database migrations"
 	@echo "  clean            Clean temporary files"
 	@echo "  docs             Build documentation"
@@ -81,6 +84,47 @@ run-phoenix-logs:
 
 stop-phoenix:
 	docker compose stop phoenix
+
+# ---------------------------------------------------------------------------
+# Evaluation targets
+# ---------------------------------------------------------------------------
+
+## Run evaluation pipeline
+## Usage: make eval DATASET=./data/evaluation_datasets/my_dataset.jsonl
+##        make eval DATASET=./data/... OUTPUT=report.json CONFIG=configs/observability.yaml
+eval:
+	@if [ -z "$(DATASET)" ]; then \
+		echo "Error: DATASET is required. Usage: make eval DATASET=path/to/dataset.jsonl"; \
+		exit 1; \
+	fi
+	python -m scripts.run_evaluation \
+		--dataset "$(DATASET)" \
+		--output "$(or $(OUTPUT),evaluation_report.json)" \
+		$(if $(CONFIG),--config "$(CONFIG)",)
+
+## Generate a synthetic evaluation dataset from a corpus JSONL file
+## Usage: make eval-generate CORPUS=./data/corpus.jsonl N=100
+eval-generate:
+	@if [ -z "$(CORPUS)" ]; then \
+		echo "Error: CORPUS is required. Usage: make eval-generate CORPUS=path/to/corpus.jsonl N=100"; \
+		exit 1; \
+	fi
+	python -m scripts.generate_synthetic_dataset \
+		--corpus "$(CORPUS)" \
+		--num-questions "$(or $(N),50)" \
+		--output "$(or $(OUTPUT),./data/evaluation_datasets/synthetic_dataset.jsonl)" \
+		--types "$(or $(TYPES),factoid,multi_hop)"
+
+## Analyse failures from an evaluation report
+## Usage: make failures REPORT=evaluation_report.json
+failures:
+	@if [ -z "$(REPORT)" ]; then \
+		echo "Error: REPORT is required. Usage: make failures REPORT=evaluation_report.json"; \
+		exit 1; \
+	fi
+	python -m scripts.analyse_failures \
+		--report "$(REPORT)" \
+		--output "$(or $(OUTPUT),failure_summary.json)"
 
 migrate:
 	alembic upgrade head

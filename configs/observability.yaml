@@ -53,7 +53,7 @@ tracing:
 
 # ---- Metrics ---------------------------------------------------------
 metrics:
-  enabled: true
+  enabled: false
   export_interval_seconds: 60.0
   prometheus_port: 9090
   expose_prometheus: false

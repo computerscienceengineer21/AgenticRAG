@@ -49,10 +49,23 @@ from packages.observability.decorators import (
     trace_tool,
 )
 from packages.observability.evaluation import (
+    AnswerRelevanceEvaluator,
+    ContextPrecisionEvaluator,
+    ContextRecallEvaluator,
     DatasetGenerator,
     EvaluationPipeline,
+    FaithfulnessEvaluator,
+    GroundednessEvaluator,
+    HallucinationEvaluator,
+    MRREvaluator,
+    NDCGEvaluator,
+    PrecisionAtKEvaluator,
+    RecallAtKEvaluator,
+    RetrievalRelevanceEvaluator,
+    SyntheticDatasetGenerator,
 )
 from packages.observability.experiments import ExperimentTracker
+from packages.observability.failure import FailureClassifier, FailureReport
 from packages.observability.instrumentation import instrument_agents
 from packages.observability.logging_setup import setup_logging
 from packages.observability.manager import (
@@ -60,6 +73,7 @@ from packages.observability.manager import (
     setup_observability,
 )
 from packages.observability.metrics.otel_metrics import OTelMetricsCollector
+from packages.observability.replay import QueryReplayer, ReplayResult
 from packages.observability.tracing.phoenix_trace_manager import (
     PhoenixTraceManager,
 )
@@ -69,24 +83,53 @@ from packages.observability.tracing.span_builder import (
 )
 
 __all__ = [
+    # Config
     "ObservabilityConfig",
     "load_observability_config",
+    # Manager
     "ObservabilityManager",
     "PhoenixTraceManager",
     "OTelMetricsCollector",
     "setup_observability",
+    # Attributes
     "SpanAttributes",
+    # Decorators
     "trace_agent",
     "trace_tool",
     "trace_llm",
     "trace_retrieval",
     "trace_reranker",
     "trace_pipeline",
+    # Span building
     "SpanBuilder",
     "start_span",
-    "DatasetGenerator",
+    # Evaluation — LLM judge
+    "RetrievalRelevanceEvaluator",
+    "HallucinationEvaluator",
+    "FaithfulnessEvaluator",
+    "AnswerRelevanceEvaluator",
+    # Evaluation — ranking metrics
+    "RecallAtKEvaluator",
+    "PrecisionAtKEvaluator",
+    "MRREvaluator",
+    "NDCGEvaluator",
+    # Evaluation — context quality
+    "ContextPrecisionEvaluator",
+    "ContextRecallEvaluator",
+    "GroundednessEvaluator",
+    # Pipeline & datasets
     "EvaluationPipeline",
+    "DatasetGenerator",
+    "SyntheticDatasetGenerator",
+    # Experiments
     "ExperimentTracker",
+    # Replay
+    "QueryReplayer",
+    "ReplayResult",
+    # Failure analysis
+    "FailureClassifier",
+    "FailureReport",
+    # Utilities
     "setup_logging",
     "instrument_agents",
 ]
