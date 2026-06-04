@@ -158,23 +158,24 @@ class TestToolResult:
 
 class TestQueryTransformConfig:
     def test_defaults(self) -> None:
-        cfg = QueryTransformConfig(tools=[])
+        cfg = QueryTransformConfig(tools=[], llm=LLMProviderConfig(provider="mock", model="mock-model"))
         assert cfg.max_rewritten_queries == 3
         assert cfg.ambiguity_threshold == 0.6
         assert cfg.default_retrieval_strategy == RetrievalStrategy.HYBRID
 
     def test_max_queries_bounds(self) -> None:
         with pytest.raises(ValidationError):
-            QueryTransformConfig(tools=[], max_rewritten_queries=0)
+            QueryTransformConfig(tools=[], llm=LLMProviderConfig(provider="mock", model="mock-model"), max_rewritten_queries=0)
         with pytest.raises(ValidationError):
-            QueryTransformConfig(tools=[], max_rewritten_queries=11)
+            QueryTransformConfig(tools=[], llm=LLMProviderConfig(provider="mock", model="mock-model"), max_rewritten_queries=11)
 
     def test_tool_ordering(self) -> None:
         cfg = QueryTransformConfig(
             tools=[
                 ToolExecutionConfig(name="b", order=20),
                 ToolExecutionConfig(name="a", order=10),
-            ]
+            ],
+            llm=LLMProviderConfig(provider="mock", model="mock-model"),
         )
         # Config stores as-is; ordering is done by the registry
         assert cfg.tools[0].name == "b"
@@ -183,6 +184,7 @@ class TestQueryTransformConfig:
         cfg = QueryTransformConfig(
             tools=[],
             prompt_overrides={"query_rewrite": "custom template"},
+            llm=LLMProviderConfig(provider="mock", model="mock-model"),
         )
         assert cfg.prompt_overrides["query_rewrite"] == "custom template"
 

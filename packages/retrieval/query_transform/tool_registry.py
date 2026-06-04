@@ -90,7 +90,7 @@ class QueryTransformToolRegistry(ToolRegistry):
             raise KeyError(
                 f"Tool '{name}' not found. Available tools: {available}"
             )
-        return super().get_tool(name)
+        return self._items[name]
 
     def get_optional(self, name: str) -> Optional[BaseTool]:
         """Get a tool by name, returning None if not found."""

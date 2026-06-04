@@ -45,7 +45,7 @@ def _make_agent(
 ) -> tuple[QueryTransformAgent, InMemoryMetricsCollector]:
     """Build an agent with a mocked planner."""
     if config is None:
-        config = QueryTransformConfig(tools=[])
+        config = QueryTransformConfig(tools=[], llm=LLMProviderConfig(provider="mock", model="mock-model"))
 
     mock_planner = MagicMock()
     mock_planner.execute = AsyncMock(return_value=tool_results or [])

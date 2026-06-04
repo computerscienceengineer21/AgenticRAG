@@ -79,6 +79,17 @@ def _make_registry(*tools: BaseTool) -> QueryTransformToolRegistry:
     return registry
 
 
+def _make_config(tools: list[ToolExecutionConfig]) -> QueryTransformConfig:
+    """Create a minimal config with the given tools."""
+    return QueryTransformConfig(
+        tools=tools,
+        llm=LLMProviderConfig(provider="mock", model="mock-model"),
+    )
+
+
+from packages.retrieval.query_transform.schemas import LLMProviderConfig
+
+
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
@@ -88,9 +99,7 @@ class TestQueryTransformPlanner:
     @pytest.mark.asyncio
     async def test_executes_single_tool(self) -> None:
         registry = _make_registry(_SucceedingTool())
-        config = QueryTransformConfig(
-            tools=[ToolExecutionConfig(name="succeeding_tool", order=1)]
-        )
+        config = _make_config([ToolExecutionConfig(name="succeeding_tool", order=1)])
         planner = QueryTransformPlanner(registry, config)
         state = _make_state()
 
@@ -107,7 +116,7 @@ class TestQueryTransformPlanner:
         t3 = _OrderedTool("tool_third")
 
         registry = _make_registry(t1, t2, t3)
-        config = QueryTransformConfig(
+        config = _make_config(
             tools=[
                 ToolExecutionConfig(name="tool_third", order=30),
                 ToolExecutionConfig(name="tool_first", order=10),
@@ -125,7 +134,7 @@ class TestQueryTransformPlanner:
     @pytest.mark.asyncio
     async def test_failing_tool_does_not_abort_pipeline(self) -> None:
         registry = _make_registry(_FailingTool(), _SucceedingTool())
-        config = QueryTransformConfig(
+        config = _make_config(
             tools=[
                 ToolExecutionConfig(name="failing_tool", order=10),
                 ToolExecutionConfig(name="succeeding_tool", order=20),
@@ -143,7 +152,7 @@ class TestQueryTransformPlanner:
     @pytest.mark.asyncio
     async def test_dependent_tool_skipped_when_dependency_fails(self) -> None:
         registry = _make_registry(_FailingTool(), _SucceedingTool())
-        config = QueryTransformConfig(
+        config = _make_config(
             tools=[
                 ToolExecutionConfig(name="failing_tool", order=10),
                 ToolExecutionConfig(
@@ -166,9 +175,7 @@ class TestQueryTransformPlanner:
     @pytest.mark.asyncio
     async def test_disabled_tool_not_executed(self) -> None:
         registry = _make_registry(_SucceedingTool())
-        config = QueryTransformConfig(
-            tools=[ToolExecutionConfig(name="succeeding_tool", enabled=False, order=1)]
-        )
+        config = _make_config([ToolExecutionConfig(name="succeeding_tool", enabled=False, order=1)])
         planner = QueryTransformPlanner(registry, config)
         state = _make_state()
 
@@ -178,7 +185,7 @@ class TestQueryTransformPlanner:
     @pytest.mark.asyncio
     async def test_empty_pipeline_returns_empty_results(self) -> None:
         registry = QueryTransformToolRegistry()
-        config = QueryTransformConfig(tools=[])
+        config = _make_config([])
         planner = QueryTransformPlanner(registry, config)
         state = _make_state()
 
@@ -188,9 +195,7 @@ class TestQueryTransformPlanner:
     @pytest.mark.asyncio
     async def test_missing_tool_in_registry_skipped(self) -> None:
         registry = QueryTransformToolRegistry()  # empty
-        config = QueryTransformConfig(
-            tools=[ToolExecutionConfig(name="nonexistent_tool", order=1)]
-        )
+        config = _make_config([ToolExecutionConfig(name="nonexistent_tool", order=1)])
         planner = QueryTransformPlanner(registry, config)
         state = _make_state()
 
@@ -204,7 +209,7 @@ class TestQueryTransformPlanner:
         t_c = _OrderedTool("tool_c")
 
         registry = _make_registry(t_a, t_b, t_c)
-        config = QueryTransformConfig(
+        config = _make_config(
             tools=[
                 ToolExecutionConfig(name="tool_a", order=10),
                 ToolExecutionConfig(name="failing_tool", order=20),

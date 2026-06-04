@@ -2,7 +2,7 @@
 
 This module owns user-query-time concerns only.
 
-Execution flow (reusing existing implementation):
+Execution flow:
 1. Query transformation
 2. Retrieval
 3. Reranking

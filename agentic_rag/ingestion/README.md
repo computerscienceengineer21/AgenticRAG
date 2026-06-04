@@ -2,7 +2,7 @@
 
 This module owns document ingestion concerns only.
 
-Execution flow (reusing existing implementation):
+Execution flow:
 1. Parse documents
 2. Chunk parsed text
 3. Generate embeddings
