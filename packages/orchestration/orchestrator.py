@@ -319,6 +319,10 @@ class GlobalOrchestrator:
                 return base_input["documents"]
             return base_input
 
+        if step.agent_name in {"SparseIndexAgent", "EmbeddingAgent", "VectorStoreAgent"}:
+            if dependency_results:
+                return dependency_results[-1]
+
         if step.agent_name == "ReRankingAgent":
             return dependency_results[-1]
 

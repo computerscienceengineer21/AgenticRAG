@@ -23,6 +23,7 @@ from packages.ingestion.strategies.embedding import (
     OpenAIEmbedding,
     QwenEmbedding,
 )
+from packages.retrieval.bootstrap import register_retrieval_strategies
 from packages.ingestion.strategies.parsing import (
     CompositePdfMixParser,
     JsonParser,
@@ -78,7 +79,7 @@ def register_all_strategies(registry: StrategyRegistry) -> None:
     registry.register_strategy("embedding", "nomic",            NomicEmbedding)
     registry.register_strategy("embedding", "bge_multilingual", BGEMultilingualEmbedding)
 
-    # TODO: Register retrieval strategies
+    register_retrieval_strategies(registry)
     # TODO: Register reranking strategies
     registry.register_strategy("generation", "standard", StandardGeneration)
     registry.register_strategy("generation", "structured", StructuredGeneration)
@@ -90,6 +91,7 @@ def register_all_strategies(registry: StrategyRegistry) -> None:
         parsing=len(registry.list_strategies_for_type("parsing")),
         chunking=len(registry.list_strategies_for_type("chunking")),
         embedding=len(registry.list_strategies_for_type("embedding")),
+        retrieval=len(registry.list_strategies_for_type("retrieval")),
         generation=len(registry.list_strategies_for_type("generation")),
     )
 

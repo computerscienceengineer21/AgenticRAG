@@ -10,6 +10,8 @@ from pydantic import BaseModel, Field
 from agentic_rag.query import UserQueryPipeline
 from packages.core.context import ExecutionContext
 from packages.orchestration.orchestrator import GlobalOrchestrator
+from packages.retrieval.sparse_store.elasticsearch_store import ElasticsearchSparseStore
+from packages.shared.config import get_settings
 from packages.shared.types import GenerationResult, Query
 
 logger = structlog.get_logger(__name__)
@@ -91,6 +93,12 @@ async def execute_query(
         )
         context.add_metadata("request_id", getattr(http_request.state, "request_id", ""))
         context.add_metadata("response_id", getattr(http_request.state, "response_id", ""))
+
+        # BM25 sparse / hybrid retrieval against ingested uploads (Elasticsearch)
+        try:
+            context.metadata["sparse_store"] = ElasticsearchSparseStore.from_settings()
+        except Exception as exc:
+            logger.warning("elasticsearch_sparse_store_unavailable", error=str(exc))
         
         # Execute query
         result = await query_pipeline.run(query, context)

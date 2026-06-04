@@ -28,6 +28,7 @@ from packages.generation.evaluation_agent import EvaluationAgent
 from packages.generation.generation_agent import GenerationAgent
 from packages.ingestion.chunking_agent import ChunkingAgent
 from packages.ingestion.embedding_agent import EmbeddingAgent
+from packages.ingestion.sparse_index_agent import SparseIndexAgent
 from packages.ingestion.vector_store_agent import VectorStoreAgent
 from packages.ingestion.parsing_agent import ParsingAgent
 from packages.observability.config import ObservabilityConfig, load_observability_config
@@ -400,6 +401,7 @@ class OrchestrationModule(Module):
         chunking_agent: ChunkingAgent,
         embedding_agent: EmbeddingAgent,
         vector_store_agent: VectorStoreAgent,
+        sparse_index_agent: SparseIndexAgent,
         retrieval_agent: RetrievalAgent,
         query_transform_agent: QueryTransformAgent,
         reranking_agent: ReRankingAgent,
@@ -419,6 +421,7 @@ class OrchestrationModule(Module):
         orchestrator.register_agent("ChunkingAgent", chunking_agent)
         orchestrator.register_agent("EmbeddingAgent", embedding_agent)
         orchestrator.register_agent("VectorStoreAgent", vector_store_agent)
+        orchestrator.register_agent("SparseIndexAgent", sparse_index_agent)
         orchestrator.register_agent("RetrievalAgent", retrieval_agent)
         orchestrator.register_agent("QueryTransformAgent", query_transform_agent)
         orchestrator.register_agent("ReRankingAgent", reranking_agent)
@@ -475,6 +478,15 @@ class AgentModule(Module):
     ) -> VectorStoreAgent:
         """Provide vector store persistence agent."""
         return VectorStoreAgent(tool_registry, metrics_collector)
+
+    @provider
+    def provide_sparse_index_agent(
+        self,
+        tool_registry: ToolRegistry,
+        metrics_collector: MetricsCollector,
+    ) -> SparseIndexAgent:
+        """Provide Elasticsearch sparse index agent."""
+        return SparseIndexAgent(tool_registry, metrics_collector)
 
     @provider
     def provide_retrieval_agent(
