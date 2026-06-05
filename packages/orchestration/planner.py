@@ -274,8 +274,6 @@ class PlannerAgent(BaseAgent):
         self.router = IngestionPolicyRouter(str(policy_path))
         self._register_ingestion_tools(tool_registry)
 
-    @trace_agent(name="PlannerAgent")
-
     @staticmethod
     def _features_from_dict(features: dict[str, Any]) -> DocumentFeatures:
         """Build a strongly-typed feature object from planner tool output."""

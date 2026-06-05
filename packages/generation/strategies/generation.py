@@ -126,7 +126,7 @@ class GenerationStrategy(Strategy[dict[str, Any], GenerationResult]):
 
     def _ollama_settings(self) -> tuple[str, str, float, int]:
         """Return Ollama connection settings from config/env."""
-        model = str(self.config.get("model", os.getenv("OLLAMA_MODEL", "llama3.1:latest")))
+        model = str(self.config.get("model", os.getenv("OLLAMA_MODEL", "gemma4:31b-cloud")))
         base_url = str(self.config.get("base_url", os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")))
         temperature = float(self.config.get("temperature", 0.0))
         max_tokens = int(self.config.get("max_tokens", 1024))
@@ -192,7 +192,7 @@ class StandardGeneration(GenerationStrategy):
     def __init__(self, config: Dict[str, Any]) -> None:
         """Initialize standard generation."""
         super().__init__(name="standard", config=config)
-        self.model = config.get("model", "stub-standard-generator")
+        self.model = str(config.get("model", os.getenv("OLLAMA_MODEL", "gemma4:31b-cloud")))
         self.temperature = config.get("temperature", 0.2)
         self.max_context_chars = config.get("max_context_chars", 12000)
 
@@ -269,7 +269,7 @@ class StructuredGeneration(GenerationStrategy):
     def __init__(self, config: Dict[str, Any]) -> None:
         """Initialize structured generation."""
         super().__init__(name="structured", config=config)
-        self.model = config.get("model", "stub-structured-generator")
+        self.model = str(config.get("model", os.getenv("OLLAMA_MODEL", "gemma4:31b-cloud")))
         self.temperature = config.get("temperature", 0.0)
         self.max_context_chars = config.get("max_context_chars", 12000)
         self.output_fields = config.get(
@@ -382,7 +382,7 @@ class CitationGeneration(GenerationStrategy):
     def __init__(self, config: Dict[str, Any]) -> None:
         """Initialize citation generation."""
         super().__init__(name="citation", config=config)
-        self.model = config.get("model", "stub-citation-generator")
+        self.model = str(config.get("model", os.getenv("OLLAMA_MODEL", "gemma4:31b-cloud")))
         self.temperature = config.get("temperature", 0.1)
         self.max_context_chars = config.get("max_context_chars", 12000)
 
