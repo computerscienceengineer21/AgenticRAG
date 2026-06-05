@@ -35,7 +35,6 @@ from packages.orchestration.workflow_context import WorkflowContext
 from packages.retrieval.query_transform.decision_tree_executor import (
     QueryTransformDecisionTreeExecutor,
 )
-from packages.shared.config import get_settings
 from packages.shared.types import AgentInput, AgentResult, Document, Query
 
 logger = structlog.get_logger(__name__)
@@ -632,17 +631,12 @@ class PlannerAgent(BaseAgent):
             parameters={"strategy": selected_chunker, "chunk_size": 512},
         )
         
-        es_settings = get_settings().elasticsearch
-
-        # Step 3: Persist chunk text to Elasticsearch (BM25; parallel to embedding)
+        # Step 3: Persist chunk text to Elasticsearch (BM25; config from .env only)
         plan.add_step(
             agent_name="SparseIndexAgent",
             input_data={},
             dependencies=[chunk_step.step_id],
-            parameters={
-                "elasticsearch_url": es_settings.url,
-                "elasticsearch_index": es_settings.index_name,
-            },
+            parameters={},
         )
 
         # Step 4: Embedding

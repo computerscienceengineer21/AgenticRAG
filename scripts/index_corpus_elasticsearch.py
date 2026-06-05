@@ -20,37 +20,29 @@ DEFAULT_CORPUS = (
 
 
 async def run(args: argparse.Namespace) -> None:
+    settings = get_settings()
     corpus = InMemoryCorpusStore.from_raw_path(args.corpus)
     chunks = corpus.chunks
     print(f"Loaded {len(chunks)} chunks from {args.corpus}")
 
-    settings = get_settings()
-    es_url = args.elasticsearch_url or settings.elasticsearch.url
-    es_index = args.index or settings.elasticsearch.index_name
-
     agent = SparseIndexAgent(ToolRegistry())
     result = await agent.execute(
-        AgentInput(
-            data=chunks,
-            parameters={
-                "elasticsearch_url": es_url,
-                "elasticsearch_index": es_index,
-                "reset_index": args.reset,
-            },
-        ),
+        AgentInput(data=chunks, parameters={}),
         ExecutionContext(),
     )
     if not result.success:
         raise SystemExit(result.error)
-    print(f"Indexed {result.data} into Elasticsearch index '{args.index}'")
+    print(
+        f"Indexed {result.data} into Elasticsearch index "
+        f"'{settings.elasticsearch.index_name}' at {settings.elasticsearch.url}"
+    )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Index corpus chunks into Elasticsearch")
+    parser = argparse.ArgumentParser(
+        description="Index corpus chunks into Elasticsearch (ES config from .env only)"
+    )
     parser.add_argument("--corpus", type=Path, default=DEFAULT_CORPUS)
-    parser.add_argument("--elasticsearch-url", type=str, default="http://localhost:9200")
-    parser.add_argument("--index", type=str, default="chunks")
-    parser.add_argument("--reset", action="store_true", help="Delete and recreate index")
     args = parser.parse_args()
     asyncio.run(run(args))
 

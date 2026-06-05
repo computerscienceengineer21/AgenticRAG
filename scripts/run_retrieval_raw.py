@@ -28,15 +28,13 @@ DEFAULT_QUERIES = Path(__file__).resolve().parent.parent / "packages/retrieval/s
 async def run(args: argparse.Namespace) -> None:
     context = ExecutionContext()
     if args.elasticsearch:
-        store = ElasticsearchSparseStore(
-            url=args.elasticsearch_url,
-            index_name=args.elasticsearch_index,
-        )
-        if args.reindex or store.count == 0:
-            corpus = InMemoryCorpusStore.from_raw_path(args.corpus)
-            print(f"Indexing {len(corpus.chunks)} chunks into Elasticsearch...")
-            store.index_chunks(corpus.chunks, ensure_index=True)
+        store = ElasticsearchSparseStore.from_settings()
         print(f"Elasticsearch index '{store.index_name}' document count: {store.count}")
+        if store.count == 0:
+            raise SystemExit(
+                "Elasticsearch index is empty. Ingest via API or run "
+                "scripts/index_corpus_elasticsearch.py after setting .env."
+            )
         context.metadata["sparse_store"] = store
         extra_sparse = {"sparse_backend": "elasticsearch"}
     else:
@@ -107,11 +105,8 @@ def main() -> None:
     parser.add_argument(
         "--elasticsearch",
         action="store_true",
-        help="Use Elasticsearch BM25 (index corpus if --reindex or index empty)",
+        help="Use Elasticsearch BM25 (connection from .env only)",
     )
-    parser.add_argument("--elasticsearch-url", type=str, default="http://localhost:9200")
-    parser.add_argument("--elasticsearch-index", type=str, default="chunks")
-    parser.add_argument("--reindex", action="store_true", help="Re-bulk-index corpus into ES")
     args = parser.parse_args()
 
     if args.queries_file is None and args.query is None:

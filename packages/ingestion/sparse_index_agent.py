@@ -13,6 +13,7 @@ from packages.core.metrics import MetricsCollector
 from packages.core.registry import ToolRegistry
 from packages.observability.decorators import trace_agent
 from packages.retrieval.sparse_store.elasticsearch_store import ElasticsearchSparseStore
+from packages.shared.config import get_settings
 from packages.shared.types import AgentInput, AgentResult, Chunk
 
 logger = structlog.get_logger(__name__)
@@ -22,7 +23,7 @@ class SparseIndexAgent(BaseAgent):
     """
     Index chunk text into Elasticsearch (parallel to Qdrant vector upsert).
 
-    Does not modify vector stores or embeddings.
+    Connection settings are read from ``.env`` via :func:`get_settings` only.
     """
 
     def __init__(
@@ -57,13 +58,10 @@ class SparseIndexAgent(BaseAgent):
                 error="SparseIndexAgent expects List[Chunk]",
             )
 
-        url = str(input_data.parameters.get("elasticsearch_url", "http://localhost:9200"))
-        index_name = str(input_data.parameters.get("elasticsearch_index", "chunks"))
-        reset_index = bool(input_data.parameters.get("reset_index", False))
-
+        es = get_settings().elasticsearch
         try:
-            store = ElasticsearchSparseStore(url=url, index_name=index_name)
-            if reset_index:
+            store = ElasticsearchSparseStore.from_settings()
+            if es.reset_index:
                 store.ensure_index(delete_existing=True)
             count = store.index_chunks(chunks)
         except Exception as e:
@@ -75,8 +73,8 @@ class SparseIndexAgent(BaseAgent):
             data={"indexed": count},
             metadata={
                 "backend": "elasticsearch",
-                "elasticsearch_url": url,
-                "elasticsearch_index": index_name,
+                "elasticsearch_url": es.url,
+                "elasticsearch_index": es.index_name,
                 "indexed": count,
             },
         )

@@ -297,12 +297,23 @@ _DEFAULT_QT_CONFIG = (
 
 
 def _load_qt_config(path: Optional[str] = None) -> QueryTransformConfig:
-    """Load QueryTransformConfig from YAML file."""
+    """Load QueryTransformConfig from YAML; OLLAMA_* in .env override llm.base_url/model."""
+    get_settings()
     config_path = Path(path or os.environ.get("QT_CONFIG_PATH", str(_DEFAULT_QT_CONFIG)))
     if config_path.exists():
         with open(config_path) as f:
-            data = yaml.safe_load(f)
-        logger.info("qt_config_loaded", path=str(config_path))
+            data = yaml.safe_load(f) or {}
+        llm = data.setdefault("llm", {})
+        if base_url := os.environ.get("OLLAMA_BASE_URL"):
+            llm["base_url"] = base_url
+        if model := os.environ.get("OLLAMA_MODEL"):
+            llm["model"] = model
+        logger.info(
+            "qt_config_loaded",
+            path=str(config_path),
+            ollama_base_url=llm.get("base_url"),
+            ollama_model=llm.get("model"),
+        )
         return QueryTransformConfig(**data)
     logger.warning("qt_config_not_found_using_defaults", path=str(config_path))
     return QueryTransformConfig(tools=[])
