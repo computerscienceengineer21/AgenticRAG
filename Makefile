@@ -1,4 +1,4 @@
-.PHONY: help install dev-install test test-unit test-integration test-e2e test-coverage lint format typecheck check run-api run-api-prod run-worker run-scheduler run-phoenix run-phoenix-logs stop-phoenix eval eval-generate failures migrate clean docs
+.PHONY: help install dev-install test test-unit test-integration test-e2e test-coverage lint format typecheck check run-api run-api-prod dev-up run-worker run-scheduler run-phoenix run-phoenix-logs stop-phoenix eval eval-generate failures migrate clean docs
 
 help:
 	@echo "Available commands:"
@@ -15,6 +15,7 @@ help:
 	@echo "  check            Run all checks (lint, format, typecheck)"
 	@echo "  run-api          Run API server (development)"
 	@echo "  run-api-prod     Run API server (production)"
+	@echo "  dev-up           Start qdrant, elasticsearch, phoenix, then run the API"
 	@echo "  run-worker       Run Celery worker"
 	@echo "  run-scheduler    Run Celery scheduler"
 	@echo "  run-phoenix      Start Arize Phoenix (UI:6006, OTLP gRPC:4317, OTLP HTTP:4318)"
@@ -66,6 +67,13 @@ run-api:
 
 run-api-prod:
 	uvicorn apps.api.main:app --host 0.0.0.0 --port 8000 --workers 4
+
+dev-up:
+	docker compose up -d qdrant elasticsearch phoenix
+	@echo "Qdrant: http://localhost:6333"
+	@echo "Elasticsearch: http://localhost:9200"
+	@echo "Phoenix UI: http://localhost:6006"
+	uv run uvicorn apps.api.main:app --reload --host 0.0.0.0 --port 8000
 
 run-worker:
 	celery -A apps.worker.celery_app worker --loglevel=info
