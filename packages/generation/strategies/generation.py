@@ -287,6 +287,46 @@ class GenerationStrategy(Strategy[dict[str, Any], GenerationResult]):
         cleaned = re.sub(r"//.*", "", cleaned)
         return json.loads(cleaned)
 
+    @staticmethod
+    def _resolve_source_chunk_ids(raw_sources: Any, chunks: List[Chunk]) -> List[str]:
+        """Map LLM source references to canonical chunk IDs from retrieval."""
+        known_ids = {chunk.id for chunk in chunks}
+        fallback = [chunk.id for chunk in chunks[:5]]
+
+        if not raw_sources:
+            return fallback
+
+        items = raw_sources if isinstance(raw_sources, list) else [raw_sources]
+        uuid_in_brackets = re.compile(
+            r"\[([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\]",
+            re.IGNORECASE,
+        )
+        bare_uuid = re.compile(
+            r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+            re.IGNORECASE,
+        )
+
+        resolved: List[str] = []
+        for item in items:
+            text = str(item).strip()
+            bracket_match = uuid_in_brackets.search(text)
+            if bracket_match:
+                chunk_id = bracket_match.group(1)
+                if chunk_id in known_ids and chunk_id not in resolved:
+                    resolved.append(chunk_id)
+                continue
+            if bare_uuid.match(text) and text in known_ids and text not in resolved:
+                resolved.append(text)
+                continue
+            for chunk in chunks:
+                if chunk.id in resolved:
+                    continue
+                if text == chunk.id or text in chunk.content or chunk.content[:120] in text:
+                    resolved.append(chunk.id)
+                    break
+
+        return resolved or fallback
+
 
 class StandardGeneration(GenerationStrategy):
     """
@@ -327,7 +367,7 @@ class StandardGeneration(GenerationStrategy):
 
         context_block = self._build_context_block(chunks, self.max_context_chars)
         prompt = self._build_prompt(query, context_block)
-        answer = await self._generate_with_llm(prompt)
+        answer = await self._generate_with_llm(prompt, chunks)
         result = GenerationResult(
             text=answer,
             citations=[],
@@ -358,7 +398,7 @@ Question:
 
 Answer:"""
 
-    async def _generate_with_llm(self, prompt: str) -> str:
+    async def _generate_with_llm(self, prompt: str, chunks: List[Chunk]) -> str:
         """Generate a grounded natural-language response with Ollama."""
         system_prompt = (
             "You are a grounded RAG assistant. "
@@ -403,18 +443,19 @@ class StructuredGeneration(GenerationStrategy):
         self._record_generation_context(chunks)
         context_block = self._build_context_block(chunks, self.max_context_chars)
         prompt = self._build_prompt(query, context_block)
-        structured_payload = await self._generate_with_llm(prompt, chunks)
+        structured = await self._generate_with_llm(prompt, chunks)
+        source_chunk_ids = self._resolve_source_chunk_ids(
+            structured.get("source_chunks"),
+            chunks,
+        )
 
         result = GenerationResult(
-            text=structured_payload,
-            citations=[],
+            text=str(structured.get("answer", "")),
+            citations=source_chunk_ids,
             metadata={
-                "strategy": self.name,
-                "model": self.model,
-                "temperature": self.temperature,
-                "grounded": True,
-                "num_chunks": len(chunks),
-                "output_fields": self.output_fields,
+                "confidence": structured.get("confidence"),
+                "missing_information": structured.get("missing_information"),
+                "source_chunk_ids": source_chunk_ids,
             },
         )
         self._record_generation_response(result.text)
@@ -438,51 +479,44 @@ Question:
 
 Structured Answer:"""
 
-    async def _generate_with_llm(self, prompt: str, chunks: List[Chunk]) -> str:
+    async def _generate_with_llm(self, prompt: str, chunks: List[Chunk]) -> dict[str, Any]:
         """Generate a JSON structured response with Ollama."""
         system_prompt = (
             "You are a grounded RAG assistant. "
             "Return ONLY valid JSON. "
             "Use the schema: "
             '{"answer": string, "confidence": "low"|"medium"|"high", '
-            '"missing_information": boolean, "source_chunks": array, "prompt_length": number}. '
+            '"missing_information": boolean, "source_chunks": array of chunk_id UUID strings}. '
+            "Put the full natural-language answer in answer. "
+            "source_chunks must list only chunk_id UUIDs from the context, not excerpts. "
             "Do not wrap the JSON in markdown."
         )
         response = await self._ollama_chat(prompt, system_prompt=system_prompt, chunks=chunks)
         if not response.strip():
-            sources = [chunk.id for chunk in chunks[:3]]
-            return json.dumps(
-                {
-                    "answer": "I do not have enough grounded evidence in the retrieved context to answer that.",
-                    "confidence": "low",
-                    "missing_information": True,
-                    "source_chunks": sources,
-                    "prompt_length": len(prompt),
-                }
-            )
+            return {
+                "answer": "I do not have enough grounded evidence in the retrieved context to answer that.",
+                "confidence": "low",
+                "missing_information": True,
+                "source_chunks": [chunk.id for chunk in chunks[:5]],
+            }
         try:
             parsed = self._extract_json(response)
         except Exception:
-            sources = [chunk.id for chunk in chunks[:3]]
-            return json.dumps(
-                {
-                    "answer": response.strip(),
-                    "confidence": "low" if not chunks else "medium",
-                    "missing_information": not bool(chunks),
-                    "source_chunks": sources,
-                    "prompt_length": len(prompt),
-                }
-            )
+            return {
+                "answer": response.strip(),
+                "confidence": "low" if not chunks else "medium",
+                "missing_information": not bool(chunks),
+                "source_chunks": [chunk.id for chunk in chunks[:5]],
+            }
 
-        parsed.setdefault("source_chunks", [chunk.id for chunk in chunks[:3]])
-        parsed.setdefault("prompt_length", len(prompt))
+        parsed.setdefault("source_chunks", [chunk.id for chunk in chunks[:5]])
         parsed.setdefault("missing_information", not bool(chunks))
         parsed.setdefault("confidence", "low" if not chunks else "medium")
         parsed.setdefault(
             "answer",
             "I do not have enough grounded evidence in the retrieved context to answer that.",
         )
-        return json.dumps(parsed)
+        return parsed
 
 
 class CitationGeneration(GenerationStrategy):

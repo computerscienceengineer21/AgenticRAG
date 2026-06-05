@@ -1,6 +1,8 @@
 """Query endpoints."""
 
+import json
 import os
+import re
 from pathlib import Path
 import structlog
 from typing import Any, Dict, List, Optional
@@ -14,7 +16,6 @@ from packages.core.context import ExecutionContext
 from packages.orchestration.orchestrator import GlobalOrchestrator
 from packages.retrieval.corpus_store import InMemoryCorpusStore
 from packages.retrieval.sparse_store.elasticsearch_store import ElasticsearchSparseStore
-from packages.shared.config import get_settings
 from packages.shared.types import GenerationResult, Query
 
 logger = structlog.get_logger(__name__)
@@ -36,14 +37,103 @@ class QueryRequest(BaseModel):
 
 
 class QueryResponse(BaseModel):
-    """Query response model."""
+    """Query response model — answer text plus a small set of quality metadata."""
 
     query_id: str
     request_id: str
     response_id: str
-    response: str
-    citations: List[str] = Field(default_factory=list)
-    metadata: Dict[str, Any] = Field(default_factory=dict)
+    response: str = Field(..., description="Generated answer text")
+    confidence: Optional[str] = Field(
+        None, description="Answer confidence: low, medium, or high"
+    )
+    missing_information: Optional[bool] = Field(
+        None, description="Whether retrieved context was insufficient"
+    )
+    source_chunk_ids: List[str] = Field(
+        default_factory=list,
+        description="Chunk IDs used as evidence (UUIDs from retrieval)",
+    )
+
+
+def _extract_structured_payload(text: str) -> Optional[Dict[str, Any]]:
+    """Backward-compatible parse when generation still returns JSON in text."""
+    cleaned = text.strip()
+    if not cleaned:
+        return None
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    match = re.search(r"```json\s*(.*?)\s*```", cleaned, re.DOTALL)
+    if not match:
+        match = re.search(r"```\s*(.*?)\s*```", cleaned, re.DOTALL)
+    if match:
+        cleaned = match.group(1).strip()
+
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        return None
+
+    try:
+        parsed = json.loads(cleaned[start : end + 1])
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _build_query_response(
+    *,
+    query_id: str,
+    request_id: str,
+    response_id: str,
+    generation_result: Any,
+) -> QueryResponse:
+    """Map pipeline output: plain answer in response, quality fields alongside."""
+    if not isinstance(generation_result, GenerationResult):
+        return QueryResponse(
+            query_id=query_id,
+            request_id=request_id,
+            response_id=response_id,
+            response=str(generation_result) if generation_result is not None else "",
+        )
+
+    meta = generation_result.metadata or {}
+    response_text = generation_result.text or ""
+    confidence = meta.get("confidence")
+    missing_information = meta.get("missing_information")
+    source_chunk_ids = list(meta.get("source_chunk_ids") or generation_result.citations or [])
+
+    # Fallback for older runs that still embed JSON in text.
+    if confidence is None and missing_information is None and not source_chunk_ids:
+        structured = _extract_structured_payload(response_text)
+        if structured and structured.get("answer") is not None:
+            response_text = str(structured.get("answer", ""))
+            if structured.get("confidence") is not None:
+                confidence = str(structured["confidence"])
+            if structured.get("missing_information") is not None:
+                missing_information = bool(structured["missing_information"])
+            raw_sources = structured.get("source_chunks") or []
+            if isinstance(raw_sources, list):
+                source_chunk_ids = [str(item) for item in raw_sources]
+
+    if missing_information is not None:
+        missing_information = bool(missing_information)
+    if confidence is not None:
+        confidence = str(confidence)
+
+    return QueryResponse(
+        query_id=query_id,
+        request_id=request_id,
+        response_id=response_id,
+        response=response_text,
+        confidence=confidence,
+        missing_information=missing_information,
+        source_chunk_ids=source_chunk_ids,
+    )
 
 
 def get_orchestrator(request: Request) -> GlobalOrchestrator:
@@ -157,26 +247,11 @@ async def execute_query(
         if not result.success:
             raise HTTPException(status_code=500, detail=result.error)
         
-        generation_result = result.data
-        if isinstance(generation_result, GenerationResult):
-            response_text = generation_result.text
-            citations = generation_result.citations
-            response_metadata = {
-                **result.metadata,
-                **generation_result.metadata,
-            }
-        else:
-            response_text = str(generation_result) if generation_result is not None else ""
-            citations = []
-            response_metadata = result.metadata
-        
-        return QueryResponse(
+        return _build_query_response(
             query_id=query.id,
             request_id=getattr(http_request.state, "request_id", ""),
             response_id=getattr(http_request.state, "response_id", ""),
-            response=response_text,
-            citations=citations,
-            metadata=response_metadata,
+            generation_result=result.data,
         )
         
     except Exception as e:
