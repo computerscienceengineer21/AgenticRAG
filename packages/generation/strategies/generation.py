@@ -4,10 +4,12 @@ from abc import ABC, abstractmethod
 import json
 import os
 import re
+import time
 from typing import Any, Dict, List
 
 from packages.core.context import ExecutionContext
 from packages.core.strategies.base import Strategy
+from packages.observability.attributes import SpanAttributes
 from packages.shared.types import Chunk, GenerationResult
 
 
@@ -103,6 +105,58 @@ class GenerationStrategy(Strategy[dict[str, Any], GenerationResult]):
 
         return "\n".join(parts)
 
+    def _chunk_trace_payload(self, chunks: List[Chunk]) -> List[Dict[str, Any]]:
+        """Build a compact chunk payload for Phoenix span attributes."""
+        payload: List[Dict[str, Any]] = []
+        for chunk in chunks:
+            payload.append(
+                {
+                    "id": chunk.id,
+                    "document_id": chunk.document_id,
+                    "chunk_index": chunk.chunk_index,
+                    "source": chunk.metadata.get("source") or chunk.metadata.get("filename") or chunk.document_id,
+                    "preview": chunk.content[:300],
+                }
+            )
+        return payload
+
+    def _record_generation_context(self, chunks: List[Chunk]) -> None:
+        """Attach the exact chunks sent to the LLM on the active generation span."""
+        try:
+            from opentelemetry import trace as otel_trace
+
+            from packages.observability.manager import get_observability_manager
+            from packages.observability.tracing.span_builder import SpanBuilder
+
+            manager = get_observability_manager()
+            current_span = otel_trace.get_current_span()
+            if not current_span or not current_span.is_recording():
+                return
+
+            sb = SpanBuilder(current_span, redactor=manager.redactor)
+            sb.set(SpanAttributes.CONTEXT_SELECTED_COUNT, len(chunks))
+            sb.set_json(SpanAttributes.CONTEXT_SELECTED_CHUNKS, self._chunk_trace_payload(chunks))
+        except Exception:
+            pass
+
+    def _record_generation_response(self, response_text: str) -> None:
+        """Attach the final generation response on the active generation span."""
+        try:
+            from opentelemetry import trace as otel_trace
+
+            from packages.observability.manager import get_observability_manager
+            from packages.observability.tracing.span_builder import SpanBuilder
+
+            manager = get_observability_manager()
+            current_span = otel_trace.get_current_span()
+            if not current_span or not current_span.is_recording():
+                return
+
+            sb = SpanBuilder(current_span, redactor=manager.redactor)
+            sb.set(SpanAttributes.GENERATION_RESPONSE_TEXT, response_text)
+        except Exception:
+            pass
+
     def _build_no_context_result(
         self,
         *,
@@ -132,7 +186,12 @@ class GenerationStrategy(Strategy[dict[str, Any], GenerationResult]):
         max_tokens = int(self.config.get("max_tokens", 1024))
         return model, base_url, temperature, max_tokens
 
-    async def _ollama_chat(self, prompt: str, system_prompt: str | None = None) -> str:
+    async def _ollama_chat(
+        self,
+        prompt: str,
+        system_prompt: str | None = None,
+        chunks: List[Chunk] | None = None,
+    ) -> str:
         """Call a local Ollama chat endpoint asynchronously."""
         try:
             import httpx  # type: ignore[import]
@@ -154,13 +213,63 @@ class GenerationStrategy(Strategy[dict[str, Any], GenerationResult]):
         payload["messages"].append({"role": "user", "content": prompt})
 
         url = base_url.rstrip("/") + "/api/chat"
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            response = await client.post(url, json=payload)
-            response.raise_for_status()
-            data = response.json()
+        try:
+            from packages.observability.manager import get_observability_manager
+        except Exception:
+            get_observability_manager = None  # type: ignore[assignment]
 
-        message = data.get("message") or {}
-        return str(message.get("content") or "")
+        manager = get_observability_manager() if get_observability_manager else None
+        if manager is None:
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                response = await client.post(url, json=payload)
+                response.raise_for_status()
+                data = response.json()
+            message = data.get("message") or {}
+            return str(message.get("content") or "")
+
+        t0 = time.perf_counter()
+        with manager.trace_llm_call(provider="ollama", model=model) as sb:
+            if manager.config.tracing.capture_prompts:
+                if system_prompt:
+                    sb.set(SpanAttributes.LLM_PROMPT_SYSTEM, system_prompt)
+                sb.set(SpanAttributes.LLM_PROMPT_USER, prompt)
+            if chunks:
+                sb.set(SpanAttributes.CONTEXT_SELECTED_COUNT, len(chunks))
+                sb.set_json(SpanAttributes.CONTEXT_SELECTED_CHUNKS, self._chunk_trace_payload(chunks))
+            sb.set(SpanAttributes.LLM_TEMPERATURE, temperature)
+            sb.set(SpanAttributes.LLM_MAX_TOKENS, max_tokens)
+
+            try:
+                async with httpx.AsyncClient(timeout=60.0) as client:
+                    response = await client.post(url, json=payload)
+                    response.raise_for_status()
+                    data = response.json()
+
+                latency_ms = (time.perf_counter() - t0) * 1000
+                sb.set(SpanAttributes.LLM_LATENCY_MS, round(latency_ms, 2))
+
+                prompt_tokens = data.get("prompt_eval_count")
+                output_tokens = data.get("eval_count")
+                if prompt_tokens is not None:
+                    sb.set(SpanAttributes.LLM_TOKENS_INPUT, int(prompt_tokens))
+                if output_tokens is not None:
+                    sb.set(SpanAttributes.LLM_TOKENS_OUTPUT, int(output_tokens))
+                if prompt_tokens is not None and output_tokens is not None:
+                    sb.set(SpanAttributes.LLM_TOKENS_TOTAL, int(prompt_tokens) + int(output_tokens))
+
+                if data.get("done_reason"):
+                    sb.set(SpanAttributes.LLM_FINISH_REASON, str(data["done_reason"]))
+
+                message = data.get("message") or {}
+                content = str(message.get("content") or "")
+                if manager.config.tracing.capture_outputs and content:
+                    sb.set(SpanAttributes.LLM_RESPONSE_TEXT, content)
+                return content
+            except Exception as exc:
+                latency_ms = (time.perf_counter() - t0) * 1000
+                sb.set(SpanAttributes.LLM_LATENCY_MS, round(latency_ms, 2))
+                sb.set(SpanAttributes.LLM_ERROR, str(exc))
+                raise
 
     @staticmethod
     def _extract_json(text: str) -> dict[str, Any]:
@@ -206,18 +315,20 @@ class StandardGeneration(GenerationStrategy):
         raw_context = input_data.get("context", [])
 
         chunks = self._normalize_context(raw_context)
+        self._record_generation_context(chunks)
         if not chunks:
-            return self._build_no_context_result(
+            result = self._build_no_context_result(
                 text="I don't have enough information in the retrieved context to answer that.",
                 model=self.model,
                 temperature=self.temperature,
             )
+            self._record_generation_response(result.text)
+            return result
 
         context_block = self._build_context_block(chunks, self.max_context_chars)
         prompt = self._build_prompt(query, context_block)
         answer = await self._generate_with_llm(prompt)
-
-        return GenerationResult(
+        result = GenerationResult(
             text=answer,
             citations=[],
             metadata={
@@ -228,6 +339,8 @@ class StandardGeneration(GenerationStrategy):
                 "num_chunks": len(chunks),
             },
         )
+        self._record_generation_response(result.text)
+        return result
 
     def _build_prompt(self, query: str, context_block: str) -> str:
         """Build a grounded RAG prompt."""
@@ -252,7 +365,7 @@ Answer:"""
             "Answer only from the provided context. "
             "If the context is insufficient, say so explicitly."
         )
-        response = await self._ollama_chat(prompt, system_prompt=system_prompt)
+        response = await self._ollama_chat(prompt, system_prompt=system_prompt, chunks=chunks)
         return response.strip() or "I do not have enough grounded evidence in the retrieved context to answer that."
 
 
@@ -287,11 +400,12 @@ class StructuredGeneration(GenerationStrategy):
         raw_context = input_data.get("context", [])
 
         chunks = self._normalize_context(raw_context)
+        self._record_generation_context(chunks)
         context_block = self._build_context_block(chunks, self.max_context_chars)
         prompt = self._build_prompt(query, context_block)
         structured_payload = await self._generate_with_llm(prompt, chunks)
 
-        return GenerationResult(
+        result = GenerationResult(
             text=structured_payload,
             citations=[],
             metadata={
@@ -303,6 +417,8 @@ class StructuredGeneration(GenerationStrategy):
                 "output_fields": self.output_fields,
             },
         )
+        self._record_generation_response(result.text)
+        return result
 
     def _build_prompt(self, query: str, context_block: str) -> str:
         """Build a structured grounded RAG prompt."""
@@ -332,7 +448,7 @@ Structured Answer:"""
             '"missing_information": boolean, "source_chunks": array, "prompt_length": number}. '
             "Do not wrap the JSON in markdown."
         )
-        response = await self._ollama_chat(prompt, system_prompt=system_prompt)
+        response = await self._ollama_chat(prompt, system_prompt=system_prompt, chunks=chunks)
         if not response.strip():
             sources = [chunk.id for chunk in chunks[:3]]
             return json.dumps(
@@ -396,14 +512,17 @@ class CitationGeneration(GenerationStrategy):
         raw_context = input_data.get("context", [])
 
         chunks = self._normalize_context(raw_context)
+        self._record_generation_context(chunks)
         citations = self._extract_citations(chunks)
 
         if not chunks:
-            return self._build_no_context_result(
+            result = self._build_no_context_result(
                 text="I don't have enough grounded evidence in the retrieved context to answer that.",
                 model=self.model,
                 temperature=self.temperature,
             )
+            self._record_generation_response(result.text)
+            return result
 
         context_block = self._build_context_block(
             chunks,
@@ -411,9 +530,9 @@ class CitationGeneration(GenerationStrategy):
             include_source=True,
         )
         prompt = self._build_prompt(query, context_block)
-        answer = await self._generate_with_llm(prompt, citations)
+        answer = await self._generate_with_llm(prompt, chunks)
 
-        return GenerationResult(
+        result = GenerationResult(
             text=answer,
             citations=citations,
             metadata={
@@ -424,6 +543,8 @@ class CitationGeneration(GenerationStrategy):
                 "num_chunks": len(chunks),
             },
         )
+        self._record_generation_response(result.text)
+        return result
 
     def _build_prompt(self, query: str, context_block: str) -> str:
         """Build a citation-focused grounded RAG prompt."""
@@ -455,11 +576,11 @@ Answer:"""
 
         return citations
 
-    async def _generate_with_llm(self, prompt: str, citations: List[str]) -> str:
+    async def _generate_with_llm(self, prompt: str, chunks: List[Chunk]) -> str:
         """Generate a citation-focused answer with Ollama."""
         system_prompt = (
             "You are a grounded RAG assistant. "
             "Answer using only the provided context and include bracketed chunk ids when relevant."
         )
-        response = await self._ollama_chat(prompt, system_prompt=system_prompt)
+        response = await self._ollama_chat(prompt, system_prompt=system_prompt, chunks=chunks)
         return response.strip() or "I don't have enough grounded evidence in the retrieved context to answer that."

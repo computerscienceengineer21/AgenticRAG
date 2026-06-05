@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 from agentic_rag.query import UserQueryPipeline
 from packages.core.context import ExecutionContext
 from packages.orchestration.orchestrator import GlobalOrchestrator
+from packages.retrieval.corpus_store import InMemoryCorpusStore
 from packages.retrieval.sparse_store.elasticsearch_store import ElasticsearchSparseStore
 from packages.shared.config import get_settings
 from packages.shared.types import GenerationResult, Query
@@ -147,6 +148,8 @@ async def execute_query(
             context.metadata["sparse_store"] = ElasticsearchSparseStore.from_settings()
         except Exception as exc:
             logger.warning("elasticsearch_sparse_store_unavailable", error=str(exc))
+
+        _inject_corpus_if_available(request, context, http_request)
         
         # Execute query
         result = await query_pipeline.run(query, context)
