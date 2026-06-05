@@ -10,6 +10,7 @@ import numpy as np
 from packages.core.context import ExecutionContext
 from packages.core.strategies.base import Strategy
 from packages.retrieval.corpus_store import InMemoryCorpusStore
+from packages.retrieval.sparse_store.elasticsearch_store import ElasticsearchSparseStore
 from packages.shared.types import Chunk, Query, RetrievalResult
 
 
@@ -35,6 +36,31 @@ class RetrievalStrategy(Strategy[Query, RetrievalResult]):
         if not corpus.chunks:
             raise ValueError("Corpus is empty; load raw documents before retrieval.")
         return corpus
+
+    def _sparse_store(self, context: ExecutionContext) -> ElasticsearchSparseStore:
+        store = context.get_metadata("sparse_store")
+        if store is None:
+            raise ValueError(
+                "No sparse_store in context. Set context.metadata['sparse_store'] to an "
+                "ElasticsearchSparseStore (index chunks after ingest)."
+            )
+        if not isinstance(store, ElasticsearchSparseStore):
+            raise TypeError(
+                "context.metadata['sparse_store'] must be an ElasticsearchSparseStore"
+            )
+        if store.count == 0:
+            raise ValueError(
+                "Elasticsearch index is empty; run SparseIndexAgent or index_chunks() first."
+            )
+        return store
+
+    def _use_elasticsearch_sparse(self, context: ExecutionContext) -> bool:
+        backend = str(self.config.get("sparse_backend", "")).lower()
+        if backend in {"elasticsearch", "es"}:
+            return True
+        if backend in {"memory", "in_memory"}:
+            return False
+        return context.get_metadata("sparse_store") is not None
 
     def _build_result(
         self,

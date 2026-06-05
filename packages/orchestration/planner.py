@@ -274,8 +274,6 @@ class PlannerAgent(BaseAgent):
         self.router = IngestionPolicyRouter(str(policy_path))
         self._register_ingestion_tools(tool_registry)
 
-    @trace_agent(name="PlannerAgent")
-
     @staticmethod
     def _features_from_dict(features: dict[str, Any]) -> DocumentFeatures:
         """Build a strongly-typed feature object from planner tool output."""
@@ -318,6 +316,7 @@ class PlannerAgent(BaseAgent):
         except Exception:
             span.set_attribute(key, str(value)[:4000])
 
+    @trace_agent(name="PlannerAgent")
     async def _execute_internal(
         self,
         input_data: AgentInput,
@@ -632,7 +631,15 @@ class PlannerAgent(BaseAgent):
             parameters={"strategy": selected_chunker, "chunk_size": 512},
         )
         
-        # Step 3: Embedding
+        # Step 3: Persist chunk text to Elasticsearch (BM25; config from .env only)
+        plan.add_step(
+            agent_name="SparseIndexAgent",
+            input_data={},
+            dependencies=[chunk_step.step_id],
+            parameters={},
+        )
+
+        # Step 4: Embedding
         embed_step = plan.add_step(
             agent_name="EmbeddingAgent",
             input_data={},
@@ -640,7 +647,7 @@ class PlannerAgent(BaseAgent):
             parameters={"strategy": "bge_multilingual", "model_name": "BAAI/bge-m3"},
         )
 
-        # Step 4: Persist to vector store (Qdrant)
+        # Step 5: Persist to vector store (Qdrant) — unchanged
         plan.add_step(
             agent_name="VectorStoreAgent",
             input_data={},
