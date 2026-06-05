@@ -23,6 +23,7 @@ from packages.ingestion.strategies.embedding import (
     OpenAIEmbedding,
     QwenEmbedding,
 )
+from packages.retrieval.bootstrap import register_retrieval_strategies
 from packages.ingestion.strategies.parsing import (
     CompositePdfMixParser,
     JsonParser,

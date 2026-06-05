@@ -18,6 +18,7 @@ from pathlib import Path
 from packages.core.context import ExecutionContext
 from packages.retrieval.corpus_store import InMemoryCorpusStore
 from packages.retrieval.retrieval_agent import RetrievalAgent
+from packages.retrieval.sparse_store.elasticsearch_store import ElasticsearchSparseStore
 from packages.shared.types import Query
 
 DEFAULT_CORPUS = Path(__file__).resolve().parent.parent / "packages/retrieval/sample_data/corpus.json"
@@ -25,9 +26,21 @@ DEFAULT_QUERIES = Path(__file__).resolve().parent.parent / "packages/retrieval/s
 
 
 async def run(args: argparse.Namespace) -> None:
-    corpus = InMemoryCorpusStore.from_raw_path(args.corpus)
     context = ExecutionContext()
-    context.metadata["corpus"] = corpus
+    if args.elasticsearch:
+        store = ElasticsearchSparseStore.from_settings()
+        print(f"Elasticsearch index '{store.index_name}' document count: {store.count}")
+        if store.count == 0:
+            raise SystemExit(
+                "Elasticsearch index is empty. Ingest via API or run "
+                "scripts/index_corpus_elasticsearch.py after setting .env."
+            )
+        context.metadata["sparse_store"] = store
+        extra_sparse = {"sparse_backend": "elasticsearch"}
+    else:
+        corpus = InMemoryCorpusStore.from_raw_path(args.corpus)
+        context.metadata["corpus"] = corpus
+        extra_sparse = {}
 
     agent = RetrievalAgent.create_with_defaults()
 
@@ -56,7 +69,7 @@ async def run(args: argparse.Namespace) -> None:
         raise SystemExit("Provide --query or --queries-file")
 
     for query in queries:
-        extra = {}
+        extra = dict(extra_sparse)
         if args.strategy:
             extra["strategy"] = args.strategy
         if args.fusion:
@@ -89,6 +102,11 @@ def main() -> None:
     parser.add_argument("--fusion", type=str, default=None, choices=["alpha", "rrf"])
     parser.add_argument("--alpha", type=float, default=None)
     parser.add_argument("--top-k", type=int, default=None)
+    parser.add_argument(
+        "--elasticsearch",
+        action="store_true",
+        help="Use Elasticsearch BM25 (connection from .env only)",
+    )
     args = parser.parse_args()
 
     if args.queries_file is None and args.query is None:

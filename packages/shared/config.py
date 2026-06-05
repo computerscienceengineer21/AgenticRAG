@@ -39,6 +39,20 @@ class VectorStoreSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="")
 
 
+class ElasticsearchSettings(BaseSettings):
+    """Elasticsearch sparse (BM25) index configuration — loaded from .env only."""
+
+    url: str = Field(default="http://localhost:9200")
+    index_name: str = Field(default="chunks")
+    request_timeout: int = Field(default=30)
+    reset_index: bool = Field(
+        default=False,
+        description="If true, delete and recreate the index before bulk indexing",
+    )
+
+    model_config = SettingsConfigDict(env_prefix="ELASTICSEARCH_")
+
+
 class LLMSettings(BaseSettings):
     """LLM provider configuration."""
 
@@ -98,6 +112,7 @@ class Settings(BaseSettings):
     database: DatabaseSettings = Field(default_factory=DatabaseSettings)
     redis: RedisSettings = Field(default_factory=RedisSettings)
     vector_store: VectorStoreSettings = Field(default_factory=VectorStoreSettings)
+    elasticsearch: ElasticsearchSettings = Field(default_factory=ElasticsearchSettings)
     llm: LLMSettings = Field(default_factory=LLMSettings)
     observability: ObservabilitySettings = Field(default_factory=ObservabilitySettings)
     plugin: PluginSettings = Field(default_factory=PluginSettings)
@@ -114,9 +129,12 @@ class Settings(BaseSettings):
 @lru_cache()
 def get_settings() -> Settings:
     """
-    Get cached settings instance.
-    
+    Get cached settings instance (single source of truth: project root ``.env``).
+
     Returns:
         Settings instance
     """
+    from dotenv import load_dotenv
+
+    load_dotenv()
     return Settings()

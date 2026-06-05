@@ -12,6 +12,7 @@ from packages.core.metrics import MetricsCollector
 from packages.core.registry import StrategyRegistry, ToolRegistry
 from packages.retrieval.bootstrap import register_retrieval_strategies
 from packages.retrieval.corpus_store import InMemoryCorpusStore
+from packages.retrieval.sparse_store.elasticsearch_store import ElasticsearchSparseStore
 from packages.retrieval.routing import resolve_retrieval_parameters
 from packages.shared.types import AgentInput, AgentResult, Query, RetrievalResult
 from packages.observability.decorators import (
@@ -27,7 +28,12 @@ class RetrievalAgent(BaseAgent):
     """
     Agent responsible for retrieving relevant documents.
 
-    Corpus for sparse / hybrid BM25 (required for sparse & hybrid)::
+    Sparse / hybrid BM25 (production)::
+
+        context.metadata["sparse_store"] = ElasticsearchSparseStore(...)
+        (index via SparseIndexAgent or ``index_chunks()``)
+
+    Sparse / hybrid fallback (tests)::
 
         context.metadata["corpus"] = InMemoryCorpusStore(...)
 
@@ -135,10 +141,9 @@ class RetrievalAgent(BaseAgent):
         strategy_name = params["strategy"]
         top_k = int(params.get("top_k", 5))
 
-        needs_corpus = strategy_name in {"sparse", "hybrid"}
-        if needs_corpus:
+        if strategy_name in {"sparse", "hybrid"}:
             try:
-                self._corpus_from_context(context)
+                self._validate_sparse_backend(context, params)
             except (ValueError, TypeError) as exc:
                 return AgentResult(success=False, data=None, error=str(exc))
 
@@ -224,6 +229,43 @@ class RetrievalAgent(BaseAgent):
             return AgentResult(success=False, data=None, error=str(e))
 
     @staticmethod
+    def _validate_sparse_backend(context: ExecutionContext, params: Dict[str, Any]) -> None:
+        backend = str(params.get("sparse_backend", "")).lower()
+        sparse_store = context.get_metadata("sparse_store")
+        corpus = context.get_metadata("corpus")
+
+        if backend in {"elasticsearch", "es"}:
+            RetrievalAgent._sparse_store_from_context(context)
+            return
+        if backend in {"memory", "in_memory"}:
+            RetrievalAgent._corpus_from_context(context)
+            return
+        if sparse_store is not None:
+            RetrievalAgent._sparse_store_from_context(context)
+            return
+        if corpus is not None:
+            RetrievalAgent._corpus_from_context(context)
+            return
+        raise ValueError(
+            "Sparse retrieval requires context.metadata['sparse_store'] (Elasticsearch) "
+            "or context.metadata['corpus'] (in-memory tests)."
+        )
+
+    @staticmethod
+    def _sparse_store_from_context(context: ExecutionContext) -> ElasticsearchSparseStore:
+        store = context.get_metadata("sparse_store")
+        if store is None:
+            raise ValueError(
+                "No sparse_store in context. Set context.metadata['sparse_store'] to an "
+                "ElasticsearchSparseStore."
+            )
+        if not isinstance(store, ElasticsearchSparseStore):
+            raise TypeError("context.metadata['sparse_store'] must be an ElasticsearchSparseStore")
+        if store.count == 0:
+            raise ValueError("Elasticsearch index is empty; index chunks before retrieval.")
+        return store
+
+    @staticmethod
     def _corpus_from_context(context: ExecutionContext) -> InMemoryCorpusStore:
         corpus = context.get_metadata("corpus")
         if corpus is None:
@@ -259,8 +301,8 @@ class RetrievalAgent(BaseAgent):
         params = self.build_parameters(query, strategy=strategy, top_k=top_k, extra=parameters)
         effective_strategy = params.get("strategy", strategy or "dense")
 
-        if effective_strategy in {"sparse", "hybrid"} and "corpus" not in context.metadata:
-            raise ValueError("context.metadata['corpus'] is required for sparse/hybrid retrieval")
+        if effective_strategy in {"sparse", "hybrid"}:
+            self._validate_sparse_backend(context, params)
         if effective_strategy in {"dense_bge_m3"} or (
             effective_strategy == "hybrid"
             and str(params.get("dense_backend", parameters.get("dense_backend", "lexical"))).lower()

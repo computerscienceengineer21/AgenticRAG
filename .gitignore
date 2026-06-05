@@ -85,3 +85,6 @@ faiss_index/
 
 # Graphify
 graphify-out/
+
+# Cursor rules
+*.mdc
