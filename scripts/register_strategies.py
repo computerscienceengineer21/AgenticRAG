@@ -38,6 +38,12 @@ from packages.ingestion.strategies.parsing import (
     UnstructuredHiResParser,
     UnstructuredParser,
 )
+from packages.retrieval.bootstrap import register_retrieval_strategies
+from packages.retrieval.reranking_strategies import (
+    CascadingReranking,
+    CrossEncoderReranking,
+    SingleStageReranking,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -80,7 +86,9 @@ def register_all_strategies(registry: StrategyRegistry) -> None:
     registry.register_strategy("embedding", "bge_multilingual", BGEMultilingualEmbedding)
 
     register_retrieval_strategies(registry)
-    # TODO: Register reranking strategies
+    registry.register_strategy("reranking", "single", SingleStageReranking)
+    registry.register_strategy("reranking", "cascading", CascadingReranking)
+    registry.register_strategy("reranking", "cross_encoder", CrossEncoderReranking)
     registry.register_strategy("generation", "standard", StandardGeneration)
     registry.register_strategy("generation", "structured", StructuredGeneration)
     registry.register_strategy("generation", "citation", CitationGeneration)
@@ -92,6 +100,7 @@ def register_all_strategies(registry: StrategyRegistry) -> None:
         chunking=len(registry.list_strategies_for_type("chunking")),
         embedding=len(registry.list_strategies_for_type("embedding")),
         retrieval=len(registry.list_strategies_for_type("retrieval")),
+        reranking=len(registry.list_strategies_for_type("reranking")),
         generation=len(registry.list_strategies_for_type("generation")),
     )
 

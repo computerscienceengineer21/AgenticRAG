@@ -127,6 +127,11 @@ async def upload_documents(
         if not result.success:
             raise HTTPException(status_code=500, detail=result.error)
 
+        latest_corpus = context.get_metadata("corpus")
+        if latest_corpus is not None:
+            http_request.app.state.latest_ingested_corpus = latest_corpus
+            http_request.app.state.latest_ingested_filename = file.filename
+
         ingestion_id = str(uuid4())
 
         return IngestionResponse(

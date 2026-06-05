@@ -16,7 +16,8 @@ from packages.orchestration.planner import PlannerAgent
 from packages.orchestration.runtime_state import RuntimeStateStore
 from packages.orchestration.workflow_context import WorkflowContext
 from packages.orchestration.trace_manager import TraceManager
-from packages.shared.types import AgentInput, AgentResult, ExecutionStatus, Query
+from packages.retrieval.corpus_store import InMemoryCorpusStore
+from packages.shared.types import AgentInput, AgentResult, Chunk, ExecutionStatus, Query
 
 logger = structlog.get_logger(__name__)
 
@@ -164,7 +165,10 @@ class GlobalOrchestrator:
                 state={"workflow": workflow_context, "result": result},
             )
             
-            self.logger.info("query_execution_completed", query_id=query.id)
+            if result.success:
+                self.logger.info("query_execution_completed", query_id=query.id)
+            else:
+                self.logger.error("query_execution_failed", query_id=query.id, error=result.error)
             return result
             
         except Exception as e:
@@ -210,7 +214,14 @@ class GlobalOrchestrator:
             # Execute the plan
             result = await self._execute_plan(plan, workflow_context, context)
             
-            self.logger.info("ingestion_completed", num_documents=len(documents))
+            if result.success:
+                self.logger.info("ingestion_completed", num_documents=len(documents))
+            else:
+                self.logger.error(
+                    "ingestion_completed_with_error",
+                    num_documents=len(documents),
+                    error=result.error,
+                )
             return result
             
         except Exception as e:
@@ -269,18 +280,38 @@ class GlobalOrchestrator:
                 try:
                     result = await agent.execute(agent_input, context)
                     results[step.step_id] = result
-                    step.status = ExecutionStatus.COMPLETED
-                    
+                    step.status = (
+                        ExecutionStatus.COMPLETED if result.success else ExecutionStatus.FAILED
+                    )
+
                     # Add to execution history
                     workflow_context.add_execution_step({
                         "step_id": str(step.step_id),
                         "agent_name": step.agent_name,
                         "success": result.success,
                     })
+
+                    if (
+                        step.agent_name == "ChunkingAgent"
+                        and isinstance(result.data, list)
+                        and result.data
+                        and all(isinstance(chunk, Chunk) for chunk in result.data)
+                    ):
+                        context.add_metadata("corpus", InMemoryCorpusStore(result.data))
+
+                    if not result.success:
+                        self.logger.error(
+                            "step_execution_returned_failure",
+                            step_id=step.step_id,
+                            agent_name=step.agent_name,
+                            error=result.error,
+                        )
+                        return result
                     
                 except Exception as e:
                     self.logger.error("step_execution_failed", step_id=step.step_id, error=str(e))
                     step.status = ExecutionStatus.FAILED
+                    return AgentResult(success=False, data=None, error=str(e))
         
         # Return final result (last step's result)
         if results:
@@ -325,6 +356,54 @@ class GlobalOrchestrator:
 
         if step.agent_name == "ReRankingAgent":
             return dependency_results[-1]
+
+        if step.agent_name == "RetrievalAgent":
+            base_query = workflow_context.query
+            if base_query is None:
+                query_text = str(base_input.get("query", ""))
+                base_query = Query(id="", text=query_text)
+
+            query_metadata = dict(getattr(base_query, "metadata", {}) or {})
+            upstream_result = dependency_results[-1]
+
+            if hasattr(upstream_result, "retrieval_intent"):
+                query_metadata["retrieval_intent"] = str(
+                    getattr(upstream_result, "retrieval_intent")
+                )
+            if hasattr(upstream_result, "ambiguity_score"):
+                ambiguity_score = float(getattr(upstream_result, "ambiguity_score") or 0.0)
+                query_metadata["ambiguity_score"] = ambiguity_score
+                query_metadata["clarification_needed"] = ambiguity_score > 0.0
+            if hasattr(upstream_result, "confidence_score"):
+                query_metadata["confidence_score"] = float(
+                    getattr(upstream_result, "confidence_score") or 0.0
+                )
+            if hasattr(upstream_result, "retriever_hints"):
+                hints = getattr(upstream_result, "retriever_hints")
+                query_metadata["need_diversity"] = bool(
+                    getattr(hints, "use_mmr", False)
+                )
+                preferred_document_types = getattr(
+                    hints, "preferred_document_types", []
+                ) or []
+                if preferred_document_types:
+                    query_metadata["document_type"] = str(preferred_document_types[0])
+            if "document_type" not in query_metadata and hasattr(
+                upstream_result, "inferred_document_types"
+            ):
+                inferred_document_types = getattr(
+                    upstream_result, "inferred_document_types", []
+                ) or []
+                if inferred_document_types:
+                    query_metadata["document_type"] = str(inferred_document_types[0])
+
+            return Query(
+                id=base_query.id,
+                text=base_query.text,
+                parameters=dict(getattr(base_query, "parameters", {}) or {}),
+                metadata=query_metadata,
+                created_at=base_query.created_at,
+            )
 
         if step.agent_name == "GenerationAgent":
             upstream_result = dependency_results[-1]

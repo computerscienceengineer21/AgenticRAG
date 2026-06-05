@@ -1,5 +1,7 @@
 """Query endpoints."""
 
+import os
+from pathlib import Path
 import structlog
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
@@ -17,6 +19,10 @@ from packages.shared.types import GenerationResult, Query
 logger = structlog.get_logger(__name__)
 
 router = APIRouter()
+
+DEFAULT_CORPUS_PATH = (
+    Path(__file__).resolve().parents[3] / "packages" / "retrieval" / "sample_data" / "corpus.json"
+)
 
 
 class QueryRequest(BaseModel):
@@ -58,6 +64,48 @@ def get_query_pipeline(
 ) -> UserQueryPipeline:
     """Get modular query pipeline facade."""
     return UserQueryPipeline(orchestrator=orchestrator)
+
+
+def _resolve_corpus_path(request: QueryRequest) -> Optional[Path]:
+    candidate = (
+        request.parameters.get("corpus_path")
+        or request.parameters.get("corpus")
+        or os.getenv("RAG_CORPUS_PATH")
+        or os.getenv("CORPUS_PATH")
+    )
+
+    if candidate:
+        return Path(str(candidate)).expanduser()
+
+    if DEFAULT_CORPUS_PATH.exists():
+        return DEFAULT_CORPUS_PATH
+
+    return None
+
+
+def _inject_corpus_if_available(
+    request: QueryRequest,
+    context: ExecutionContext,
+    http_request: Request,
+) -> None:
+    if context.get_metadata("corpus") is not None:
+        return
+
+    latest_ingested_corpus = getattr(http_request.app.state, "latest_ingested_corpus", None)
+    if latest_ingested_corpus is not None:
+        context.add_metadata("corpus", latest_ingested_corpus)
+        latest_filename = getattr(http_request.app.state, "latest_ingested_filename", None)
+        if latest_filename:
+            context.add_metadata("corpus_source", str(latest_filename))
+        return
+
+    corpus_path = _resolve_corpus_path(request)
+    if corpus_path is None:
+        return
+
+    corpus = InMemoryCorpusStore.from_raw_path(corpus_path)
+    context.add_metadata("corpus", corpus)
+    context.add_metadata("corpus_path", str(corpus_path))
 
 
 @router.post("/query", response_model=QueryResponse)
