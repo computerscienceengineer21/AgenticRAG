@@ -1,5 +1,6 @@
 """Embedding agent for generating embeddings."""
 
+from opentelemetry import trace
 import structlog
 from typing import Any, List, Optional
 
@@ -8,6 +9,7 @@ from packages.core.agents.capability import AgentCapability
 from packages.core.context import ExecutionContext
 from packages.core.metrics import MetricsCollector
 from packages.core.registry import ToolRegistry, StrategyRegistry
+from packages.observability.attributes import SpanAttributes
 from packages.observability.decorators import trace_agent, trace_ingestion
 from packages.shared.types import AgentInput, AgentResult, Chunk
 
@@ -48,6 +50,12 @@ class EmbeddingAgent(BaseAgent):
         
         self.strategy_registry = strategy_registry
 
+    @staticmethod
+    def _set_span_attr(key: str, value: Any) -> None:
+        span = trace.get_current_span()
+        if span and span.is_recording():
+            span.set_attribute(key, value)
+
     @trace_agent()
     async def _execute_internal(
         self,
@@ -59,6 +67,15 @@ class EmbeddingAgent(BaseAgent):
         self.logger.info("embedding_started")
         
         strategy_name = input_data.parameters.get("strategy", "bge_multilingual")
+        self._set_span_attr(SpanAttributes.INGESTION_EXECUTOR, "EmbeddingAgent")
+        self._set_span_attr(SpanAttributes.INGESTION_EXECUTED_STRATEGY, str(strategy_name))
+        self._set_span_attr(SpanAttributes.INGESTION_EMBEDDING_STRATEGY, str(strategy_name))
+        if isinstance(input_data.data, list):
+            self._set_span_attr(SpanAttributes.INGESTION_CHUNK_COUNT, len(input_data.data))
+        if input_data.metadata.get("step_id"):
+            self._set_span_attr(SpanAttributes.PLAN_ID, str(input_data.metadata.get("plan_id", "")))
+            self._set_span_attr(SpanAttributes.PLAN_STEP_NAME, str(input_data.metadata.get("step_id", "")))
+            self._set_span_attr(SpanAttributes.PLAN_STEP_AGENT, str(input_data.metadata.get("step_agent", "")))
         
         try:
             strategy_class = self.strategy_registry.get_strategy("embedding", strategy_name)

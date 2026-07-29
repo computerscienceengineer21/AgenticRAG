@@ -53,6 +53,8 @@ class SpanAttributes:
     RAG_QUERY_RETRIEVAL_INTENT = "rag.query.retrieval_intent"
     RAG_QUERY_TYPE = "rag.query.type"                      # factoid | conceptual | multi_hop | comparison | summarization | code_docs
     RAG_QUERY_RETRIEVAL_STRATEGY = "rag.query.retrieval_strategy"
+    RAG_QUERY_CORPUS_ID = "rag.query.corpus_id"
+    RAG_QUERY_DOCUMENT_ID = "rag.query.document_id"
     RAG_QUERY_ENTITIES = "rag.query.inferred_entities"    # JSON array
     RAG_QUERY_TOPICS = "rag.query.inferred_topics"        # JSON array
     RAG_QUERY_METADATA_FILTERS = "rag.query.metadata_filters"  # JSON object
@@ -129,6 +131,8 @@ class SpanAttributes:
     RETRIEVAL_CHUNKS = "rag.retrieval.chunks"              # JSON array
     RETRIEVAL_SCORES = "rag.retrieval.scores"              # JSON array
     RETRIEVAL_ERROR = "rag.retrieval.error"
+    RETRIEVAL_CORPUS_ID = "rag.retrieval.corpus_id"
+    RETRIEVAL_DOCUMENT_IDS = "rag.retrieval.document_ids"  # JSON array
 
     # Vector search sub-span
     VECTOR_SEARCH_LATENCY_MS = "rag.retrieval.vector_search.latency_ms"
@@ -176,14 +180,29 @@ class SpanAttributes:
     INGESTION_CHUNKING_STRATEGY = "rag.ingestion.chunking_strategy"
     INGESTION_EMBEDDING_STRATEGY = "rag.ingestion.embedding_strategy"
     INGESTION_EVALUATION_MODE = "rag.ingestion.evaluation_mode"
+    INGESTION_SOURCE_PATH = "rag.ingestion.source_path"
+    INGESTION_FILE_EXTENSION = "rag.ingestion.file_extension"
+    INGESTION_MIME_TYPE = "rag.ingestion.mime_type"
     INGESTION_DOCUMENT_CATEGORY = "rag.ingestion.document_category"
     INGESTION_CLASSIFICATION_CONFIDENCE = "rag.ingestion.classification_confidence"
+    INGESTION_CLASSIFICATION_SIGNALS = "rag.ingestion.classification_signals"
+    INGESTION_CLASSIFICATION_LABELS = "rag.ingestion.classification_labels"
+    INGESTION_DOCUMENT_FEATURES = "rag.ingestion.document_features"
     INGESTION_PARSER_CHAIN = "rag.ingestion.parser_chain"
     INGESTION_CHUNKER_CHAIN = "rag.ingestion.chunker_chain"
+    INGESTION_REQUIRE_OCR = "rag.ingestion.require_ocr"
+    INGESTION_TABLE_MODE = "rag.ingestion.table_mode"
+    INGESTION_MULTIMODAL_MODE = "rag.ingestion.multimodal_mode"
     INGESTION_PLANNER_SIGNALS = "rag.ingestion.planner.signals"
+    INGESTION_PLANNER_TOOLS = "rag.ingestion.planner.tools_used"
     INGESTION_LLM_DECISION = "rag.ingestion.planner.llm_decision"
+    INGESTION_PLAN_STEPS = "rag.ingestion.plan.steps"
+    INGESTION_EXECUTED_STRATEGY = "rag.ingestion.executed_strategy"
+    INGESTION_EXECUTOR = "rag.ingestion.executor"
     INGESTION_LATENCY_MS = "rag.ingestion.latency_ms"
     INGESTION_ERROR = "rag.ingestion.error"
+    INGESTION_CORPUS_ID = "rag.ingestion.corpus_id"
+    INGESTION_DOCUMENT_IDS = "rag.ingestion.document_ids"  # JSON array
 
     # -----------------------------------------------------------------------
     # Generation
@@ -193,6 +212,8 @@ class SpanAttributes:
     GENERATION_RESPONSE_TEXT = "rag.generation.response_text"
     GENERATION_CITATIONS = "rag.generation.citations"     # JSON array
     GENERATION_ERROR = "rag.generation.error"
+    GENERATION_CORPUS_ID = "rag.generation.corpus_id"
+    GENERATION_DOCUMENT_IDS = "rag.generation.document_ids"  # JSON array
 
     # -----------------------------------------------------------------------
     # Evaluation
@@ -205,7 +226,13 @@ class SpanAttributes:
     EVAL_FAITHFULNESS_SCORE = "rag.eval.faithfulness_score"
     EVAL_RELEVANCE_SCORE = "rag.eval.relevance_score"
     EVAL_CONTEXT_PRECISION = "rag.eval.context_precision"
+    EVAL_CONTEXT_UTILIZATION_SCORE = "rag.eval.context_utilization_score"
     EVAL_ANSWER_RELEVANCE = "rag.eval.answer_relevance"
+    EVAL_ANSWER_RELEVANCY_SCORE = "rag.eval.answer_relevancy_score"
+    EVAL_GROUNDEDNESS_SCORE = "rag.eval.groundedness_score"
+    EVAL_RETRIEVAL_RELEVANCE_SCORE = "rag.eval.retrieval_relevance_score"
+    EVAL_ANSWER_RELEVANCE_SCORE = "rag.eval.answer_relevance_score"
+    EVAL_OVERALL_QUERY_QUALITY_SCORE = "rag.eval.overall_query_quality_score"
     EVAL_ERROR = "rag.eval.error"
 
     # -----------------------------------------------------------------------

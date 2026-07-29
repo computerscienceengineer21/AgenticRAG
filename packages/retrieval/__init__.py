@@ -1,7 +1,6 @@
 """Retrieval module for document retrieval."""
 
 from packages.retrieval.bootstrap import register_retrieval_strategies
-from packages.retrieval.corpus_store import InMemoryCorpusStore
 from packages.retrieval.embeddings.bge_m3 import BgeM3Embedder
 from packages.retrieval.milu.loader import MiluRetrievalBenchmark, load_milu_split
 from packages.retrieval.mr_tydi.loader import MR_TYDI_LANGUAGES, MrTydiRetrievalBenchmark
@@ -15,7 +14,6 @@ __all__ = [
     "RetrievalAgent",
     "QueryTransformAgent",
     "ReRankingAgent",
-    "InMemoryCorpusStore",
     "BgeM3Embedder",
     "ChromaVectorStore",
     "ElasticsearchSparseStore",

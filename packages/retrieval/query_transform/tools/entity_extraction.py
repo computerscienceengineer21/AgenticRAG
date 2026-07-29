@@ -19,6 +19,7 @@ from packages.retrieval.query_transform.prompts.renderer import PromptRenderer
 from packages.retrieval.query_transform.schemas import (
     AnswerType,
     QueryTransformState,
+    RetrievalIntent,
     ToolConfig,
     ToolResult,
 )
@@ -30,6 +31,7 @@ class _EntityResponse(BaseModel):
     topics: list[str] = Field(default_factory=list)
     document_types: list[str] = Field(default_factory=list)
     expected_answer_type: str = "unknown"
+    retrieval_intent: str = "unknown"
 
 
 class EntityExtractionTool(BaseTool):
@@ -65,7 +67,12 @@ class EntityExtractionTool(BaseTool):
         template = self._prompts.get("entity_extraction")
         prompt = self._renderer.render(
             template,
-            variables={"query": state.working_query},
+            variables={
+                "query": state.working_query,
+                "conversation_history": [
+                    m.model_dump() for m in state.conversation_history
+                ],
+            },
             domain_context=self._domain_context,
             ontology_terms=self._ontology_terms,
         )
@@ -84,15 +91,21 @@ class EntityExtractionTool(BaseTool):
         except ValueError:
             state.expected_answer_type = AnswerType.UNKNOWN
 
+        try:
+            state.retrieval_intent = RetrievalIntent(parsed.retrieval_intent)
+        except ValueError:
+            state.retrieval_intent = RetrievalIntent.UNKNOWN
+
         state.record_transformation(
             tool_name=self.name,
-            description="Extracted entities and classified answer type",
+            description="Extracted entities and classified answer type and retrieval intent",
             before=state.working_query,
             after=state.working_query,  # query unchanged
             extra={
                 "entities": parsed.entities,
                 "topics": parsed.topics,
                 "answer_type": parsed.expected_answer_type,
+                "retrieval_intent": parsed.retrieval_intent,
             },
         )
 
@@ -103,5 +116,6 @@ class EntityExtractionTool(BaseTool):
                 "num_entities": len(parsed.entities),
                 "num_topics": len(parsed.topics),
                 "answer_type": parsed.expected_answer_type,
+                "retrieval_intent": parsed.retrieval_intent,
             },
         )

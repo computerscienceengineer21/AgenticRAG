@@ -1,0 +1,152 @@
+version: 1
+
+default_profile:
+  retrieval_type: hybrid
+  initial_k: 15
+  type_transformation: semantic_rewrite
+  generation_strategy: standard
+  final_k: 8
+
+query_type_profiles:
+  factual:
+    retrieval_type: sparse
+    initial_k: 8
+    type_transformation: keyword_expansion
+    generation_strategy: standard
+    final_k: 5
+  conceptual:
+    retrieval_type: dense
+    initial_k: 12
+    type_transformation: semantic_rewrite
+    generation_strategy: standard
+    final_k: 8
+  exploratory:
+    retrieval_type: hybrid
+    initial_k: 16
+    type_transformation: semantic_rewrite
+    generation_strategy: standard
+    final_k: 10
+  analytical:
+    retrieval_type: hybrid
+    initial_k: 18
+    type_transformation: semantic_rewrite
+    generation_strategy: standard
+    final_k: 10
+  comparison:
+    retrieval_type: hybrid
+    initial_k: 24
+    type_transformation: comparison_query_generation
+    generation_strategy: structured
+    final_k: 8
+  multi-hop:
+    retrieval_type: hybrid
+    initial_k: 36
+    type_transformation: sub_query_decomposition
+    generation_strategy: standard
+    final_k: 10
+  summarization:
+    retrieval_type: dense
+    initial_k: 28
+    type_transformation: summary_focused_rewrite
+    generation_strategy: standard
+    final_k: 12
+  code:
+    retrieval_type: hybrid
+    initial_k: 18
+    type_transformation: technical_entity_extraction
+    generation_strategy: citation
+    final_k: 8
+  ambiguous:
+    retrieval_type: hybrid
+    initial_k: 12
+    type_transformation: semantic_rewrite
+    generation_strategy: standard
+    final_k: 6
+
+adjustments:
+  - name: moderate_complexity
+    when:
+      complexity: moderate
+    apply:
+      add_initial_k: 4
+  - name: complex_complexity
+    when:
+      complexity: complex
+    apply:
+      add_initial_k: 10
+  - name: ambiguity_too_broad
+    when:
+      ambiguity_type: too_broad
+    apply:
+      add_initial_k: 6
+  - name: ambiguity_multiple_meanings
+    when:
+      ambiguity_type: multiple_meanings
+    apply:
+      add_initial_k: 8
+  - name: decomposition_floor
+    when:
+      needs_decomposition: true
+    apply:
+      set_min_initial_k: 32
+  - name: temporal_resolution
+    when:
+      needs_temporal_resolution: true
+    apply:
+      add_initial_k: 4
+      set_retrieval_type: hybrid
+  - name: diversity_boost
+    when:
+      need_diversity: true
+    apply:
+      add_initial_k: 2
+
+policy:
+  # Skip QueryTransformAgent for clear, simple factual/conceptual lookups.
+  skip_transform_when_clear: true
+  skip_transform_query_types:
+    - factual
+    - conceptual
+  initial_k_min: 5
+  initial_k_max: 60
+  final_k_min: 3
+  final_k_max: 15
+  mmr_fetch_k_max: 60
+  mmr_lambda: 0.65
+  rerank_candidate_k_max: 50
+  rerank_cascading_min_candidate_k: 35
+  large_rerank_min_initial_k: 28
+  token_budget_constrained_min_initial_k: 28
+  clarity_transformations:
+    none: none
+    too_broad: narrow_scope
+    multiple_meanings: generate_variants
+  mmr_query_types:
+    - conceptual
+    - exploratory
+    - analytical
+    - comparison
+    - multi-hop
+    - summarization
+  rerank_retrieval_types:
+    - sparse
+    - hybrid
+  rerank_query_types:
+    - analytical
+    - comparison
+    - multi-hop
+    - code
+  compression_query_types:
+    - summarization
+    - multi-hop
+    - analytical
+  long_context_query_types:
+    - summarization
+    - multi-hop
+  large_rerank_query_types:
+    - multi-hop
+    - analytical
+  reranker_models:
+    default: bge-reranker-base
+    large: bge-reranker-large
+    code: code_aware

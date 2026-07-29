@@ -56,6 +56,7 @@ class SummarizeRoutingSignalsTool:
 
     def run(self, *, features: Dict[str, Any], pdf_textuality: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         pdf_textuality = pdf_textuality or {}
+        broken_fonts = list((features.get("metadata") or {}).get("broken_fonts") or [])
         return {
             "extension": features.get("extension"),
             "mime_type": features.get("mime_type"),
@@ -68,4 +69,6 @@ class SummarizeRoutingSignalsTool:
             "ocr_confidence_hint": features.get("ocr_confidence_hint"),
             "pdf_is_textual": pdf_textuality.get("is_textual"),
             "pdf_avg_chars_per_page": pdf_textuality.get("avg_chars_per_page"),
+            "has_broken_fonts": bool(broken_fonts),
+            "broken_fonts": broken_fonts,
         }

@@ -5,6 +5,7 @@ from typing import Dict, List, Any
 
 from packages.core.context import ExecutionContext
 from packages.core.strategies.base import Strategy
+from packages.retrieval.embeddings.bge_m3 import BgeM3Embedder
 from packages.shared.types import Chunk
 
 
@@ -181,41 +182,24 @@ class BGEMultilingualEmbedding(EmbeddingStrategy):
 
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__(name="bge_multilingual", config=config)
-        self.model_name: str = config.get("model_name", "BAAI/bge-m3")
+        self.model_name: str = config.get("model_name", "bge-m3")
         self.batch_size: int = int(config.get("batch_size", 16))
         self.device: str = config.get("device", "cpu")
-        self._model = None
-
-    def _load_model(self):
-        if self._model is None:
-            try:
-                from sentence_transformers import SentenceTransformer  # type: ignore
-            except ImportError as exc:
-                raise ImportError(
-                    "sentence-transformers is required.\n"
-                    "Install it with:  pip install sentence-transformers"
-                ) from exc
-            self._model = SentenceTransformer(
-                self.model_name, trust_remote_code=True, device=self.device,
-            )
-        return self._model
+        self._embedder = BgeM3Embedder.get_shared(
+            model_name=self.model_name,
+            device=self.device,
+            batch_size=self.batch_size,
+        )
 
     async def execute(self, input_data: List[Chunk], context: ExecutionContext) -> List[Chunk]:
         import asyncio
         if not input_data:
             return input_data
-        model = self._load_model()
         texts = [chunk.content for chunk in input_data]
         loop = asyncio.get_event_loop()
         vectors = await loop.run_in_executor(
             None,
-            lambda: model.encode(
-                texts,
-                batch_size=self.batch_size,
-                show_progress_bar=True,
-                normalize_embeddings=True,
-                convert_to_numpy=True,
-            ),
+            lambda: self._embedder.encode_documents(texts),
         )
         for chunk, vector in zip(input_data, vectors):
             chunk.embedding = vector.tolist()

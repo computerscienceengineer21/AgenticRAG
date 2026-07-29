@@ -1,6 +1,6 @@
 site_name: Agentic RAG Platform
-site_description: Enterprise-grade Agentic RAG Platform Documentation
-site_author: Agentic RAG Team
+site_description: Current documentation for the AgenticRAG codebase
+site_author: AgenticRAG
 
 theme:
   name: material
@@ -16,28 +16,12 @@ theme:
 
 nav:
   - Home: index.md
-  - Getting Started:
-      - Installation: getting-started/installation.md
-      - Quick Start: getting-started/quickstart.md
-      - Configuration: getting-started/configuration.md
-  - Architecture:
-      - Overview: architecture/overview.md
-      - Core Concepts: architecture/concepts.md
-      - Design Patterns: architecture/patterns.md
-  - Guides:
-      - Ingestion: guides/ingestion.md
-      - Retrieval: guides/retrieval.md
-      - Generation: guides/generation.md
-      - Evaluation: guides/evaluation.md
-  - API Reference:
-      - REST API: api/rest.md
-      - Python API: api/python.md
-  - Plugins:
-      - Creating Plugins: plugins/creating.md
-      - Plugin API: plugins/api.md
-  - Development:
-      - Contributing: development/contributing.md
-      - Testing: development/testing.md
+  - Quick Start: QUICKSTART.md
+  - Ingestion Architecture: ingestion-architecture-current.md
+  - Query Pipeline Flow: Query pipeline(execution flow).md
+  - Document Ingestion Flow: Document ingestion(execution flow).md
+  - Query Transform Agent: query_transform_agent.md
+  - Observability: observability.md
 
 plugins:
   - search

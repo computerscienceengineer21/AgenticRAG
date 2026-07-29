@@ -1,0 +1,365 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:is(.dark *));
+
+:root {
+  --background: rgb(252, 251, 249);
+  --foreground: rgb(12, 17, 22);
+  --card: rgb(255, 255, 255);
+  --card-foreground: rgb(12, 17, 22);
+  --popover: rgb(255, 255, 255);
+  --popover-foreground: rgb(12, 17, 22);
+  --primary: rgb(255, 105, 0);
+  --primary-foreground: rgb(255, 255, 255);
+  --secondary: rgb(239, 111, 31);
+  --secondary-foreground: rgb(255, 255, 255);
+  --muted: rgb(244, 240, 234);
+  --muted-foreground: rgb(100, 106, 115);
+  --accent: rgb(255, 237, 212);
+  --accent-foreground: rgb(200, 75, 0);
+  --destructive: rgb(220, 38, 38);
+  --destructive-foreground: rgb(255, 255, 255);
+  --border: rgb(220, 215, 206);
+  --input: rgb(245, 243, 240);
+  --ring: rgb(255, 105, 0);
+  --chart-1: rgb(255, 105, 0);
+  --chart-2: rgb(0, 184, 122);
+  --chart-3: rgb(247, 185, 40);
+  --chart-4: rgb(99, 102, 241);
+  --chart-5: rgb(224, 36, 94);
+  --sidebar: rgb(249, 247, 244);
+  --sidebar-foreground: rgb(12, 17, 22);
+  --sidebar-primary: rgb(255, 105, 0);
+  --sidebar-primary-foreground: rgb(255, 255, 255);
+  --sidebar-accent: rgb(255, 237, 212);
+  --sidebar-accent-foreground: rgb(200, 75, 0);
+  --sidebar-border: rgb(220, 215, 206);
+  --sidebar-ring: rgb(255, 105, 0);
+
+  /* Fonts */
+  --font-sans: "Mulish Variable", Mulish, ui-sans-serif, sans-serif, system-ui;
+  --font-display: "Inter Tight Variable", "Inter Tight", ui-sans-serif, sans-serif;
+  --font-serif: Georgia, serif;
+  --font-mono: "JetBrains Mono", Menlo, monospace;
+
+  --radius: 0.875rem;
+
+  /* Status */
+  --success: rgb(16, 185, 129);
+  --success-foreground: rgb(255, 255, 255);
+  --warning: rgb(245, 158, 11);
+  --warning-foreground: rgb(12, 17, 22);
+
+  /* Shadows — actual visible depth */
+  --shadow-2xs: 0 1px 2px rgba(12, 17, 22, 0.04);
+  --shadow-xs: 0 1px 3px rgba(12, 17, 22, 0.06), 0 1px 2px rgba(12, 17, 22, 0.04);
+  --shadow-sm: 0 2px 4px rgba(12, 17, 22, 0.06), 0 1px 2px rgba(12, 17, 22, 0.04);
+  --shadow: 0 4px 6px rgba(12, 17, 22, 0.06), 0 2px 4px rgba(12, 17, 22, 0.04);
+  --shadow-md: 0 6px 12px rgba(12, 17, 22, 0.08), 0 2px 4px rgba(12, 17, 22, 0.04);
+  --shadow-lg: 0 12px 24px rgba(12, 17, 22, 0.1), 0 4px 8px rgba(12, 17, 22, 0.06);
+  --shadow-xl: 0 20px 40px rgba(12, 17, 22, 0.12), 0 8px 16px rgba(12, 17, 22, 0.06);
+  --shadow-2xl: 0 32px 64px rgba(12, 17, 22, 0.16);
+  --shadow-panel: 0 1px 0 rgba(255, 255, 255, 0.6) inset, 0 2px 8px rgba(12, 17, 22, 0.06);
+}
+
+.dark {
+  --background: rgb(9, 10, 12);
+  --foreground: rgb(225, 228, 232);
+  --card: rgb(16, 18, 22);
+  --card-foreground: rgb(210, 214, 220);
+  --popover: rgb(14, 16, 20);
+  --popover-foreground: rgb(225, 228, 232);
+  --primary: rgb(255, 115, 15);
+  --primary-foreground: rgb(255, 255, 255);
+  --secondary: rgb(22, 26, 32);
+  --secondary-foreground: rgb(225, 228, 232);
+  --muted: rgb(20, 22, 28);
+  --muted-foreground: rgb(110, 118, 130);
+  --accent: rgb(30, 18, 8);
+  --accent-foreground: rgb(255, 140, 50);
+  --destructive: rgb(239, 68, 68);
+  --destructive-foreground: rgb(255, 255, 255);
+  --border: rgb(32, 36, 44);
+  --input: rgb(20, 24, 30);
+  --ring: rgb(255, 115, 15);
+  --chart-1: rgb(255, 115, 15);
+  --chart-2: rgb(52, 211, 153);
+  --chart-3: rgb(251, 191, 36);
+  --chart-4: rgb(129, 140, 248);
+  --chart-5: rgb(244, 63, 94);
+  --sidebar: rgb(13, 15, 18);
+  --sidebar-foreground: rgb(210, 214, 220);
+  --sidebar-primary: rgb(255, 115, 15);
+  --sidebar-primary-foreground: rgb(255, 255, 255);
+  --sidebar-accent: rgb(30, 18, 8);
+  --sidebar-accent-foreground: rgb(255, 140, 50);
+  --sidebar-border: rgb(28, 32, 40);
+  --sidebar-ring: rgb(255, 115, 15);
+
+  /* Fonts */
+  --font-sans: "Mulish Variable", Mulish, ui-sans-serif, sans-serif, system-ui;
+  --font-display: "Inter Tight Variable", "Inter Tight", ui-sans-serif, sans-serif;
+  --font-serif: Georgia, serif;
+  --font-mono: "JetBrains Mono", Menlo, monospace;
+
+  --radius: 0.875rem;
+
+  /* Status */
+  --success: rgb(52, 211, 153);
+  --success-foreground: rgb(9, 10, 12);
+  --warning: rgb(251, 191, 36);
+  --warning-foreground: rgb(9, 10, 12);
+
+  /* Shadows — dark mode with subtle glow */
+  --shadow-2xs: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-xs: 0 1px 3px rgba(0, 0, 0, 0.4), 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-sm: 0 2px 4px rgba(0, 0, 0, 0.4), 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow: 0 4px 8px rgba(0, 0, 0, 0.4), 0 2px 4px rgba(0, 0, 0, 0.3);
+  --shadow-md: 0 6px 14px rgba(0, 0, 0, 0.5), 0 2px 4px rgba(0, 0, 0, 0.3);
+  --shadow-lg: 0 12px 28px rgba(0, 0, 0, 0.6), 0 4px 8px rgba(0, 0, 0, 0.4);
+  --shadow-xl: 0 20px 44px rgba(0, 0, 0, 0.7), 0 8px 16px rgba(0, 0, 0, 0.4);
+  --shadow-2xl: 0 32px 64px rgba(0, 0, 0, 0.8);
+  --shadow-panel: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 2px 8px rgba(0, 0, 0, 0.4), 0 0 0 1px rgba(255, 255, 255, 0.04) inset;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+
+  --font-sans: var(--font-sans);
+  --font-mono: var(--font-mono);
+  --font-serif: var(--font-serif);
+  --font-display: var(--font-display);
+
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+
+  --shadow-2xs: var(--shadow-2xs);
+  --shadow-xs: var(--shadow-xs);
+  --shadow-sm: var(--shadow-sm);
+  --shadow: var(--shadow);
+  --shadow-md: var(--shadow-md);
+  --shadow-lg: var(--shadow-lg);
+  --shadow-xl: var(--shadow-xl);
+  --shadow-2xl: var(--shadow-2xl);
+
+  --shadow-panel: var(--shadow-panel);
+  --color-success: var(--success);
+  --color-success-foreground: var(--success-foreground);
+  --color-warning: var(--warning);
+  --color-warning-foreground: var(--warning-foreground);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+
+  html {
+    scroll-behavior: smooth;
+  }
+
+  body {
+    @apply bg-background text-foreground antialiased;
+    font-family: var(--font-sans);
+    letter-spacing: -0.01em;
+  }
+
+  ::selection {
+    @apply bg-primary/20 text-foreground;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
+    letter-spacing: -0.03em;
+  }
+}
+
+/* ─── Surface utilities ─────────────────────────────────────────── */
+
+@utility surface-panel {
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background-color: var(--card);
+  box-shadow: var(--shadow-panel);
+}
+
+@utility surface-inset {
+  background-color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) - 2px);
+}
+
+@utility surface-raised {
+  background-color: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+}
+
+@utility panel-hover {
+  transition: transform 200ms ease-out, box-shadow 200ms ease-out;
+  &:hover {
+    transform: translateY(-1px);
+    box-shadow: var(--shadow-md);
+  }
+}
+
+/* ─── Text ──────────────────────────────────────────────────────── */
+
+@utility hairline {
+  border-color: var(--border);
+}
+
+@utility text-balance {
+  text-wrap: balance;
+}
+
+/* ─── Focus ring ─────────────────────────────────────────────────── */
+
+@utility subtle-ring {
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.04);
+}
+
+/* ─── Skeleton ───────────────────────────────────────────────────── */
+
+@utility skeleton {
+  background: linear-gradient(
+    90deg,
+    var(--muted) 0%,
+    var(--border) 50%,
+    var(--muted) 100%
+  );
+  background-size: 200% 100%;
+  animation: shimmer 1.6s linear infinite;
+}
+
+@keyframes shimmer {
+  0%   { background-position: -200% 0; }
+  100% { background-position:  200% 0; }
+}
+
+/* ─── Orange glow ─────────────────────────────────────────────────── */
+
+@utility glow-primary {
+  box-shadow: 0 0 0 1px var(--primary), 0 0 16px rgba(255, 105, 0, 0.2);
+}
+
+/* ─── Code / mono blocks ─────────────────────────────────────────── */
+
+@utility code-surface {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  line-height: 1.6;
+  background-color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) - 2px);
+  padding: 0.75rem 1rem;
+}
+
+/* ─── Scrollbar ──────────────────────────────────────────────────── */
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--muted-foreground);
+}
+
+/* ─── Active nav indicator animation ──────────────────────────────── */
+
+@keyframes nav-in {
+  from { opacity: 0; transform: scaleX(0); }
+  to   { opacity: 1; transform: scaleX(1); }
+}
+
+/* ─── Pulse dot ──────────────────────────────────────────────────── */
+
+@keyframes pulse-dot {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50%       { opacity: 0.6; transform: scale(0.85); }
+}
+
+@utility pulse-dot {
+  animation: pulse-dot 1.4s ease-in-out infinite;
+}
+
+/* ─── Icon animations ────────────────────────────────────────────── */
+
+@keyframes spin-slow {
+  from { transform: rotate(0deg); }
+  to   { transform: rotate(360deg); }
+}
+
+@keyframes float-up {
+  0%, 100% { transform: translateY(0); }
+  50%       { transform: translateY(-3px); }
+}
+
+@keyframes icon-pop {
+  0%   { transform: scale(1); }
+  40%  { transform: scale(1.18); }
+  100% { transform: scale(1); }
+}
+
+@keyframes sparkle {
+  0%, 100% { opacity: 1; transform: scale(1) rotate(0deg); }
+  25%       { opacity: 0.8; transform: scale(1.1) rotate(15deg); }
+  75%       { opacity: 0.9; transform: scale(0.95) rotate(-10deg); }
+}
+
+@utility icon-spin-slow {
+  animation: spin-slow 8s linear infinite;
+}
+
+@utility icon-float {
+  animation: float-up 2.4s ease-in-out infinite;
+}
+
+@utility icon-sparkle {
+  animation: sparkle 2.8s ease-in-out infinite;
+}
+
+@utility icon-pop {
+  animation: icon-pop 0.3s ease-out forwards;
+}

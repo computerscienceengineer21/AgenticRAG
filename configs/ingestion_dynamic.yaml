@@ -5,8 +5,8 @@ defaults:
 
 extensions:
   pdf:
-    parsers: ["unstructured_fast", "pdfplumber", "unstructured_hi_res"]
-    chunkers: ["hierarchical", "semantic", "fixed"]
+    parsers: ["pymupdf", "unstructured_fast", "pdfplumber", "unstructured_hi_res"]
+    chunkers: ["fixed", "hierarchical", "semantic"]
     table_mode: "adaptive"
     multimodal_mode: "layout_aware"
   docx:
@@ -19,11 +19,11 @@ extensions:
     parsers: ["marker_txt", "text_parser"]
     chunkers: ["fixed", "semantic"]
   html:
-    parsers: ["unstructured", "tika_parser"]
-    chunkers: ["hierarchical", "fixed"]
+    parsers: ["html_parser", "unstructured", "tika_parser"]
+    chunkers: ["html_aware", "structure_aware", "late_chunking"]
   htm:
-    parsers: ["unstructured", "tika_parser"]
-    chunkers: ["hierarchical", "fixed"]
+    parsers: ["html_parser", "unstructured", "tika_parser"]
+    chunkers: ["html_aware", "structure_aware", "late_chunking"]
 
 categories:
   academic_paper:
@@ -34,7 +34,7 @@ categories:
     parsers: ["unstructured_hi_res", "unstructured"]
     chunkers: ["hierarchical", "fixed"]
   financial_report:
-    parsers: ["pdfplumber", "unstructured_hi_res", "unstructured"]
+    parsers: ["pdfplumber", "pymupdf", "unstructured_hi_res", "unstructured"]
     chunkers: ["structure_aware", "hierarchical", "fixed"]
     table_mode: "high_precision"
   technical_documentation:

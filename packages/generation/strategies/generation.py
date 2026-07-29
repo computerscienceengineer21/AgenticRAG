@@ -5,12 +5,62 @@ import json
 import os
 import re
 import time
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from packages.core.context import ExecutionContext
 from packages.core.strategies.base import Strategy
+from packages.ingestion.utils.locators import is_word_document
+from packages.ingestion.utils.html_extraction import extract_links_from_markdown
 from packages.observability.attributes import SpanAttributes
+from packages.shared.link_intent import query_requests_links
 from packages.shared.types import Chunk, GenerationResult
+
+# Keep currency, math, and sub/superscript symbols identical to the source passages.
+_SYMBOL_PRESERVATION_INSTRUCTION = (
+    "Preserve all symbols and notation exactly as written in the context, including "
+    "currency ($, ₹, €, £, ¥), Greek and math symbols (σ, δ, ε), and sub/superscripts "
+    "(H₂O, x²). Do not transliterate, spell out, or otherwise change them. "
+    "When stating a monetary amount, place the currency symbol immediately before the "
+    "number (e.g. ₹408.88 billion, not 408.88 billion ₹), and never use a backtick (`) "
+    "in place of a currency symbol."
+)
+
+_CHUNK_ID_TOKEN = (
+    r"(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|chunk-\d+)"
+)
+
+# Markdown links are matched first so their label/url is never rewritten.
+_MARKDOWN_LINK_RE = re.compile(r"\[[^\]]*\]\([^)]*\)")
+
+# [id], [chunk: id], [id, id] — the same shapes the model copies out of the
+# context block, where every passage is labelled with its chunk id.
+_BRACKETED_CHUNK_ID_RE = re.compile(
+    rf"\[\s*(?:(?:chunk|source|doc|document|id)s?\s*[:#]?\s*)?"
+    rf"{_CHUNK_ID_TOKEN}(?:\s*[,;|]\s*{_CHUNK_ID_TOKEN})*\s*\]",
+    re.IGNORECASE,
+)
+_PARENTHESIZED_CHUNK_ID_RE = re.compile(
+    rf"\(\s*(?:(?:chunk|source|doc|document|id)s?\s*[:#]?\s*)?"
+    rf"{_CHUNK_ID_TOKEN}(?:\s*[,;|]\s*{_CHUNK_ID_TOKEN})*\s*\)",
+    re.IGNORECASE,
+)
+_BARE_CHUNK_ID_RE = re.compile(_CHUNK_ID_TOKEN, re.IGNORECASE)
+
+_RESPONSE_STYLE_INSTRUCTIONS = {
+    "concise": (
+        "RESPONSE MODE: CONCISE. Lead with the exact answer. Use no more than three "
+        "short sentences unless the user explicitly requests a list or steps. Omit "
+        "background, examples, implications, and repetition unless essential."
+    ),
+    "comprehensive": (
+        "RESPONSE MODE: DETAILED. Lead with the exact answer, then add relevant "
+        "supporting context from the provided sources: explanation, key evidence, "
+        "relationships, and caveats or implications when available. Normally use at "
+        "least two short paragraphs or a compact list when the sources support it. "
+        "Do not stop at a one-line answer when additional relevant context exists, "
+        "and never invent padding."
+    ),
+}
 
 
 class GenerationStrategy(Strategy[dict[str, Any], GenerationResult]):
@@ -46,6 +96,16 @@ class GenerationStrategy(Strategy[dict[str, Any], GenerationResult]):
             raise ValueError("Generation input must include a non-empty 'query' string")
         return query
 
+    @staticmethod
+    def _normalize_response_style(value: Any) -> str:
+        """Return a supported response style, defaulting safely to concise."""
+        style = str(value or "concise").strip().lower()
+        return style if style in _RESPONSE_STYLE_INSTRUCTIONS else "concise"
+
+    def _response_style_instruction(self, value: Any) -> str:
+        """Return the system-prompt instruction for the requested response style."""
+        return _RESPONSE_STYLE_INSTRUCTIONS[self._normalize_response_style(value)]
+
     def _normalize_context(self, raw_context: Any) -> List[Chunk]:
         """Normalize raw context into Chunk objects."""
         chunks: List[Chunk] = []
@@ -80,6 +140,197 @@ class GenerationStrategy(Strategy[dict[str, Any], GenerationResult]):
 
         return [chunk for chunk in chunks if chunk.content.strip()]
 
+    @staticmethod
+    def _optional_int(value: Any) -> Optional[int]:
+        if value is None:
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _format_excerpt(content: str) -> str:
+        """Return full chunk text as a single line for API citations."""
+        return " ".join(content.split())
+
+    @staticmethod
+    def _to_plain_text(text: str) -> str:
+        """Strip common markdown emphasis markers from LLM output."""
+        if not text:
+            return text
+        plain = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+        plain = re.sub(r"__(.+?)__", r"\1", plain)
+        return plain.strip()
+
+    @staticmethod
+    def _strip_source_link_footers(text: str) -> str:
+        """Remove trailing Sources:/Source links:/References: footers only.
+
+        In-answer markdown links and URLs are preserved.
+        """
+        if not text:
+            return text
+
+        cleaned = re.sub(
+            r"\n+\s*(?:sources?|source links?|references?)\s*:\s*\n(?:[ \t]*[-*•].*\n?)+",
+            "\n",
+            text,
+            flags=re.IGNORECASE,
+        )
+        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+        return cleaned.strip()
+
+    @staticmethod
+    def _document_display_name(chunk: Chunk) -> str:
+        """Return the human-readable document name for a chunk."""
+        meta = chunk.metadata or {}
+        for key in ("title", "document_title"):
+            value = meta.get(key)
+            if value and str(value).strip():
+                return str(value).strip()
+        for key in ("filename", "source"):
+            value = meta.get(key)
+            if value and str(value).strip():
+                name = os.path.basename(str(value).strip().rstrip("/"))
+                if name:
+                    return name
+        return str(chunk.document_id or "").strip() or "the source document"
+
+    @classmethod
+    def _substitute_chunk_ids(cls, segment: str, names: Dict[str, str]) -> str:
+        """Rewrite chunk-id references in a link-free segment of answer text."""
+
+        def _rendered_names(matched: str) -> List[str]:
+            rendered: List[str] = []
+            for chunk_id in _BARE_CHUNK_ID_RE.findall(matched):
+                name = names.get(chunk_id.lower())
+                if name and name not in rendered:
+                    rendered.append(name)
+            return rendered
+
+        def _wrapped(open_char: str, close_char: str):
+            def _replace(match: "re.Match[str]") -> str:
+                rendered = _rendered_names(match.group(0))
+                # Ids with no matching chunk are hallucinated or out of context;
+                # dropping the marker is better than surfacing a raw id.
+                if not rendered:
+                    return ""
+                return f"{open_char}{', '.join(rendered)}{close_char}"
+
+            return _replace
+
+        segment = _BRACKETED_CHUNK_ID_RE.sub(_wrapped("[", "]"), segment)
+        segment = _PARENTHESIZED_CHUNK_ID_RE.sub(_wrapped("(", ")"), segment)
+        return _BARE_CHUNK_ID_RE.sub(
+            lambda match: names.get(match.group(0).lower(), ""),
+            segment,
+        )
+
+    def _replace_chunk_ids_with_document_names(
+        self,
+        text: str,
+        chunks: Optional[List[Chunk]],
+    ) -> str:
+        """Swap chunk ids the model echoed into the answer for document names.
+
+        The context block labels each passage with its chunk id, so the model
+        can reference one in prose. Readers need the document name instead, and
+        rewriting here keeps the prompts — and therefore accuracy — untouched.
+        """
+        if not text or not _BARE_CHUNK_ID_RE.search(text):
+            return text
+
+        names = {
+            chunk.id.lower(): self._document_display_name(chunk)
+            for chunk in (chunks or [])
+            if chunk.id
+        }
+
+        # Markdown links are copied through verbatim; only the text between
+        # them is rewritten, so [label](url) can never be mangled.
+        parts: List[str] = []
+        position = 0
+        for link in _MARKDOWN_LINK_RE.finditer(text):
+            parts.append(self._substitute_chunk_ids(text[position:link.start()], names))
+            parts.append(link.group(0))
+            position = link.end()
+        parts.append(self._substitute_chunk_ids(text[position:], names))
+        cleaned = "".join(parts)
+
+        # Tidy the punctuation and whitespace left behind by dropped markers.
+        cleaned = re.sub(r"\(\s*\)|\[\s*\]", "", cleaned)
+        cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+        cleaned = re.sub(r"[ \t]+([,.;:!?])", r"\1", cleaned)
+        cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
+        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+        return cleaned.strip()
+
+    def _finalize_answer_text(
+        self,
+        text: str,
+        *,
+        allow_links: bool = False,
+        chunks: Optional[List[Chunk]] = None,
+    ) -> str:
+        """Normalize answer text, drop source-link footers, name the documents.
+
+        In-answer links are always preserved. ``allow_links`` is kept for
+        call-site compatibility and currently unused. Pass ``chunks`` so chunk
+        ids in the text can be resolved to their document names.
+        """
+        _ = allow_links
+        cleaned = self._strip_source_link_footers(self._to_plain_text(text))
+        return self._replace_chunk_ids_with_document_names(cleaned, chunks)
+
+    def _build_citations(
+        self,
+        chunks: List[Chunk],
+        source_chunk_ids: List[str],
+        *,
+        include_links: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Build structured citation objects for cited source chunks."""
+        cited_ids = set(source_chunk_ids)
+        citations: List[Dict[str, Any]] = []
+
+        for chunk in chunks:
+            if chunk.id not in cited_ids:
+                continue
+            meta = chunk.metadata or {}
+            filename = meta.get("filename") or meta.get("source")
+            source = meta.get("source")
+            citation: Dict[str, Any] = {
+                "chunk_id": chunk.id,
+                "document_id": chunk.document_id,
+                "filename": str(filename) if filename else None,
+                "line_start": self._optional_int(meta.get("line_start")),
+                "line_end": self._optional_int(meta.get("line_end")),
+                "excerpt": self._format_excerpt(chunk.content) if chunk.content else None,
+            }
+            if is_word_document(
+                str(filename) if filename else None,
+                str(source) if source else None,
+            ):
+                citation["char_start"] = self._optional_int(meta.get("char_start"))
+                citation["char_end"] = self._optional_int(meta.get("char_end"))
+            else:
+                citation["page_start"] = self._optional_int(meta.get("page_start"))
+                citation["page_end"] = self._optional_int(meta.get("page_end"))
+
+            links = meta.get("links")
+            if not isinstance(links, list) or not links:
+                links = extract_links_from_markdown(chunk.content or "")
+            if include_links and links:
+                citation["links"] = links
+            if include_links:
+                source_url = meta.get("source_url") or meta.get("page_url") or meta.get("canonical_url")
+                if source_url:
+                    citation["source_url"] = str(source_url)
+            citations.append(citation)
+
+        return citations
+
     def _build_context_block(
         self,
         chunks: List[Chunk],
@@ -105,6 +356,36 @@ class GenerationStrategy(Strategy[dict[str, Any], GenerationResult]):
 
         return "\n".join(parts)
 
+    @staticmethod
+    def _normalize_conversation_history(raw_history: Any) -> List[Dict[str, str]]:
+        """Normalize conversation history into compact role/content records."""
+        history: List[Dict[str, str]] = []
+        for item in raw_history or []:
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get("role") or "").strip()
+            content = str(item.get("content") or "").strip()
+            if not role or not content:
+                continue
+            history.append({"role": role, "content": content})
+        return history
+
+    def _build_conversation_block(
+        self,
+        conversation_history: List[Dict[str, str]],
+        max_context_chars: int = 4000,
+    ) -> str:
+        """Format recent conversation turns into a bounded prompt block."""
+        parts: List[str] = []
+        total_chars = 0
+        for message in conversation_history:
+            piece = f"{message['role']}: {message['content'].strip()}\n"
+            if total_chars + len(piece) > max_context_chars:
+                break
+            parts.append(piece)
+            total_chars += len(piece)
+        return "\n".join(parts)
+
     def _chunk_trace_payload(self, chunks: List[Chunk]) -> List[Dict[str, Any]]:
         """Build a compact chunk payload for Phoenix span attributes."""
         payload: List[Dict[str, Any]] = []
@@ -112,9 +393,14 @@ class GenerationStrategy(Strategy[dict[str, Any], GenerationResult]):
             payload.append(
                 {
                     "id": chunk.id,
+                    "corpus_id": chunk.metadata.get("corpus_id"),
                     "document_id": chunk.document_id,
                     "chunk_index": chunk.chunk_index,
                     "source": chunk.metadata.get("source") or chunk.metadata.get("filename") or chunk.document_id,
+                    "page_start": chunk.metadata.get("page_start"),
+                    "page_end": chunk.metadata.get("page_end"),
+                    "line_start": chunk.metadata.get("line_start"),
+                    "line_end": chunk.metadata.get("line_end"),
                     "preview": chunk.content[:300],
                 }
             )
@@ -136,6 +422,12 @@ class GenerationStrategy(Strategy[dict[str, Any], GenerationResult]):
             sb = SpanBuilder(current_span, redactor=manager.redactor)
             sb.set(SpanAttributes.CONTEXT_SELECTED_COUNT, len(chunks))
             sb.set_json(SpanAttributes.CONTEXT_SELECTED_CHUNKS, self._chunk_trace_payload(chunks))
+            corpus_ids = sorted({str(chunk.metadata.get("corpus_id")) for chunk in chunks if chunk.metadata.get("corpus_id")})
+            document_ids = sorted({str(chunk.document_id) for chunk in chunks if chunk.document_id})
+            if corpus_ids:
+                sb.set(SpanAttributes.GENERATION_CORPUS_ID, corpus_ids[0])
+            if document_ids:
+                sb.set_json(SpanAttributes.GENERATION_DOCUMENT_IDS, document_ids[:50])
         except Exception:
             pass
 
@@ -175,8 +467,65 @@ class GenerationStrategy(Strategy[dict[str, Any], GenerationResult]):
                 "grounded": True,
                 "reason": "no_context",
                 "num_chunks": 0,
+                "confidence": "low",
+                "missing_information": True,
+                "source_chunk_ids": [],
+                "citations": [],
             },
         )
+
+    @staticmethod
+    def _infer_conversation_grounding_metadata(answer: str) -> Dict[str, Any]:
+        lowered = (answer or "").strip().lower()
+        insufficient_markers = [
+            "do not have enough",
+            "don't have enough",
+            "insufficient",
+            "not enough information",
+            "does not contain enough information",
+            "provided context does not contain information",
+        ]
+        missing_information = any(marker in lowered for marker in insufficient_markers)
+        return {
+            "confidence": "low" if missing_information else "medium",
+            "missing_information": missing_information,
+            "source_chunk_ids": [],
+            "document_ids": [],
+            "conversation_grounded": True,
+        }
+
+    @staticmethod
+    def _infer_grounding_metadata(
+        answer: str,
+        chunks: List[Chunk],
+        source_chunk_ids: List[str],
+    ) -> Dict[str, Any]:
+        """Build consistent grounded-response metadata for unstructured answers."""
+        lowered = (answer or "").strip().lower()
+        insufficient_markers = [
+            "do not have enough",
+            "don't have enough",
+            "insufficient",
+            "not enough information",
+            "does not contain enough information",
+            "provided context does not contain information",
+        ]
+        missing_information = not bool(chunks) or any(marker in lowered for marker in insufficient_markers)
+
+        if missing_information:
+            confidence = "low"
+        elif len(source_chunk_ids) >= 2:
+            confidence = "high"
+        else:
+            confidence = "medium"
+
+        return {
+            "confidence": confidence,
+            "missing_information": missing_information,
+            "source_chunk_ids": source_chunk_ids,
+            "corpus_id": next((str(chunk.metadata.get("corpus_id")) for chunk in chunks if chunk.metadata.get("corpus_id")), None),
+            "document_ids": sorted({str(chunk.document_id) for chunk in chunks if chunk.document_id}),
+        }
 
     def _ollama_settings(self) -> tuple[str, str, float, int]:
         """Return Ollama connection settings from config/env."""
@@ -353,10 +702,15 @@ class StandardGeneration(GenerationStrategy):
         """Generate a standard grounded response."""
         query = self._validate_query(input_data)
         raw_context = input_data.get("context", [])
+        conversation_history = self._normalize_conversation_history(
+            input_data.get("conversation_history", [])
+        )
+        response_style = self._normalize_response_style(input_data.get("response_style"))
 
         chunks = self._normalize_context(raw_context)
         self._record_generation_context(chunks)
-        if not chunks:
+        conversation_block = self._build_conversation_block(conversation_history)
+        if not chunks and not conversation_block:
             result = self._build_no_context_result(
                 text="I don't have enough information in the retrieved context to answer that.",
                 model=self.model,
@@ -366,47 +720,102 @@ class StandardGeneration(GenerationStrategy):
             return result
 
         context_block = self._build_context_block(chunks, self.max_context_chars)
-        prompt = self._build_prompt(query, context_block)
-        answer = await self._generate_with_llm(prompt, chunks)
+        prompt = self._build_prompt(query, context_block, conversation_block)
+        allow_links = query_requests_links(query)
+        answer = self._finalize_answer_text(
+            await self._generate_with_llm(
+                prompt,
+                chunks,
+                allow_markdown_links=allow_links,
+                response_style=response_style,
+            ),
+            allow_links=allow_links,
+            chunks=chunks,
+        )
+        source_chunk_ids = [chunk.id for chunk in chunks[:5]]
+        grounding_metadata = (
+            self._infer_grounding_metadata(answer, chunks, source_chunk_ids)
+            if chunks
+            else self._infer_conversation_grounding_metadata(answer)
+        )
         result = GenerationResult(
             text=answer,
-            citations=[],
+            citations=source_chunk_ids,
             metadata={
                 "strategy": self.name,
                 "model": self.model,
                 "temperature": self.temperature,
                 "grounded": True,
                 "num_chunks": len(chunks),
+                **grounding_metadata,
+                "citations": self._build_citations(
+                    chunks,
+                    source_chunk_ids,
+                    include_links=allow_links,
+                ),
             },
         )
         self._record_generation_response(result.text)
         return result
 
-    def _build_prompt(self, query: str, context_block: str) -> str:
+    def _build_prompt(self, query: str, context_block: str, conversation_block: str) -> str:
         """Build a grounded RAG prompt."""
+        link_instruction = (
+            "When the user asks for a link or URL, include the relevant markdown links from the context in your answer."
+            if query_requests_links(query)
+            else "Do not include URLs or links in your answer unless the user explicitly asked for them."
+        )
         return f"""You are a grounded RAG assistant.
 
-Use only the context below to answer the question.
-If the context does not contain enough information, say so clearly.
+Use only the provided sources below to answer the question.
+Choose the source that actually matches the question:
+- Use retrieved document context for questions about the uploaded material.
+- Use conversation history for questions about earlier chat turns or summaries of the chat.
+If the available sources do not contain enough information, say so clearly.
 Do not invent facts or use outside knowledge.
+{link_instruction}
+{_SYMBOL_PRESERVATION_INSTRUCTION}
 
-Context:
+Retrieved document context:
 {context_block}
+
+Conversation history:
+{conversation_block or "(none)"}
 
 Question:
 {query}
 
 Answer:"""
 
-    async def _generate_with_llm(self, prompt: str, chunks: List[Chunk]) -> str:
+    async def _generate_with_llm(
+        self,
+        prompt: str,
+        chunks: List[Chunk],
+        *,
+        allow_markdown_links: bool = False,
+        response_style: str = "concise",
+    ) -> str:
         """Generate a grounded natural-language response with Ollama."""
+        formatting_rule = (
+            "You may include markdown links in the form [label](url) when the user asked for links."
+            if allow_markdown_links
+            else "Respond in plain text only. Do not use markdown formatting (no **, *, #, or code fences)."
+        )
         system_prompt = (
             "You are a grounded RAG assistant. "
             "Answer only from the provided context. "
-            "If the context is insufficient, say so explicitly."
+            "If the context is insufficient, say so explicitly. "
+            f"{formatting_rule} "
+            f"{self._response_style_instruction(response_style)}"
         )
         response = await self._ollama_chat(prompt, system_prompt=system_prompt, chunks=chunks)
-        return response.strip() or "I do not have enough grounded evidence in the retrieved context to answer that."
+        return self._finalize_answer_text(
+            response,
+            allow_links=allow_markdown_links,
+            chunks=chunks,
+        ) or (
+            "I do not have enough grounded evidence in the retrieved context to answer that."
+        )
 
 
 class StructuredGeneration(GenerationStrategy):
@@ -438,49 +847,103 @@ class StructuredGeneration(GenerationStrategy):
         """Generate a structured response."""
         query = self._validate_query(input_data)
         raw_context = input_data.get("context", [])
+        conversation_history = self._normalize_conversation_history(
+            input_data.get("conversation_history", [])
+        )
+        response_style = self._normalize_response_style(input_data.get("response_style"))
 
         chunks = self._normalize_context(raw_context)
         self._record_generation_context(chunks)
         context_block = self._build_context_block(chunks, self.max_context_chars)
-        prompt = self._build_prompt(query, context_block)
-        structured = await self._generate_with_llm(prompt, chunks)
+        conversation_block = self._build_conversation_block(conversation_history)
+        prompt = self._build_prompt(query, context_block, conversation_block)
+        allow_links = query_requests_links(query)
+        structured = await self._generate_with_llm(
+            prompt,
+            chunks,
+            allow_markdown_links=allow_links,
+            response_style=response_style,
+        )
+        answer_text = self._finalize_answer_text(
+            str(structured.get("answer", "")),
+            allow_links=allow_links,
+            chunks=chunks,
+        )
         source_chunk_ids = self._resolve_source_chunk_ids(
             structured.get("source_chunks"),
             chunks,
         )
+        grounding_metadata = self._infer_grounding_metadata(
+            answer_text,
+            chunks,
+            source_chunk_ids,
+        ) if chunks else self._infer_conversation_grounding_metadata(answer_text)
 
         result = GenerationResult(
-            text=str(structured.get("answer", "")),
+            text=answer_text,
             citations=source_chunk_ids,
             metadata={
+                "strategy": self.name,
+                "model": self.model,
+                "temperature": self.temperature,
+                "grounded": True,
+                "num_chunks": len(chunks),
+                **grounding_metadata,
                 "confidence": structured.get("confidence"),
                 "missing_information": structured.get("missing_information"),
-                "source_chunk_ids": source_chunk_ids,
+                "citations": self._build_citations(
+                    chunks,
+                    source_chunk_ids,
+                    include_links=allow_links,
+                ),
             },
         )
         self._record_generation_response(result.text)
         return result
 
-    def _build_prompt(self, query: str, context_block: str) -> str:
+    def _build_prompt(self, query: str, context_block: str, conversation_block: str) -> str:
         """Build a structured grounded RAG prompt."""
+        link_instruction = (
+            "When the user asks for a link or URL, include the relevant markdown links from the context in your answer."
+            if query_requests_links(query)
+            else "Do not include URLs or links in your answer unless the user explicitly asked for them."
+        )
         return f"""You are a grounded RAG assistant.
 
-Use only the context below to answer the question.
+Use only the provided sources below to answer the question.
+Use conversation history when the user asks about earlier turns or the chat itself.
 Return the answer in a structured format with these fields:
 {", ".join(self.output_fields)}
-If the context is insufficient, say so in the structured output.
+If the available sources are insufficient, say so in the structured output.
 Do not invent facts or use outside knowledge.
+{link_instruction}
+{_SYMBOL_PRESERVATION_INSTRUCTION}
 
-Context:
+Retrieved document context:
 {context_block}
+
+Conversation history:
+{conversation_block or "(none)"}
 
 Question:
 {query}
 
 Structured Answer:"""
 
-    async def _generate_with_llm(self, prompt: str, chunks: List[Chunk]) -> dict[str, Any]:
+    async def _generate_with_llm(
+        self,
+        prompt: str,
+        chunks: List[Chunk],
+        *,
+        allow_markdown_links: bool = False,
+        response_style: str = "concise",
+    ) -> dict[str, Any]:
         """Generate a JSON structured response with Ollama."""
+        link_rule = (
+            "The answer field may include markdown links when the user asked for links."
+            if allow_markdown_links
+            else "The answer field must be plain text only (no **, *, #, code fences, or URLs)."
+        )
         system_prompt = (
             "You are a grounded RAG assistant. "
             "Return ONLY valid JSON. "
@@ -489,7 +952,9 @@ Structured Answer:"""
             '"missing_information": boolean, "source_chunks": array of chunk_id UUID strings}. '
             "Put the full natural-language answer in answer. "
             "source_chunks must list only chunk_id UUIDs from the context, not excerpts. "
-            "Do not wrap the JSON in markdown."
+            "Do not wrap the JSON in markdown. "
+            f"{link_rule} "
+            f"{self._response_style_instruction(response_style)}"
         )
         response = await self._ollama_chat(prompt, system_prompt=system_prompt, chunks=chunks)
         if not response.strip():
@@ -503,7 +968,11 @@ Structured Answer:"""
             parsed = self._extract_json(response)
         except Exception:
             return {
-                "answer": response.strip(),
+                "answer": self._finalize_answer_text(
+                    response,
+                    allow_links=allow_markdown_links,
+                    chunks=chunks,
+                ),
                 "confidence": "low" if not chunks else "medium",
                 "missing_information": not bool(chunks),
                 "source_chunks": [chunk.id for chunk in chunks[:5]],
@@ -515,6 +984,11 @@ Structured Answer:"""
         parsed.setdefault(
             "answer",
             "I do not have enough grounded evidence in the retrieved context to answer that.",
+        )
+        parsed["answer"] = self._finalize_answer_text(
+            str(parsed.get("answer", "")),
+            allow_links=allow_markdown_links,
+            chunks=chunks,
         )
         return parsed
 
@@ -544,12 +1018,17 @@ class CitationGeneration(GenerationStrategy):
         """Generate a response with citations."""
         query = self._validate_query(input_data)
         raw_context = input_data.get("context", [])
+        conversation_history = self._normalize_conversation_history(
+            input_data.get("conversation_history", [])
+        )
+        response_style = self._normalize_response_style(input_data.get("response_style"))
 
         chunks = self._normalize_context(raw_context)
         self._record_generation_context(chunks)
-        citations = self._extract_citations(chunks)
+        source_chunk_ids = [chunk.id for chunk in chunks[:5]]
 
-        if not chunks:
+        conversation_block = self._build_conversation_block(conversation_history)
+        if not chunks and not conversation_block:
             result = self._build_no_context_result(
                 text="I don't have enough grounded evidence in the retrieved context to answer that.",
                 model=self.model,
@@ -563,35 +1042,68 @@ class CitationGeneration(GenerationStrategy):
             self.max_context_chars,
             include_source=True,
         )
-        prompt = self._build_prompt(query, context_block)
-        answer = await self._generate_with_llm(prompt, chunks)
+        prompt = self._build_prompt(query, context_block, conversation_block)
+        allow_links = query_requests_links(query)
+        answer = self._finalize_answer_text(
+            await self._generate_with_llm(
+                prompt,
+                chunks,
+                allow_markdown_links=allow_links,
+                response_style=response_style,
+            ),
+            allow_links=allow_links,
+            chunks=chunks,
+        )
 
         result = GenerationResult(
             text=answer,
-            citations=citations,
+            citations=source_chunk_ids,
             metadata={
                 "strategy": self.name,
                 "model": self.model,
                 "temperature": self.temperature,
                 "grounded": True,
                 "num_chunks": len(chunks),
+                **(
+                    self._infer_grounding_metadata(answer, chunks, source_chunk_ids)
+                    if chunks
+                    else self._infer_conversation_grounding_metadata(answer)
+                ),
+                "citations": self._build_citations(
+                    chunks,
+                    source_chunk_ids,
+                    include_links=allow_links,
+                ),
             },
         )
         self._record_generation_response(result.text)
         return result
 
-    def _build_prompt(self, query: str, context_block: str) -> str:
+    def _build_prompt(self, query: str, context_block: str, conversation_block: str) -> str:
         """Build a citation-focused grounded RAG prompt."""
+        link_instruction = (
+            "When the user asks for a link or URL, include the relevant markdown links from the context in your answer."
+            if query_requests_links(query)
+            else "Do not include URLs or links in your answer unless the user explicitly asked for them."
+        )
         return f"""You are a grounded RAG assistant.
 
-Use only the context below to answer the question.
-Every factual claim must be supported by the provided context.
-If the context does not contain enough information, say so clearly.
+Use only the provided sources below to answer the question.
+Every factual claim must be supported by either the retrieved document context or the conversation history.
+Use conversation history when the user asks about earlier turns or the chat itself.
+If the available sources do not contain enough information, say so clearly.
 Do not invent facts or use outside knowledge.
+{link_instruction}
 When answering, cite supporting chunk ids in brackets.
+{_SYMBOL_PRESERVATION_INSTRUCTION}
+When answering from retrieved document context, cite supporting chunk ids in brackets.
+If answering only from conversation history, do not invent chunk citations.
 
-Context:
+Retrieved document context:
 {context_block}
+
+Conversation history:
+{conversation_block or "(none)"}
 
 Question:
 {query}
@@ -610,11 +1122,31 @@ Answer:"""
 
         return citations
 
-    async def _generate_with_llm(self, prompt: str, chunks: List[Chunk]) -> str:
+    async def _generate_with_llm(
+        self,
+        prompt: str,
+        chunks: List[Chunk],
+        *,
+        allow_markdown_links: bool = False,
+        response_style: str = "concise",
+    ) -> str:
         """Generate a citation-focused answer with Ollama."""
+        formatting_rule = (
+            "You may include markdown links in the form [label](url) when the user asked for links."
+            if allow_markdown_links
+            else "Respond in plain text only. Do not use markdown formatting (no **, *, #, or code fences)."
+        )
         system_prompt = (
             "You are a grounded RAG assistant. "
-            "Answer using only the provided context and include bracketed chunk ids when relevant."
+            "Answer using only the provided context and include bracketed chunk ids when relevant. "
+            f"{formatting_rule} "
+            f"{self._response_style_instruction(response_style)}"
         )
         response = await self._ollama_chat(prompt, system_prompt=system_prompt, chunks=chunks)
-        return response.strip() or "I don't have enough grounded evidence in the retrieved context to answer that."
+        return self._finalize_answer_text(
+            response,
+            allow_links=allow_markdown_links,
+            chunks=chunks,
+        ) or (
+            "I don't have enough grounded evidence in the retrieved context to answer that."
+        )

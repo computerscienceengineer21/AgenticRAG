@@ -39,9 +39,11 @@ Domain context: {{ domain_context }}
 Return a JSON object with exactly these fields:
 {
   "ambiguity_score": <float 0.0-1.0, where 0=perfectly clear, 1=completely ambiguous>,
-  "ambiguity_reasons": [<list of strings explaining why it is ambiguous>],
+  "ambiguity_reasons": [<list of strings explaining why it is ambiguous or depends on previous chat context>],
   "clarified_query": "<best single interpretation of the query>"
 }
+If the query depends on prior conversation, use that conversation to resolve references and produce the clarified query.
+If the query is standalone, ignore irrelevant chat history.
 Respond with JSON only.""",
 
     # ---- Query rewrite ------------------------------------------------------
@@ -61,6 +63,7 @@ Domain: {{ domain_context }}
 
 Generate {{ max_queries }} semantically equivalent rewrites that:
 - Resolve pronouns and references using conversation context
+- Decide whether the query depends on prior chat turns before using that context
 - Use precise, retrieval-friendly language
 - Vary vocabulary to improve recall
 - Preserve the original intent exactly
@@ -70,6 +73,7 @@ Return JSON:
   "rewritten_queries": ["<query1>", "<query2>", ...],
   "normalized_query": "<single best canonical form>"
 }
+For meta follow-up questions about earlier turns, rewrite them into a standalone query that preserves the user's real intent.
 Respond with JSON only.""",
 
     # ---- Keyword generation -------------------------------------------------
@@ -137,6 +141,12 @@ Respond with JSON only.""",
 Extract named entities and key concepts from the following query.
 
 Query: {{ query }}
+{% if conversation_history %}
+Conversation context:
+{% for msg in conversation_history[-3:] %}
+{{ msg.role }}: {{ msg.content }}
+{% endfor %}
+{% endif %}
 {% if domain_context %}Domain: {{ domain_context }}{% endif %}
 {% if ontology_terms %}
 Known domain terms: {{ ontology_terms | join(", ") }}
@@ -147,8 +157,10 @@ Return JSON:
   "entities": ["<entity1>", "<entity2>", ...],
   "topics": ["<topic1>", "<topic2>", ...],
   "document_types": ["<type1>", ...],
-  "expected_answer_type": "<short_fact|long_explanation|list|table|code|comparison|unknown>"
+  "expected_answer_type": "<short_fact|long_explanation|list|table|code|comparison|unknown>",
+  "retrieval_intent": "<factual|conceptual|procedural|comparative|temporal|navigational|analytical|unknown>"
 }
+Use conversation context only when the current query refers back to it.
 Respond with JSON only.""",
 
     # ---- Temporal constraint ------------------------------------------------

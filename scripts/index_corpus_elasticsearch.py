@@ -8,9 +8,9 @@ import asyncio
 from pathlib import Path
 
 from packages.core.context import ExecutionContext
-from packages.ingestion.sparse_index_agent import SparseIndexAgent
 from packages.core.registry import ToolRegistry
-from packages.retrieval.corpus_store import InMemoryCorpusStore
+from packages.ingestion.sparse_index_agent import SparseIndexAgent
+from packages.retrieval.raw_corpus import load_chunks_from_raw_path
 from packages.shared.config import get_settings
 from packages.shared.types import AgentInput
 
@@ -21,8 +21,12 @@ DEFAULT_CORPUS = (
 
 async def run(args: argparse.Namespace) -> None:
     settings = get_settings()
-    corpus = InMemoryCorpusStore.from_raw_path(args.corpus)
-    chunks = corpus.chunks
+    chunks = load_chunks_from_raw_path(args.corpus)
+    for chunk in chunks:
+        chunk.metadata = {
+            **dict(chunk.metadata or {}),
+            "corpus_id": args.corpus_id,
+        }
     print(f"Loaded {len(chunks)} chunks from {args.corpus}")
 
     agent = SparseIndexAgent(ToolRegistry())
@@ -43,6 +47,7 @@ def main() -> None:
         description="Index corpus chunks into Elasticsearch (ES config from .env only)"
     )
     parser.add_argument("--corpus", type=Path, default=DEFAULT_CORPUS)
+    parser.add_argument("--corpus-id", type=str, default="raw-corpus")
     args = parser.parse_args()
     asyncio.run(run(args))
 

@@ -8,6 +8,21 @@ from packages.retrieval.sparse_store.elasticsearch_store import ElasticsearchSpa
 from packages.shared.types import Chunk
 
 
+class _FakeElasticsearchSparseStore(ElasticsearchSparseStore):
+    def __init__(self, ranked: list[tuple[Chunk, float]]) -> None:
+        super().__init__(url="http://localhost:9200", index_name="chunks")
+        self._ranked = ranked
+        self.search_calls = []
+
+    @property
+    def count(self) -> int:
+        return len(self._ranked)
+
+    def search(self, query_text: str, *, top_k: int = 5, metadata_filters=None):
+        self.search_calls.append((query_text, top_k, metadata_filters))
+        return self._ranked[:top_k]
+
+
 @pytest.fixture
 def chunks() -> list[Chunk]:
     return [
@@ -79,10 +94,7 @@ async def test_sparse_retrieval_uses_elasticsearch_when_sparse_store_in_context(
     from packages.retrieval.strategies.sparse import SparseRetrieval
     from packages.shared.types import Query
 
-    store = MagicMock(spec=ElasticsearchSparseStore)
-    store.index_name = "chunks"
-    store.count = 2
-    store.search.return_value = [(chunks[0], 1.0)]
+    store = _FakeElasticsearchSparseStore([(chunks[0], 1.0)])
 
     context = ExecutionContext()
     context.metadata["sparse_store"] = store
@@ -92,4 +104,35 @@ async def test_sparse_retrieval_uses_elasticsearch_when_sparse_store_in_context(
 
     assert len(result.chunks) == 1
     assert result.metadata.get("sparse_backend") == "elasticsearch"
-    store.search.assert_called_once()
+    assert store.search_calls == [("BM25", 1, None)]
+
+
+@patch("elasticsearch.Elasticsearch")
+def test_delete_by_document_id_uses_delete_by_query(mock_es_cls: MagicMock) -> None:
+    client = MagicMock()
+    mock_es_cls.return_value = client
+    client.indices.exists.return_value = True
+    client.delete_by_query.return_value = {"deleted": 4}
+
+    store = ElasticsearchSparseStore(url="http://localhost:9200", index_name="test_chunks")
+    deleted = store.delete_by_document_id("doc-1")
+
+    assert deleted == 4
+    client.delete_by_query.assert_called_once_with(
+        index="test_chunks",
+        body={"query": {"term": {"document_id": "doc-1"}}},
+        refresh=True,
+    )
+
+
+@patch("elasticsearch.Elasticsearch")
+def test_delete_by_document_id_returns_zero_when_index_missing(mock_es_cls: MagicMock) -> None:
+    client = MagicMock()
+    mock_es_cls.return_value = client
+    client.indices.exists.return_value = False
+
+    store = ElasticsearchSparseStore(url="http://localhost:9200", index_name="test_chunks")
+    deleted = store.delete_by_document_id("doc-1")
+
+    assert deleted == 0
+    client.delete_by_query.assert_not_called()

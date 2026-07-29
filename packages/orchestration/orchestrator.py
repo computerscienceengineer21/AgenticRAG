@@ -1,7 +1,9 @@
 """Global orchestrator for coordinating agent execution."""
 
 from dataclasses import asdict, is_dataclass
+import json
 import structlog
+import time
 from typing import Any, Dict, List, Optional
 from uuid import UUID
 
@@ -16,10 +18,48 @@ from packages.orchestration.planner import PlannerAgent
 from packages.orchestration.runtime_state import RuntimeStateStore
 from packages.orchestration.workflow_context import WorkflowContext
 from packages.orchestration.trace_manager import TraceManager
-from packages.retrieval.corpus_store import InMemoryCorpusStore
-from packages.shared.types import AgentInput, AgentResult, Chunk, ExecutionStatus, Query
+from packages.shared.types import (
+    AgentInput,
+    AgentResult,
+    Chunk,
+    ExecutionStatus,
+    GenerationResult,
+    Query,
+    RetrievalResult,
+)
 
 logger = structlog.get_logger(__name__)
+
+
+def _set_current_span_json(key: str, value: Any) -> None:
+    try:
+        from opentelemetry import trace as _otel_trace
+
+        span = _otel_trace.get_current_span()
+        if span and span.is_recording():
+            span.set_attribute(key, json.dumps(value, default=str)[:4000])
+    except Exception:
+        pass
+
+
+async def _emit_step_event(
+    context: Optional[ExecutionContext],
+    event: Dict[str, Any],
+) -> None:
+    """Forward a pipeline step event to an optional listener.
+
+    Streaming must never break business logic, so any listener failure is
+    swallowed (mirrors the tracing blocks above).
+    """
+    if context is None:
+        return
+    listener = getattr(context, "metadata", {}).get("step_listener")
+    if listener is None:
+        return
+    try:
+        await listener(event)
+    except Exception:
+        pass
 
 
 class GlobalOrchestrator:
@@ -118,6 +158,8 @@ class GlobalOrchestrator:
         query_confidence = query_metadata.get("confidence_score", 0.0)
         query_ambiguity = query_metadata.get("ambiguity_score", 0.0)
         retrieval_intent = query_metadata.get("retrieval_intent", "unknown")
+        query_corpus_id = query_metadata.get("corpus_id")
+        query_document_id = query_metadata.get("document_id")
         
         # Enrich the active span with routing metadata
         try:
@@ -135,6 +177,10 @@ class GlobalOrchestrator:
                 # Capture query type
                 if query_type:
                     _span.set_attribute(_SA.RAG_QUERY_TYPE, query_type)
+                if query_corpus_id:
+                    _span.set_attribute(_SA.RAG_QUERY_CORPUS_ID, str(query_corpus_id))
+                if query_document_id:
+                    _span.set_attribute(_SA.RAG_QUERY_DOCUMENT_ID, str(query_document_id))
                 
                 # Capture full metadata as JSON
                 if query_metadata:
@@ -199,6 +245,26 @@ class GlobalOrchestrator:
         """
         context = context or ExecutionContext()
         self.logger.info("ingestion_started", num_documents=len(documents))
+        corpus_ids = sorted(
+            {
+                str(doc.metadata.get("corpus_id"))
+                for doc in documents
+                if isinstance(getattr(doc, "metadata", None), dict) and doc.metadata.get("corpus_id")
+            }
+        )
+        document_ids = [str(getattr(doc, "id", "")) for doc in documents if getattr(doc, "id", None)]
+        try:
+            from opentelemetry import trace as _otel_trace
+            from packages.observability.attributes import SpanAttributes as _SA
+
+            _span = _otel_trace.get_current_span()
+            if _span and _span.is_recording():
+                if corpus_ids:
+                    _span.set_attribute(_SA.INGESTION_CORPUS_ID, corpus_ids[0])
+                if document_ids:
+                    _span.set_attribute(_SA.INGESTION_DOCUMENT_IDS, str(document_ids[:50]))
+        except Exception:
+            pass
         
         try:
             # Create workflow context
@@ -252,6 +318,8 @@ class GlobalOrchestrator:
         # TODO: Implement streaming support
         
         results: Dict[UUID, AgentResult] = {}
+        evaluation_payload: Dict[str, Any] = {}
+        step_index = 0
         
         while not plan.is_complete():
             # Get steps ready to execute
@@ -274,11 +342,49 @@ class GlobalOrchestrator:
                 agent_input = AgentInput(
                     data=step_input_data,
                     parameters=step.parameters,
+                    metadata={
+                        "plan_id": str(plan.plan_id),
+                        "step_id": str(step.step_id),
+                        "step_agent": step.agent_name,
+                        "dependencies": [str(dep_id) for dep_id in step.dependencies],
+                    },
+                )
+
+                _set_current_span_json(
+                    SpanAttributes.INGESTION_PLAN_STEPS,
+                    [
+                        {
+                            "step_id": str(s.step_id),
+                            "agent_name": s.agent_name,
+                            "dependencies": [str(dep_id) for dep_id in s.dependencies],
+                            "status": getattr(s.status, "value", str(s.status)),
+                            "parameters": dict(s.parameters or {}),
+                        }
+                        for s in plan.steps
+                    ],
                 )
                 
                 # Execute agent
                 try:
+                    await _emit_step_event(
+                        context,
+                        {
+                            "type": "step_start",
+                            "agent_name": step.agent_name,
+                            "step_id": str(step.step_id),
+                            "index": step_index,
+                        },
+                    )
+                    step_started = time.perf_counter()
                     result = await agent.execute(agent_input, context)
+                    duration_ms = int((time.perf_counter() - step_started) * 1000)
+                    self._capture_evaluation_payload(
+                        evaluation_payload=evaluation_payload,
+                        agent_name=step.agent_name,
+                        step_input_data=step_input_data,
+                        result=result,
+                        context=context,
+                    )
                     results[step.step_id] = result
                     step.status = (
                         ExecutionStatus.COMPLETED if result.success else ExecutionStatus.FAILED
@@ -289,15 +395,21 @@ class GlobalOrchestrator:
                         "step_id": str(step.step_id),
                         "agent_name": step.agent_name,
                         "success": result.success,
+                        "duration_ms": duration_ms,
                     })
 
-                    if (
-                        step.agent_name == "ChunkingAgent"
-                        and isinstance(result.data, list)
-                        and result.data
-                        and all(isinstance(chunk, Chunk) for chunk in result.data)
-                    ):
-                        context.add_metadata("corpus", InMemoryCorpusStore(result.data))
+                    await _emit_step_event(
+                        context,
+                        {
+                            "type": "step_complete",
+                            "agent_name": step.agent_name,
+                            "step_id": str(step.step_id),
+                            "index": step_index,
+                            "success": result.success,
+                            "duration_ms": duration_ms,
+                        },
+                    )
+                    step_index += 1
 
                     if not result.success:
                         self.logger.error(
@@ -311,11 +423,70 @@ class GlobalOrchestrator:
                 except Exception as e:
                     self.logger.error("step_execution_failed", step_id=step.step_id, error=str(e))
                     step.status = ExecutionStatus.FAILED
+                    await _emit_step_event(
+                        context,
+                        {
+                            "type": "step_complete",
+                            "agent_name": step.agent_name,
+                            "step_id": str(step.step_id),
+                            "index": step_index,
+                            "success": False,
+                            "error": str(e),
+                        },
+                    )
+                    step_index += 1
                     return AgentResult(success=False, data=None, error=str(e))
         
         # Return final result (last step's result)
         if results:
             final_result = list(results.values())[-1]
+            if final_result.success:
+                query_meta = dict(getattr(workflow_context.query, "metadata", {}) or {})
+                execution_debug = {
+                    "query_transform_skipped": bool(
+                        plan.metadata.get("query_transform_skipped", False)
+                    ),
+                    "query_transform_skip_reason": plan.metadata.get(
+                        "query_transform_skip_reason"
+                    ),
+                    "original_query": (
+                        query_meta.get("original_query_text")
+                        or (
+                            workflow_context.query.text
+                            if workflow_context.query is not None
+                            else None
+                        )
+                    ),
+                    "transformed_query": (
+                        evaluation_payload.get("transformed_query")
+                        or evaluation_payload.get("query")
+                    ),
+                    "retrieval_intent": evaluation_payload.get("retrieval_intent")
+                    or query_meta.get("retrieval_intent"),
+                    "retrieval_strategy": evaluation_payload.get("retrieval_strategy")
+                    or query_meta.get("retrieval_strategy"),
+                    "query_type": evaluation_payload.get("query_type")
+                    or query_meta.get("query_type"),
+                    "rewritten_queries": evaluation_payload.get("rewritten_queries"),
+                    "applied_tools": evaluation_payload.get("applied_tools"),
+                    "transformation_trace": evaluation_payload.get("transformation_trace"),
+                    "keyword_queries": evaluation_payload.get("keyword_queries"),
+                    "semantic_queries": evaluation_payload.get("semantic_queries"),
+                    "decomposed_queries": evaluation_payload.get("decomposed_queries"),
+                    "hyde_used": evaluation_payload.get("hyde_used"),
+                    "retrieved_chunks": evaluation_payload.get("retrieved_chunks"),
+                    "reranked_chunks": evaluation_payload.get("reranked_chunks"),
+                    "retrieval_backend": evaluation_payload.get("retrieval_backend"),
+                    "generation_model": evaluation_payload.get("generation_model"),
+                    "generation_strategy": evaluation_payload.get("generation_strategy"),
+                    "generation_provider": evaluation_payload.get("generation_provider"),
+                    "execution_history": list(workflow_context.execution_history),
+                }
+                final_result.metadata = {
+                    **dict(final_result.metadata or {}),
+                    "evaluation_payload": evaluation_payload,
+                    "execution_debug": execution_debug,
+                }
             return final_result
         
         return AgentResult(success=False, data=None, error="No steps executed")
@@ -364,7 +535,37 @@ class GlobalOrchestrator:
                 base_query = Query(id="", text=query_text)
 
             query_metadata = dict(getattr(base_query, "metadata", {}) or {})
+            query_parameters = dict(getattr(base_query, "parameters", {}) or {})
             upstream_result = dependency_results[-1]
+            transformed_query_text = base_query.text
+
+            normalized_query = getattr(upstream_result, "normalized_query", None)
+            if isinstance(normalized_query, str) and normalized_query.strip():
+                transformed_query_text = normalized_query.strip()
+                query_metadata["normalized_query"] = transformed_query_text
+
+            rewritten_queries = getattr(upstream_result, "rewritten_queries", None)
+            if isinstance(rewritten_queries, list) and rewritten_queries:
+                query_metadata["rewritten_queries"] = [str(query) for query in rewritten_queries]
+
+            keyword_queries = getattr(upstream_result, "keyword_queries", None)
+            if isinstance(keyword_queries, list) and keyword_queries:
+                query_metadata["keyword_queries"] = [str(query) for query in keyword_queries]
+
+            semantic_queries = getattr(upstream_result, "semantic_queries", None)
+            if isinstance(semantic_queries, list) and semantic_queries:
+                query_metadata["semantic_queries"] = [str(query) for query in semantic_queries]
+
+            metadata_filters = getattr(upstream_result, "metadata_filters", None)
+            if isinstance(metadata_filters, dict) and metadata_filters:
+                query_metadata["metadata_filters"] = dict(metadata_filters)
+
+            hypothetical_document = getattr(upstream_result, "hypothetical_document", None)
+            if isinstance(hypothetical_document, str) and hypothetical_document.strip():
+                query_metadata["hypothetical_document"] = hypothetical_document
+
+            if transformed_query_text != base_query.text:
+                query_metadata["original_query_text"] = base_query.text
 
             if hasattr(upstream_result, "retrieval_intent"):
                 query_metadata["retrieval_intent"] = str(
@@ -383,6 +584,9 @@ class GlobalOrchestrator:
                 query_metadata["need_diversity"] = bool(
                     getattr(hints, "use_mmr", False)
                 )
+                query_parameters["top_k"] = int(
+                    getattr(hints, "top_k", query_parameters.get("top_k", 10)) or 10
+                )
                 preferred_document_types = getattr(
                     hints, "preferred_document_types", []
                 ) or []
@@ -397,10 +601,15 @@ class GlobalOrchestrator:
                 if inferred_document_types:
                     query_metadata["document_type"] = str(inferred_document_types[0])
 
+            if hasattr(upstream_result, "retrieval_strategy"):
+                query_metadata["retrieval_strategy"] = str(
+                    getattr(upstream_result, "retrieval_strategy")
+                )
+
             return Query(
                 id=base_query.id,
-                text=base_query.text,
-                parameters=dict(getattr(base_query, "parameters", {}) or {}),
+                text=transformed_query_text,
+                parameters=query_parameters,
                 metadata=query_metadata,
                 created_at=base_query.created_at,
             )
@@ -414,6 +623,11 @@ class GlobalOrchestrator:
 
             if workflow_context.query and "query" not in base_input:
                 base_input["query"] = workflow_context.query.text
+                conversation_history = (
+                    getattr(workflow_context.query, "metadata", {}) or {}
+                ).get("conversation_history")
+                if conversation_history and "conversation_history" not in base_input:
+                    base_input["conversation_history"] = conversation_history
 
             return base_input
 
@@ -430,6 +644,209 @@ class GlobalOrchestrator:
         if is_dataclass(data):
             return asdict(data)
         return data
+
+    @staticmethod
+    def _compact_transformation_trace(raw_trace: Any, limit: int = 10) -> List[Dict[str, Any]]:
+        if not isinstance(raw_trace, list):
+            return []
+        compact: List[Dict[str, Any]] = []
+        for item in raw_trace[:limit]:
+            if not isinstance(item, dict):
+                continue
+            compact.append(
+                {
+                    "tool": str(item.get("tool") or item.get("tool_name") or ""),
+                    "description": str(item.get("description") or ""),
+                }
+            )
+        return compact
+
+    @staticmethod
+    def _format_retrieval_backend(context: Optional[ExecutionContext]) -> Optional[str]:
+        if context is None:
+            return None
+        metadata = dict(getattr(context, "metadata", {}) or {})
+        dense = metadata.get("vector_store_backend")
+        sparse = metadata.get("sparse_store_backend")
+        parts = []
+        if dense:
+            parts.append(str(dense))
+        if sparse:
+            parts.append(str(sparse))
+        if not parts:
+            return None
+        return " + ".join(parts)
+
+    def _capture_evaluation_payload(
+        self,
+        *,
+        evaluation_payload: Dict[str, Any],
+        agent_name: str,
+        step_input_data: Any,
+        result: AgentResult,
+        context: Optional[ExecutionContext] = None,
+    ) -> None:
+        """Preserve the live query payload needed for async evaluation."""
+        if not result.success:
+            return
+
+        if agent_name == "QueryTransformAgent":
+            output = result.data
+            rewritten_queries = getattr(output, "rewritten_queries", None)
+            if isinstance(rewritten_queries, list) and rewritten_queries:
+                evaluation_payload["rewritten_queries"] = [str(item) for item in rewritten_queries]
+            retrieval_intent = getattr(output, "retrieval_intent", None)
+            if retrieval_intent is not None:
+                evaluation_payload["retrieval_intent"] = (
+                    retrieval_intent.value
+                    if hasattr(retrieval_intent, "value")
+                    else str(retrieval_intent)
+                )
+            retrieval_strategy = getattr(output, "retrieval_strategy", None)
+            if retrieval_strategy is not None:
+                evaluation_payload["retrieval_strategy"] = (
+                    retrieval_strategy.value
+                    if hasattr(retrieval_strategy, "value")
+                    else str(retrieval_strategy)
+                )
+            expected_answer_type = getattr(output, "expected_answer_type", None)
+            if expected_answer_type is not None:
+                evaluation_payload["query_type"] = (
+                    expected_answer_type.value
+                    if hasattr(expected_answer_type, "value")
+                    else str(expected_answer_type)
+                )
+            applied_tools = getattr(output, "applied_tools", None)
+            if isinstance(applied_tools, list) and applied_tools:
+                evaluation_payload["applied_tools"] = [str(item) for item in applied_tools]
+            trace = getattr(output, "transformation_trace", None)
+            compact_trace = self._compact_transformation_trace(trace)
+            if compact_trace:
+                evaluation_payload["transformation_trace"] = compact_trace
+            for field in ("keyword_queries", "semantic_queries", "decomposed_queries"):
+                values = getattr(output, field, None)
+                if isinstance(values, list) and values:
+                    evaluation_payload[field] = [str(item) for item in values[:10]]
+            hypothetical_document = getattr(output, "hypothetical_document", None)
+            if isinstance(hypothetical_document, str) and hypothetical_document.strip():
+                evaluation_payload["hyde_used"] = True
+            normalized_query = getattr(output, "normalized_query", None)
+            if isinstance(normalized_query, str) and normalized_query.strip():
+                evaluation_payload["transformed_query"] = normalized_query.strip()
+            return
+
+        if agent_name == "RetrievalAgent" and isinstance(result.data, RetrievalResult):
+            evaluation_payload["query"] = str(
+                getattr(step_input_data, "text", "") or evaluation_payload.get("query") or ""
+            )
+            evaluation_payload["retrieved_chunks"] = self._serialize_chunks_for_evaluation(
+                result.data.chunks
+            )
+            evaluation_payload["retrieval_scores"] = [
+                float(score) for score in list(result.data.scores or [])[:20]
+            ]
+            metadata = dict(result.data.metadata or {})
+            if metadata.get("corpus_id"):
+                evaluation_payload["corpus_id"] = str(metadata["corpus_id"])
+            if metadata.get("document_ids"):
+                evaluation_payload["document_ids"] = [
+                    str(item) for item in metadata["document_ids"][:50]
+                ]
+            retrieval_backend = self._format_retrieval_backend(context)
+            if retrieval_backend:
+                strategy = evaluation_payload.get("retrieval_strategy") or "hybrid"
+                evaluation_payload["retrieval_backend"] = f"{strategy} ({retrieval_backend})"
+            return
+
+        if agent_name == "ReRankingAgent" and isinstance(result.data, RetrievalResult):
+            evaluation_payload["reranked_chunks"] = self._serialize_chunks_for_evaluation(
+                result.data.chunks
+            )
+            evaluation_payload["rerank_scores"] = [
+                float(score) for score in list(result.data.scores or [])[:20]
+            ]
+            return
+
+        if agent_name == "GenerationAgent" and isinstance(result.data, GenerationResult):
+            context_chunks = []
+            if isinstance(step_input_data, dict):
+                context_chunks = list(step_input_data.get("context") or [])
+                if step_input_data.get("query"):
+                    evaluation_payload["query"] = str(step_input_data["query"])
+
+            evaluation_payload["response"] = result.data.text
+            evaluation_payload["citations"] = list(
+                (result.data.metadata or {}).get("source_chunk_ids")
+                or result.data.citations
+                or []
+            )
+            if context_chunks:
+                serialized_context = self._serialize_chunks_for_evaluation(context_chunks)
+                evaluation_payload.setdefault("reranked_chunks", serialized_context)
+                evaluation_payload["context_used"] = self._build_evaluation_context(context_chunks)
+            generation_meta = dict(result.data.metadata or {})
+            if generation_meta.get("model"):
+                evaluation_payload["generation_model"] = str(generation_meta["model"])
+            if generation_meta.get("strategy"):
+                evaluation_payload["generation_strategy"] = str(generation_meta["strategy"])
+            evaluation_payload["generation_provider"] = "ollama"
+
+    @staticmethod
+    def _serialize_chunks_for_evaluation(chunks: List[Any], limit: int = 10) -> List[Dict[str, Any]]:
+        """Convert chunk objects into compact dicts for evaluator inputs."""
+        serialized: List[Dict[str, Any]] = []
+        for chunk in list(chunks or [])[:limit]:
+            if isinstance(chunk, Chunk):
+                serialized.append(
+                    {
+                        "id": chunk.id,
+                        "content": chunk.content,
+                        "document_id": chunk.document_id,
+                        "chunk_index": chunk.chunk_index,
+                        "source": chunk.metadata.get("source") or chunk.metadata.get("filename") or chunk.document_id,
+                        "filename": chunk.metadata.get("filename") or chunk.metadata.get("source"),
+                        "page_start": chunk.metadata.get("page_start"),
+                        "page_end": chunk.metadata.get("page_end"),
+                        "source_url": chunk.metadata.get("source_url") or chunk.metadata.get("page_url"),
+                        "links": chunk.metadata.get("links") or [],
+                    }
+                )
+            elif isinstance(chunk, dict):
+                serialized.append(
+                    {
+                        "id": str(chunk.get("id") or ""),
+                        "content": str(chunk.get("content") or ""),
+                        "document_id": str(chunk.get("document_id") or ""),
+                        "chunk_index": int(chunk.get("chunk_index") or 0),
+                        "source": str(chunk.get("source") or chunk.get("filename") or ""),
+                        "filename": str(chunk.get("filename") or chunk.get("source") or ""),
+                        "page_start": chunk.get("page_start"),
+                        "page_end": chunk.get("page_end"),
+                        "source_url": chunk.get("source_url") or chunk.get("page_url"),
+                        "links": chunk.get("links") or [],
+                    }
+                )
+        return serialized
+
+    @staticmethod
+    def _build_evaluation_context(chunks: List[Any], max_chars: int = 12000) -> str:
+        """Build the exact context string sent into async evaluation."""
+        parts: List[str] = []
+        total_chars = 0
+        for chunk in list(chunks or [])[:10]:
+            if isinstance(chunk, Chunk):
+                chunk_id = chunk.id
+                content = chunk.content
+            else:
+                chunk_id = str(chunk.get("id") or "")
+                content = str(chunk.get("content") or "")
+
+            piece = f"[{chunk_id}] {content.strip()}\n"
+            if total_chars + len(piece) > max_chars:
+                break
+            parts.append(piece)
+            total_chars += len(piece)
+        return "\n".join(parts)
 
     async def coordinate_agents(
         self,

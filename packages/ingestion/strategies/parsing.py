@@ -25,6 +25,13 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from packages.core.context import ExecutionContext
 from packages.core.strategies.base import Strategy
+from packages.ingestion.utils.glyph_repair import repair_pdf_pages
+from packages.ingestion.utils.locators import build_page_boundaries
+from packages.ingestion.utils.html_extraction import extract_html_to_markdown
+from packages.ingestion.utils.text_preservation import (
+    detect_encoding_and_read,
+    preserve_parsed_text,
+)
 from packages.shared.types import Document
 
 
@@ -51,12 +58,13 @@ def _to_document(
         "parser_strategy": parser_strategy,
         "output_format": output_format,
         "chunking_hint": chunking_hint,
+        "unicode_normalized": "nfc",
     }
     if extra_metadata:
         meta.update(extra_metadata)
     return Document(
         id=str(uuid.uuid4()),
-        content=text,
+        content=preserve_parsed_text(text),
         metadata=meta,
         source=source,
     )
@@ -69,6 +77,15 @@ def _partition_unstructured(path: str, strategy: str = "auto", **extra: Any) -> 
     return "\n\n".join(str(el) for el in elements if str(el).strip())
 
 
+def _partition_docx(path: str, **extra: Any) -> Tuple[str, Dict[str, Any]]:
+    """Partition Word documents into flat text for character-offset citations."""
+    from unstructured.partition.docx import partition_docx
+
+    elements = partition_docx(filename=path, **extra)
+    text = "\n\n".join(str(el) for el in elements if str(el).strip())
+    return text, {"library": "unstructured", "partition": "docx"}
+
+
 def _unstructured_pdf_extras_missing(exc: BaseException) -> bool:
     msg = str(exc).lower()
     return "partition_pdf" in msg or "unstructured[pdf]" in msg
@@ -78,7 +95,8 @@ def _fallback_pdf_text(path: str) -> str:
     md = _marker_pdf_to_text(path)
     if md:
         return md
-    return _pypdf_fast_text(path)
+    text, _, _ = _pdf_pages_and_boundaries(path)
+    return text
 
 
 def _partition_with_pdf_fallback(
@@ -91,6 +109,9 @@ def _partition_with_pdf_fallback(
     marker / ``pypdf`` so parsing still succeeds on a stock install.
     """
     ext = Path(path).suffix.lower()
+    if ext in (".doc", ".docx"):
+        return _partition_docx(path, **extra)
+
     attempts = [strategy]
     if strategy in ("fast", "hi_res"):
         attempts.append("auto")
@@ -110,10 +131,13 @@ def _partition_with_pdf_fallback(
             raise
     if ext == ".pdf":
         text = _fallback_pdf_text(path)
+        _, page_boundaries, num_pages = _pdf_pages_and_boundaries(path)
         return text, {
             "library": "pypdf",
             "partition": strategy,
             "fallback": "unstructured_pdf_extras_missing",
+            "page_boundaries": page_boundaries,
+            "num_pages": num_pages,
         }
     if last_exc is not None:
         raise last_exc
@@ -129,19 +153,44 @@ def _tika_extract(path: str, server_endpoint: Optional[str] = None) -> str:
     return (parsed.get("content") or "").strip()
 
 
-def _pypdf_fast_text(path: str) -> str:
+def _pypdf_pages_and_boundaries(path: str) -> Tuple[str, List[Dict[str, int]], int]:
+    """Extract PDF text with per-page char boundaries using pypdf."""
     from pypdf import PdfReader
 
     reader = PdfReader(path)
-    return "\n\n".join((p.extract_text() or "") for p in reader.pages)
+    pages_text = [(page.extract_text() or "") for page in reader.pages]
+    full_text, page_boundaries = build_page_boundaries(pages_text)
+    return full_text.strip(), page_boundaries, len(reader.pages)
 
 
-def _pdfplumber_tables_and_text(path: str) -> Tuple[str, str]:
-    """Return (full page text joined, tables section as CSV-like blocks)."""
+def _pymupdf_pages_and_boundaries(path: str) -> Tuple[str, List[Dict[str, int]], int]:
+    """Extract PDF text with per-page char boundaries using PyMuPDF (fitz).
+
+    PyMuPDF preserves currency, Greek, and sub/superscript glyphs more reliably
+    than pypdf for PDFs that embed custom or subset fonts. Text is also repaired
+    for known broken fonts (e.g. legacy rupee fonts that emit "`" for ₹).
+    """
+    text, page_boundaries, num_pages, _stats = repair_pdf_pages(path)
+    return text, page_boundaries, num_pages
+
+
+def _pdf_pages_and_boundaries(path: str) -> Tuple[str, List[Dict[str, int]], int]:
+    """Extract PDF text, preferring PyMuPDF and falling back to pypdf."""
+    try:
+        text, boundaries, num_pages = _pymupdf_pages_and_boundaries(path)
+        if text.strip():
+            return text, boundaries, num_pages
+    except Exception:
+        pass
+    return _pypdf_pages_and_boundaries(path)
+
+
+def _pdfplumber_tables_and_text(path: str) -> Tuple[str, str, List[Dict[str, int]]]:
+    """Return (full page text joined, tables section, page_boundaries)."""
     try:
         import pdfplumber
     except ImportError:
-        return "", ""
+        return "", "", []
 
     texts: List[str] = []
     table_blocks: List[str] = []
@@ -151,7 +200,9 @@ def _pdfplumber_tables_and_text(path: str) -> Tuple[str, str]:
             for table in page.extract_tables() or []:
                 rows = ["\t".join(str(c if c is not None else "") for c in row) for row in table]
                 table_blocks.append("\n".join(rows))
-    return "\n\n".join(texts), "\n\n--- TABLE ---\n\n".join(table_blocks) if table_blocks else ""
+    body_text, page_boundaries = build_page_boundaries(texts)
+    tables = "\n\n--- TABLE ---\n\n".join(table_blocks) if table_blocks else ""
+    return body_text, tables, page_boundaries
 
 
 def _marker_pdf_to_text(path: str) -> Optional[str]:
@@ -251,28 +302,67 @@ class PyPDFParser(ParserStrategy):
         documents: List[Document] = []
         for path in paths:
             reader = pypdf.PdfReader(path)
-            pages_text: List[str] = []
-            for page in reader.pages:
-                text = page.extract_text() or ""
-                pages_text.append(text)
-
-            full_text = "\n".join(pages_text).strip()
+            pages_text = [(page.extract_text() or "") for page in reader.pages]
+            full_text, page_boundaries = build_page_boundaries(pages_text)
             meta = reader.metadata or {}
 
             documents.append(
                 Document(
                     id=path,
-                    content=full_text,
+                    content=preserve_parsed_text(full_text.strip()),
                     source=path,
                     metadata={
                         "num_pages": len(reader.pages),
+                        "page_boundaries": page_boundaries,
                         "title": meta.get("/Title", ""),
                         "author": meta.get("/Author", ""),
+                        "unicode_normalized": "nfc",
                     },
                 )
             )
 
         return documents
+
+
+class PyMuPDFParser(ParserStrategy):
+    """PyMuPDF (fitz) PDF parser — faithful Unicode/symbol extraction.
+
+    Preferred for PDFs with currency, Greek, or sub/superscript glyphs that pypdf
+    tends to drop. Falls back to pypdf when PyMuPDF is unavailable or yields no text.
+    """
+
+    def __init__(self, config: Dict[str, Any]) -> None:
+        super().__init__(name="pymupdf", config=config)
+
+    async def execute(self, input_data: Any, context: ExecutionContext) -> List[Document]:
+        path = _as_path(input_data)
+
+        def _load() -> List[Document]:
+            try:
+                text, page_boundaries, num_pages, stats = repair_pdf_pages(path)
+                library = "pymupdf"
+            except Exception:
+                text, page_boundaries, num_pages = _pypdf_pages_and_boundaries(path)
+                stats = None
+                library = "pypdf_pymupdf_fallback"
+            extra_metadata: Dict[str, Any] = {
+                "library": library,
+                "page_boundaries": page_boundaries,
+                "num_pages": num_pages,
+            }
+            if stats is not None and stats.applied:
+                extra_metadata["glyph_repair_chars"] = stats.chars_remapped
+                extra_metadata["glyph_repair_fonts"] = stats.fonts_repaired
+            return [
+                _to_document(
+                    source=path,
+                    text=text,
+                    parser_strategy=self.name,
+                    extra_metadata=extra_metadata,
+                )
+            ]
+
+        return await asyncio.to_thread(_load)
 
 
 class UnstructuredParser(ParserStrategy):
@@ -335,12 +425,18 @@ class PdfPlumberParser(ParserStrategy):
         path = _as_path(input_data)
 
         def _load() -> List[Document]:
-            body, tables = _pdfplumber_tables_and_text(path)
+            body, tables, page_boundaries = _pdfplumber_tables_and_text(path)
             if not body.strip() and not tables.strip():
                 text, meta = _partition_with_pdf_fallback(
                     path, "hi_res", pdf_infer_table_structure=True
                 )
-                meta = {**meta, "fallback": "pdfplumber_missing_or_empty"}
+                _, fallback_boundaries, num_pages = _pdf_pages_and_boundaries(path)
+                meta = {
+                    **meta,
+                    "fallback": "pdfplumber_missing_or_empty",
+                    "page_boundaries": fallback_boundaries,
+                    "num_pages": num_pages,
+                }
                 return [
                     _to_document(
                         source=path,
@@ -360,7 +456,11 @@ class PdfPlumberParser(ParserStrategy):
                     parser_strategy=self.name,
                     output_format="text_and_dataframe",
                     chunking_hint="tables",
-                    extra_metadata={"library": "pdfplumber"},
+                    extra_metadata={
+                        "library": "pdfplumber",
+                        "page_boundaries": page_boundaries,
+                        "num_pages": len(page_boundaries),
+                    },
                 )
             ]
 
@@ -379,34 +479,50 @@ class MarkerTxtParser(ParserStrategy):
 
         def _load() -> List[Document]:
             lib = "marker_or_txt"
+            page_boundaries: List[Dict[str, int]] = []
+            num_pages = 0
+            encoding_used = None
+            extra_from_html: Optional[Dict[str, Any]] = None
             if ext in (".md", ".markdown"):
-                text = Path(path).read_text(encoding=str(self.config.get("encoding", "utf-8")), errors="replace")
+                text, encoding_used = detect_encoding_and_read(Path(path))
                 lib = "stdlib_markdown"
             elif ext in (".html", ".htm", ".xhtml"):
-                text = Path(path).read_text(encoding=str(self.config.get("encoding", "utf-8")), errors="replace")
-                lib = "stdlib_html"
+                text, html_meta = extract_html_to_markdown(Path(path))
+                lib = "html_extraction"
+                encoding_used = html_meta.get("encoding_used")
+                extra_from_html = html_meta
             elif ext == ".pdf":
                 md = _marker_pdf_to_text(path)
                 if md:
                     text = md
                     lib = "marker_pdf"
                 else:
-                    text = _pypdf_fast_text(path)
-                    lib = "pypdf_marker_fallback"
+                    text, page_boundaries, num_pages = _pdf_pages_and_boundaries(path)
+                    lib = "pdf_text_marker_fallback"
             elif ext in (".doc", ".docx"):
                 text, doc_meta = _partition_with_pdf_fallback(path, "fast")
                 lib = str(doc_meta.get("library", "unstructured"))
             else:
-                text = Path(path).read_text(encoding=str(self.config.get("encoding", "utf-8")), errors="replace")
+                text, encoding_used = detect_encoding_and_read(Path(path))
                 lib = "stdlib_text"
+            extra_metadata: Dict[str, Any] = {"library": lib}
+            if encoding_used:
+                extra_metadata["encoding_used"] = encoding_used
+            if extra_from_html:
+                extra_metadata.update(extra_from_html)
+            if ext == ".pdf" and page_boundaries:
+                extra_metadata["page_boundaries"] = page_boundaries
+                extra_metadata["num_pages"] = num_pages
+            html_output = ext in (".md", ".markdown", ".html", ".htm", ".xhtml")
+            html_chunk_hint = "structure_aware" if ext in (".html", ".htm", ".xhtml") else "general"
             return [
                 _to_document(
                     source=path,
                     text=text,
                     parser_strategy=self.name,
-                    output_format="markdown" if ext in (".md", ".markdown") else "text",
-                    extra_metadata={"library": lib},
-                    chunking_hint="general",
+                    output_format="markdown" if html_output else "text",
+                    extra_metadata=extra_metadata,
+                    chunking_hint=html_chunk_hint,
                 )
             ]
 
@@ -441,8 +557,13 @@ class PyTesseractParser(ParserStrategy):
                     img = Image.open(io.BytesIO(pix.tobytes("png")))
                     parts.append(pytesseract.image_to_string(img, lang=lang) or "")
                 doc.close()
-                text = "\n\n".join(parts)
-                meta = {"library": "pytesseract+pymupdf", "page_count": len(parts)}
+                text, page_boundaries = build_page_boundaries(parts)
+                meta = {
+                    "library": "pytesseract+pymupdf",
+                    "page_count": len(parts),
+                    "page_boundaries": page_boundaries,
+                    "num_pages": len(parts),
+                }
             else:
                 img = Image.open(path)
                 text = pytesseract.image_to_string(img, lang=lang) or ""
@@ -529,7 +650,7 @@ class CompositePdfMixParser(ParserStrategy):
                     body, _ = _partition_with_pdf_fallback(path, "fast")
             else:
                 body, _ = _partition_with_pdf_fallback(path, "fast")
-            _, tables = _pdfplumber_tables_and_text(path)
+            _, tables, _ = _pdfplumber_tables_and_text(path)
             if not tables.strip():
                 tables, _ = _partition_with_pdf_fallback(
                     path, "hi_res", pdf_infer_table_structure=True
@@ -554,6 +675,31 @@ class CompositePdfMixParser(ParserStrategy):
         return await asyncio.to_thread(_load)
 
 
+class HtmlParser(ParserStrategy):
+    """HTML — extract main content, card JSON, and heading-structured markdown."""
+
+    def __init__(self, config: Dict[str, Any]) -> None:
+        super().__init__(name="html_parser", config=config)
+
+    async def execute(self, input_data: Any, context: ExecutionContext) -> List[Document]:
+        path = _as_path(input_data)
+
+        def _load() -> List[Document]:
+            text, meta = extract_html_to_markdown(Path(path))
+            return [
+                _to_document(
+                    source=path,
+                    text=text,
+                    parser_strategy=self.name,
+                    output_format="markdown",
+                    chunking_hint="html_aware",
+                    extra_metadata=meta,
+                )
+            ]
+
+        return await asyncio.to_thread(_load)
+
+
 class TextParser(ParserStrategy):
     """Plain text files."""
 
@@ -564,14 +710,13 @@ class TextParser(ParserStrategy):
         path = _as_path(input_data)
 
         def _load() -> List[Document]:
-            enc = self.config.get("encoding", "utf-8")
-            text = Path(path).read_text(encoding=str(enc), errors="replace")
+            text, encoding_used = detect_encoding_and_read(Path(path))
             return [
                 _to_document(
                     source=path,
                     text=text,
                     parser_strategy=self.name,
-                    extra_metadata={"library": "stdlib"},
+                    extra_metadata={"library": "stdlib", "encoding_used": encoding_used},
                 )
             ]
 
@@ -593,8 +738,8 @@ class JsonParser(ParserStrategy):
                 tree = ET.parse(path)
                 text = ET.tostring(tree.getroot(), encoding="unicode", method="xml")
             else:
-                with open(path, encoding="utf-8", errors="replace") as f:
-                    text = json.dumps(json.load(f), indent=2, ensure_ascii=False)
+                raw_text, _ = detect_encoding_and_read(Path(path))
+                text = json.dumps(json.loads(raw_text), indent=2, ensure_ascii=False)
             return [
                 _to_document(
                     source=path,

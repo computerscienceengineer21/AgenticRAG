@@ -19,6 +19,7 @@ INDEX_BODY = {
     "mappings": {
         "properties": {
             "chunk_id": {"type": "keyword"},
+            "corpus_id": {"type": "keyword"},
             "document_id": {"type": "keyword"},
             "chunk_index": {"type": "integer"},
             "content": {"type": "text"},
@@ -86,6 +87,7 @@ class ElasticsearchSparseStore:
     def _to_source(chunk: Chunk) -> Dict[str, Any]:
         return {
             "chunk_id": chunk.id,
+            "corpus_id": (chunk.metadata or {}).get("corpus_id"),
             "document_id": chunk.document_id,
             "chunk_index": chunk.chunk_index,
             "content": chunk.content,
@@ -100,7 +102,10 @@ class ElasticsearchSparseStore:
             content=str(source.get("content", "")),
             document_id=str(source.get("document_id", "")),
             chunk_index=int(source.get("chunk_index", 0)),
-            metadata=dict(source.get("metadata") or {}),
+            metadata={
+                **dict(source.get("metadata") or {}),
+                **({"corpus_id": str(source.get("corpus_id"))} if source.get("corpus_id") is not None else {}),
+            },
         )
 
     def index_chunks(
@@ -177,7 +182,20 @@ class ElasticsearchSparseStore:
         ]
         if metadata_filters:
             for key, value in metadata_filters.items():
-                must.append({"term": {f"metadata.{key}": str(value)}})
+                if value is None:
+                    continue
+                field_key = (
+                    key
+                    if key in {"corpus_id", "document_id", "chunk_id", "chunk_index"}
+                    else f"metadata.{key}"
+                )
+                if isinstance(value, (list, tuple, set)):
+                    values = [str(item) for item in value if item is not None]
+                    if not values:
+                        continue
+                    must.append({"terms": {field_key: values}})
+                else:
+                    must.append({"term": {field_key: str(value)}})
 
         body = {
             "size": top_k,
@@ -191,6 +209,29 @@ class ElasticsearchSparseStore:
             score = float(hit.get("_score") or 0.0)
             ranked.append((self._hit_to_chunk(hit), score))
         return ranked
+
+    def delete_by_document_id(self, document_id: str) -> int:
+        """Delete all indexed chunks for ``document_id``."""
+        if not document_id.strip():
+            return 0
+
+        client = self._get_client()
+        if not client.indices.exists(index=self.index_name):
+            return 0
+
+        response = client.delete_by_query(
+            index=self.index_name,
+            body={"query": {"term": {"document_id": document_id}}},
+            refresh=True,
+        )
+        deleted = int(response.get("deleted", 0) or 0)
+        logger.info(
+            "elasticsearch_document_deleted",
+            document_id=document_id,
+            deleted=deleted,
+            index=self.index_name,
+        )
+        return deleted
 
     @classmethod
     def from_settings(cls) -> "ElasticsearchSparseStore":

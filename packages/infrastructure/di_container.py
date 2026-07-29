@@ -32,6 +32,7 @@ from packages.ingestion.sparse_index_agent import SparseIndexAgent
 from packages.ingestion.vector_store_agent import VectorStoreAgent
 from packages.ingestion.parsing_agent import ParsingAgent
 from packages.observability.config import ObservabilityConfig, load_observability_config
+from packages.observability.evaluation.async_query_evaluator import AsyncQueryEvaluator
 from packages.observability.evaluation.dataset_generator import DatasetGenerator
 from packages.observability.evaluation.pipeline import EvaluationPipeline
 from packages.observability.experiments.tracker import ExperimentTracker
@@ -166,6 +167,16 @@ class ObservabilityModule(Module):
         """Provide experiment tracker."""
         return ExperimentTracker(storage_path=obs_config.experiment.storage_path)
 
+    @provider
+    @singleton
+    def provide_async_query_evaluator(
+        self,
+        obs_manager: ObservabilityManager,
+        obs_config: ObservabilityConfig,
+    ) -> AsyncQueryEvaluator:
+        """Provide async per-query evaluator for live traffic."""
+        return AsyncQueryEvaluator(obs_manager, obs_config)
+
 
 # ---------------------------------------------------------------------------
 # Core Module
@@ -284,6 +295,16 @@ class ObservabilityModule(Module):
     ) -> ExperimentTracker:
         """Provide experiment tracker."""
         return ExperimentTracker(storage_path=obs_config.experiment.storage_path)
+
+    @provider
+    @singleton
+    def provide_async_query_evaluator(
+        self,
+        obs_manager: ObservabilityManager,
+        obs_config: ObservabilityConfig,
+    ) -> AsyncQueryEvaluator:
+        """Provide async per-query evaluator for live traffic."""
+        return AsyncQueryEvaluator(obs_manager, obs_config)
 
 
 # ---------------------------------------------------------------------------

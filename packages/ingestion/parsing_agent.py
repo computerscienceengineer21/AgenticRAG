@@ -7,12 +7,14 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Union
 
+from opentelemetry import trace
 from packages.core.agents.base import BaseAgent
 from packages.core.agents.capability import AgentCapability
 from packages.core.context import ExecutionContext
 from packages.core.metrics import MetricsCollector
 from packages.core.registry import StrategyRegistry, ToolRegistry
-from packages.observability.decorators import trace_ingestion
+from packages.observability.attributes import SpanAttributes
+from packages.observability.decorators import trace_agent, trace_ingestion
 from packages.shared.types import AgentInput, AgentResult, Document
 
 
@@ -54,6 +56,13 @@ class ParsingAgent(BaseAgent):
             raise ValueError("Each Document must set `source` or metadata['path']")
         return str(path)
 
+    @staticmethod
+    def _set_span_attr(key: str, value: Any) -> None:
+        span = trace.get_current_span()
+        if span and span.is_recording():
+            span.set_attribute(key, value)
+
+    @trace_agent(name="ParsingAgent")
     async def _execute_internal(
         self,
         input_data: AgentInput,
@@ -81,6 +90,13 @@ class ParsingAgent(BaseAgent):
         strategy_config: Dict[str, Any] = {**input_data.parameters}
         strategy_config.pop("strategy", None)
         strategy = strategy_class(config=strategy_config)
+        self._set_span_attr(SpanAttributes.INGESTION_EXECUTOR, "ParsingAgent")
+        self._set_span_attr(SpanAttributes.INGESTION_EXECUTED_STRATEGY, strategy_name)
+        self._set_span_attr(SpanAttributes.INGESTION_PARSER_STRATEGY, strategy_name)
+        if input_data.metadata.get("step_id"):
+            self._set_span_attr(SpanAttributes.PLAN_ID, str(input_data.metadata.get("plan_id", "")))
+            self._set_span_attr(SpanAttributes.PLAN_STEP_NAME, str(input_data.metadata.get("step_id", "")))
+            self._set_span_attr(SpanAttributes.PLAN_STEP_AGENT, str(input_data.metadata.get("step_agent", "")))
 
         parsed_documents: List[Document] = []
         for doc in documents:
@@ -91,6 +107,11 @@ class ParsingAgent(BaseAgent):
                 return AgentResult(success=False, data=None, error=str(e))
 
             for out in output_docs:
+                out.id = doc.id
+                out.metadata = {
+                    **dict(doc.metadata or {}),
+                    **dict(out.metadata or {}),
+                }
                 out.metadata.setdefault("resolved_parser_registry_key", strategy_name)
                 out.metadata.setdefault("parser_executor", "ParsingAgent")
             parsed_documents.extend(output_docs)

@@ -13,6 +13,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import structlog
+import asyncio
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 from packages.observability.middleware import instrument_fastapi
@@ -24,6 +25,7 @@ from apps.api.routes import health, ingestion, query
 from packages.infrastructure.di_container import get_injector
 from packages.observability.config import load_observability_config
 from packages.observability.manager import setup_observability
+from packages.retrieval.model_prewarm import prewarm_models
 from packages.shared.config import get_settings
 
 logger = structlog.get_logger(__name__)
@@ -50,6 +52,17 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # ---- 3. DI container -----------------------------------------------
     injector = get_injector()
     app.state.injector = injector
+
+    settings = get_settings()
+    if settings.api.prewarm_models:
+        try:
+            prewarm_summary = await asyncio.to_thread(
+                prewarm_models,
+                embedding_model="BAAI/bge-m3",
+            )
+            app.state.model_prewarm = prewarm_summary
+        except Exception as exc:
+            logger.warning("model_prewarm_failed", error=str(exc))
 
     logger.info("application_started")
 

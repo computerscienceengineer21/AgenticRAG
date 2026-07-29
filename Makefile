@@ -1,7 +1,8 @@
-.PHONY: help install dev-install test test-unit test-integration test-e2e test-coverage lint format typecheck check run-api run-api-prod dev-up run-worker run-scheduler run-phoenix run-phoenix-logs stop-phoenix eval eval-generate failures migrate clean docs
+.PHONY: help setup install dev-install test test-unit test-integration test-e2e test-coverage lint format typecheck check run-api run-api-prod dev-up run-worker run-scheduler run-phoenix run-phoenix-logs stop-phoenix eval eval-generate failures migrate clean docs
 
 help:
 	@echo "Available commands:"
+	@echo "  setup            Bootstrap the full local project from scratch"
 	@echo "  install          Install production dependencies"
 	@echo "  dev-install      Install all dependencies including dev"
 	@echo "  test             Run all tests"
@@ -28,6 +29,9 @@ help:
 	@echo "  clean            Clean temporary files"
 	@echo "  docs             Build documentation"
 
+setup:
+	bash scripts/setup.sh
+
 install:
 	uv pip install -e .
 
@@ -36,7 +40,6 @@ dev-install:
 
 test:
 	pytest
-
 test-unit:
 	pytest tests/unit -v
 

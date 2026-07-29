@@ -1,147 +1,54 @@
-# Agentic RAG Platform
+# AgenticRAG Docs
 
-Welcome to the Agentic RAG Platform documentation!
+This documentation set tracks the current codebase instead of the original scaffold.
 
-## What is Agentic RAG?
+## Runtime Overview
 
-The Agentic RAG Platform is an enterprise-grade system for building intelligent Retrieval-Augmented Generation (RAG) applications. It combines the power of large language models with intelligent document retrieval to provide accurate, contextual responses.
+The active runtime is centered around `apps/api/main.py` and the packages under `packages/`.
 
-## Key Features
+- The public surface is a FastAPI app mounted under `/api/v1`.
+- Query execution flows through the orchestrator, retrieval pipeline, reranking, and generation.
+- Ingestion flows through the orchestrator, planner, parsing, chunking, and embedding stages.
+- Observability is bootstrapped at app startup and exports traces and evaluation data to Phoenix and OpenTelemetry.
 
-### 🎯 Intelligent Orchestration
-- Adaptive query planning
-- Dynamic pipeline selection
-- Optimized execution strategies
+## Current Local Stack
 
-### 🔌 Plugin Architecture
-- Runtime-extensible components
-- Custom strategy implementations
-- Easy integration of new models
+The main local development path today is:
 
-### 🚀 Production-Ready
-- Type-safe codebase
-- Comprehensive testing
-- Observability built-in
-- Scalable architecture
+- API service in `apps/api`
+- Qdrant for vector retrieval
+- Elasticsearch for sparse retrieval
+- Arize Phoenix for tracing and evaluation visibility
+- Optional local Ollama models for generation, embeddings, and evaluation judges
 
-### 📊 Experiment Framework
-- A/B testing support
-- Performance benchmarking
-- Reproducible experiments
+## Stable Entry Points
 
-### 🔄 Multiple Strategies
-- **Parsing**: PyPDF, Unstructured, OCR, Tika
-- **Chunking**: Fixed, Semantic, Hierarchical, Agentic
-- **Embedding**: OpenAI, BGE, Qwen, Nomic
-- **Retrieval**: Dense, Sparse, Hybrid, Graph, ColBERT
-- **Reranking**: Cross-Encoder, LLM, ColBERT, FlashRank
-- **Generation**: Standard, Structured, Citation
-- **Evaluation**: RAGAS, Hallucination Detection, Human
+- [Quick Start](QUICKSTART.md)
+- [Ingestion Architecture](ingestion-architecture-current.md)
+- [Query Pipeline Execution Flow](Query%20pipeline(execution%20flow).md)
+- [Document Ingestion Execution Flow](Document%20ingestion(execution%20flow).md)
+- [Query Transform Agent](query_transform_agent.md)
+- [Observability](observability.md)
 
-## Quick Start
+## API Surface
 
-### Installation
+The current API routes are mounted under `/api/v1`:
 
-```bash
-# Install uv
-curl -LsSf https://astral.sh/uv/install.sh | sh
+- `GET /health`
+- `GET /ready`
+- `GET /live`
+- `POST /query`
+- `GET /query/{query_id}`
+- `POST /ingest`
+- `POST /ingest/upload`
+- `GET /ingest/{ingestion_id}`
 
-# Clone repository
-git clone <repository-url>
-cd agentic-rag
+`GET /query/{query_id}` currently returns a minimal placeholder status payload rather than persisted execution state.
 
-# Run setup script
-./scripts/setup.sh
-```
+## Documentation Policy
 
-### Basic Usage
+These docs are intended to stay code-grounded:
 
-```python
-from packages.orchestration import GlobalOrchestrator
-from packages.shared.types import Query
-
-# Create query
-query = Query(id="1", text="What is machine learning?")
-
-# Execute query
-result = await orchestrator.execute_query(query)
-
-print(result.data)
-```
-
-### API Usage
-
-```bash
-# Start API server
-make run-api
-
-# Query endpoint
-curl -X POST http://localhost:8000/api/v1/query \
-  -H "Content-Type: application/json" \
-  -d '{"query": "What is machine learning?"}'
-```
-
-## Architecture
-
-The platform follows Clean Architecture, Hexagonal Architecture, and Domain-Driven Design principles:
-
-- **Core Layer**: Domain entities and business logic
-- **Application Layer**: Use cases and orchestration
-- **Infrastructure Layer**: External integrations
-- **Presentation Layer**: API and interfaces
-
-See [Architecture Documentation](architecture/overview.md) for details.
-
-## Components
-
-### Global Orchestrator
-Central coordinator for all agent executions.
-
-### Planner Agent
-Intelligent execution planning and optimization.
-
-### Decision Engine
-Policy-based routing and strategy selection.
-
-### Agents
-- **Parsing Agent**: Document parsing
-- **Chunking Agent**: Document chunking
-- **Embedding Agent**: Embedding generation
-- **Retrieval Agent**: Document retrieval
-- **Reranking Agent**: Result reranking
-- **Generation Agent**: Response generation
-- **Evaluation Agent**: Response evaluation
-
-## Use Cases
-
-### Document Q&A
-Build intelligent question-answering systems over your documents.
-
-### Knowledge Base Search
-Create powerful search experiences with semantic understanding.
-
-### Content Generation
-Generate contextual content based on retrieved information.
-
-### Research Assistant
-Build AI assistants that can reason over large document collections.
-
-## Next Steps
-
-- [Ingestion Architecture (Current)](ingestion-architecture-current.md)
-- [Installation Guide](getting-started/installation.md)
-- [Quick Start Tutorial](getting-started/quickstart.md)
-- [Architecture Overview](architecture/overview.md)
-- [API Reference](api/rest.md)
-- [Creating Plugins](plugins/creating.md)
-- [Delivery Tracker](tracker.md)
-
-## Community
-
-- **GitHub**: [Repository Link]
-- **Discord**: [Discord Link]
-- **Documentation**: [Docs Link]
-
-## License
-
-[Your License]
+- Keep operational and architecture docs that map directly to current code paths.
+- Prefer the README or focused docs over historical delivery trackers.
+- Remove speculative or scaffold-era docs when they stop matching the repository.

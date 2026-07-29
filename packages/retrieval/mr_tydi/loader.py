@@ -7,7 +7,6 @@ from typing import Dict, List, Literal, Optional, Set
 
 from datasets import load_dataset
 
-from packages.retrieval.corpus_store import InMemoryCorpusStore
 from packages.shared.types import Chunk, Query
 
 # Parquet layout: castorini/mr-tydi{,-corpus} @ refs/convert/parquet
@@ -180,6 +179,7 @@ class MrTydiRetrievalBenchmark:
     corpus_mode: CorpusMode = "gold"
     corpus_limit: int = 5_000
     max_corpus_shards: int = 5
+    corpus_id: str = "mr-tydi"
     chunks: List[Chunk] = field(default_factory=list)
     queries: List[Query] = field(default_factory=list)
     gold_doc_ids: Dict[str, Set[str]] = field(default_factory=dict)
@@ -207,11 +207,15 @@ class MrTydiRetrievalBenchmark:
                     id=qid,
                     text=str(row["query"]).strip(),
                     metadata={
+                        "corpus_id": self.corpus_id,
                         "language": self.language,
                         "split": self.split,
                         "num_relevant": len(gold_ids),
                         "query_type": "fact",
                         "document_type": "unstructured",
+                        "metadata_filters": {
+                            "corpus_id": self.corpus_id,
+                        },
                     },
                 )
             )
@@ -244,7 +248,10 @@ class MrTydiRetrievalBenchmark:
                     content=content,
                     document_id=docid,
                     chunk_index=0,
-                    metadata={"language": self.language},
+                    metadata={
+                        "corpus_id": self.corpus_id,
+                        "language": self.language,
+                    },
                 )
             )
 
@@ -261,6 +268,3 @@ class MrTydiRetrievalBenchmark:
             if gold and gold.issubset(indexed):
                 hit += 1
         return hit / len(self.queries)
-
-    def to_corpus(self) -> InMemoryCorpusStore:
-        return InMemoryCorpusStore(self.chunks)

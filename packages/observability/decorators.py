@@ -39,6 +39,7 @@ from __future__ import annotations
 import functools
 import time
 from collections.abc import Callable
+from numbers import Real
 from typing import Any, TypeVar
 
 import structlog
@@ -94,6 +95,20 @@ def _estimate_llm_cost(provider: str, model: str, input_tokens: int, output_toke
         return round(cost, 6)
     except Exception:
         return 0.0
+
+
+def _coerce_token_count(value: Any) -> int:
+    """Return a safe integer token count for real numeric values only."""
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, Real):
+        return max(0, int(value))
+    if isinstance(value, str):
+        try:
+            return max(0, int(value.strip()))
+        except ValueError:
+            return 0
+    return 0
 
 
 def _get_manager():
@@ -234,7 +249,7 @@ def trace_tool[F: Callable[..., Any]](func: F) -> F:
 
                 if result is not None:
                     sb.set(SpanAttributes.TOOL_SUCCESS, getattr(result, "success", True))
-                    tokens = getattr(result, "tokens_used", 0)
+                    tokens = _coerce_token_count(getattr(result, "tokens_used", 0))
                     if tokens:
                         sb.set(SpanAttributes.TOOL_TOKENS_USED, tokens)
                     error = getattr(result, "error", None)
@@ -317,7 +332,7 @@ def trace_llm(
                     sb.set(SpanAttributes.LLM_LATENCY_MS, round(latency_ms, 2))
 
                     if result is not None:
-                        tokens = getattr(result, "tokens_used", 0)
+                        tokens = _coerce_token_count(getattr(result, "tokens_used", 0))
                         if tokens:
                             sb.set(SpanAttributes.LLM_TOKENS_TOTAL, tokens)
                         finish_reason = getattr(result, "finish_reason", "")
@@ -325,8 +340,12 @@ def trace_llm(
                             sb.set(SpanAttributes.LLM_FINISH_REASON, finish_reason)
                         
                         # Cost tracking
-                        input_tokens = getattr(result, "input_tokens", 0) or getattr(result, "tokens_input", 0)
-                        output_tokens = getattr(result, "output_tokens", 0) or getattr(result, "tokens_output", 0)
+                        input_tokens = _coerce_token_count(getattr(result, "input_tokens", 0))
+                        if input_tokens == 0:
+                            input_tokens = _coerce_token_count(getattr(result, "tokens_input", 0))
+                        output_tokens = _coerce_token_count(getattr(result, "output_tokens", 0))
+                        if output_tokens == 0:
+                            output_tokens = _coerce_token_count(getattr(result, "tokens_output", 0))
                         if input_tokens:
                             sb.set(SpanAttributes.LLM_TOKENS_INPUT, input_tokens)
                         if output_tokens:

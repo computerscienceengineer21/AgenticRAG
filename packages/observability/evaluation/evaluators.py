@@ -151,20 +151,20 @@ class RetrievalRelevanceEvaluator(BaseEvaluator):
             return EvaluationResult(
                 sample_id=sample.sample_id,
                 evaluator_name=self.name,
-                score=0.0,
+                score=None,
                 passed=False,
                 explanation="No chunks retrieved.",
+                metadata={"error": "No chunks retrieved."},
             )
 
         if self._llm is None:
-            # Fallback to heuristic
-            score = 1.0
             return EvaluationResult(
                 sample_id=sample.sample_id,
                 evaluator_name=self.name,
-                score=score,
-                passed=score >= self._threshold,
-                explanation="Heuristic: chunks present (no LLM client provided).",
+                score=None,
+                passed=False,
+                explanation="LLM client is required for retrieval relevance evaluation.",
+                metadata={"error": "LLM client is required for retrieval relevance evaluation."},
             )
 
         context_text = "\n\n".join([
@@ -191,9 +191,10 @@ class RetrievalRelevanceEvaluator(BaseEvaluator):
             return EvaluationResult(
                 sample_id=sample.sample_id,
                 evaluator_name=self.name,
-                score=0.0,
+                score=None,
                 passed=False,
                 explanation=f"LLM Evaluation failed: {exc}",
+                metadata={"error": f"LLM Evaluation failed: {exc}"},
             )
 
 
@@ -221,27 +222,30 @@ class HallucinationEvaluator(BaseEvaluator):
             return EvaluationResult(
                 sample_id=sample.sample_id,
                 evaluator_name=self.name,
-                score=0.0,
+                score=None,
                 passed=False,
                 explanation="No response to evaluate.",
+                metadata={"error": "No response to evaluate."},
             )
 
         if not sample.context_used:
             return EvaluationResult(
                 sample_id=sample.sample_id,
                 evaluator_name=self.name,
-                score=0.5,
+                score=None,
                 passed=False,
                 explanation="No context available for grounding check.",
+                metadata={"error": "No context available for grounding check."},
             )
 
         if self._llm is None:
             return EvaluationResult(
                 sample_id=sample.sample_id,
                 evaluator_name=self.name,
-                score=1.0,
-                passed=True,
-                explanation="Placeholder: LLM client missing.",
+                score=None,
+                passed=False,
+                explanation="LLM client is required for groundedness evaluation.",
+                metadata={"error": "LLM client is required for groundedness evaluation."},
             )
 
         prompt = HALLUCINATION_PROMPT.format(
@@ -263,9 +267,10 @@ class HallucinationEvaluator(BaseEvaluator):
             return EvaluationResult(
                 sample_id=sample.sample_id,
                 evaluator_name=self.name,
-                score=0.0,
+                score=None,
                 passed=False,
                 explanation=f"LLM Evaluation failed: {exc}",
+                metadata={"error": f"LLM Evaluation failed: {exc}"},
             )
 
 
@@ -290,9 +295,10 @@ class FaithfulnessEvaluator(BaseEvaluator):
             return EvaluationResult(
                 sample_id=sample.sample_id,
                 evaluator_name=self.name,
-                score=1.0,
-                passed=True,
-                explanation="Placeholder: LLM client missing.",
+                score=None,
+                passed=False,
+                explanation="LLM client is required for faithfulness evaluation.",
+                metadata={"error": "LLM client is required for faithfulness evaluation."},
             )
 
         prompt = FAITHFULNESS_PROMPT.format(
@@ -314,9 +320,10 @@ class FaithfulnessEvaluator(BaseEvaluator):
             return EvaluationResult(
                 sample_id=sample.sample_id,
                 evaluator_name=self.name,
-                score=0.0,
+                score=None,
                 passed=False,
                 explanation=f"LLM Evaluation failed: {exc}",
+                metadata={"error": f"LLM Evaluation failed: {exc}"},
             )
 
 
@@ -341,9 +348,10 @@ class AnswerRelevanceEvaluator(BaseEvaluator):
             return EvaluationResult(
                 sample_id=sample.sample_id,
                 evaluator_name=self.name,
-                score=1.0,
-                passed=True,
-                explanation="Placeholder: LLM client missing.",
+                score=None,
+                passed=False,
+                explanation="LLM client is required for answer relevance evaluation.",
+                metadata={"error": "LLM client is required for answer relevance evaluation."},
             )
 
         prompt = ANSWER_RELEVANCE_PROMPT.format(
@@ -365,9 +373,10 @@ class AnswerRelevanceEvaluator(BaseEvaluator):
             return EvaluationResult(
                 sample_id=sample.sample_id,
                 evaluator_name=self.name,
-                score=0.0,
+                score=None,
                 passed=False,
                 explanation=f"LLM Evaluation failed: {exc}",
+                metadata={"error": f"LLM Evaluation failed: {exc}"},
             )
 
 

@@ -58,7 +58,14 @@ async def test_parsing_agent_sets_registry_metadata():
     )
     result = await agent.execute(
         AgentInput(
-            data=[Document(id="d1", content="", source="/tmp/doc.pdf")],
+            data=[
+                Document(
+                    id="d1",
+                    content="",
+                    source="/tmp/doc.pdf",
+                    metadata={"corpus_id": "corp-1", "document_id": "d1"},
+                )
+            ],
             parameters={"strategy": "fake"},
         ),
         ExecutionContext(),
@@ -68,6 +75,10 @@ async def test_parsing_agent_sets_registry_metadata():
     assert result.metadata["strategy"] == "fake"
     assert result.metadata["num_inputs"] == 1
     parsed = result.data[0]
+    assert parsed.id == "d1"
+    assert parsed.metadata["corpus_id"] == "corp-1"
+    assert parsed.metadata["document_id"] == "d1"
+    assert parsed.metadata["from"] == "parser"
     assert parsed.metadata["parser_executor"] == "ParsingAgent"
     assert parsed.metadata["resolved_parser_registry_key"] == "fake"
 

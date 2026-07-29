@@ -460,6 +460,15 @@ class LLMProviderConfig(BaseModel):
     max_retries: int = 3
 
 
+def _default_llm_provider_config() -> LLMProviderConfig:
+    """Keep the zero-arg QueryTransformConfig path valid for tests and DI fallbacks."""
+    return LLMProviderConfig(
+        provider="ollama",
+        model="gemma4:31b-cloud",
+        base_url="http://localhost:11434",
+    )
+
+
 class QueryTransformConfig(BaseModel):
     """
     Top-level configuration for the QueryTransformAgent.
@@ -477,7 +486,7 @@ class QueryTransformConfig(BaseModel):
     ]
 
     # LLM
-    llm: LLMProviderConfig = Field(default_factory=LLMProviderConfig)
+    llm: LLMProviderConfig = Field(default_factory=_default_llm_provider_config)
 
     # Retrieval strategy selection
     default_retrieval_strategy: RetrievalStrategy = RetrievalStrategy.HYBRID

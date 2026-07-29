@@ -176,6 +176,20 @@ class EvaluationConfig(BaseModel):
     auto_evaluate_retrieval_relevance: bool = False
     auto_evaluate_hallucination: bool = False
     auto_evaluate_faithfulness: bool = False
+    async_per_query_enabled: bool = False
+    per_query_evaluators: list[str] = Field(
+        default_factory=lambda: [
+            "context_utilization",
+            "groundedness",
+            "answer_relevance",
+        ]
+    )
+    per_query_concurrency: int = 2
+    judge_provider: str = "ollama"
+    judge_model: str = "gemma4:31b-cloud"
+    judge_base_url: str = "http://localhost:11434"
+    judge_timeout_seconds: float = 30.0
+    judge_embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
     # Batch evaluation settings
     batch_size: int = 50
     evaluation_concurrency: int = 4

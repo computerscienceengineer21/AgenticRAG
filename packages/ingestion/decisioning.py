@@ -11,6 +11,9 @@ import re
 import structlog
 import yaml
 
+from packages.ingestion.utils.glyph_repair import detect_broken_fonts
+from packages.ingestion.utils.text_preservation import garbled_char_ratio
+
 logger = structlog.get_logger(__name__)
 
 DocumentCategory = Literal[
@@ -158,6 +161,15 @@ class IngestionPolicyRouter:
             or ext_rules.get("parsers")
             or defaults.get("parsers", ["unstructured"])
         )
+
+        # When a PDF embeds a known broken symbol font (e.g. legacy rupee fonts that
+        # emit "`" for ₹), force the glyph-repair-capable parser to the front. Only
+        # the PyMuPDF parser applies font-scoped glyph repair, so other parsers would
+        # otherwise persist the corrupted codepoint into the index.
+        if features.metadata.get("broken_fonts"):
+            parser_candidates = ["pymupdf"] + [
+                p for p in parser_candidates if p != "pymupdf"
+            ]
         chunker_candidates = (
             category_rules.get("chunkers")
             or ext_rules.get("chunkers")
@@ -211,8 +223,7 @@ class ParseQualityEvaluator:
         total_chars = max(len(text), 1)
         coverage = min(1.0, len(text.strip()) / max(200 * max(page_count_hint, 1), 1))
 
-        garbled = len(re.findall(r"[^\x09\x0A\x0D\x20-\x7E]", text))
-        garbled_ratio = garbled / total_chars
+        garbled_ratio = garbled_char_ratio(text)
 
         heading_hits = len(re.findall(r"(^#{1,6}\s)|(^\d+\.\s+[A-Z])", text, flags=re.MULTILINE))
         heading_quality = min(1.0, heading_hits / max(len(lines), 1) * 8)
@@ -241,6 +252,81 @@ class ParseQualityEvaluator:
         )
 
 
+def _extract_pdf_features(resolved: str, max_chars: int) -> dict[str, Any]:
+    """Extract lightweight planner signals from a PDF when pypdf is available."""
+    try:
+        from pypdf import PdfReader
+    except Exception:
+        return {
+            "text_sample": "",
+            "page_count_hint": 0,
+            "char_density_hint": 0.0,
+            "image_ratio_hint": 0.0,
+            "ocr_confidence_hint": 0.0,
+            "metadata": {"pdf_feature_status": "pypdf_unavailable"},
+        }
+
+    try:
+        reader = PdfReader(resolved)
+        page_count = len(reader.pages)
+        sample_parts: list[str] = []
+        total_chars = 0
+        pages_with_images = 0
+
+        for page in reader.pages:
+            page_text = (page.extract_text() or "").strip()
+            total_chars += len(page_text)
+            if page_text and len(" ".join(sample_parts)) < max_chars:
+                remaining = max_chars - len(" ".join(sample_parts))
+                sample_parts.append(page_text[:remaining])
+
+            try:
+                images = getattr(page, "images", None)
+                if images and len(images) > 0:
+                    pages_with_images += 1
+            except Exception:
+                # Some pypdf versions/backends do not expose image metadata consistently.
+                pass
+
+        char_density = float(total_chars / max(page_count, 1)) if page_count else 0.0
+        image_ratio = float(pages_with_images / max(page_count, 1)) if page_count else 0.0
+        text_sample = "\n".join(part for part in sample_parts if part)[:max_chars]
+
+        if char_density >= 80:
+            ocr_confidence = 1.0
+        elif char_density >= 40:
+            ocr_confidence = 0.7
+        elif char_density > 0:
+            ocr_confidence = 0.35
+        else:
+            ocr_confidence = 0.0
+
+        return {
+            "text_sample": text_sample,
+            "page_count_hint": page_count,
+            "char_density_hint": char_density,
+            "image_ratio_hint": image_ratio,
+            "ocr_confidence_hint": ocr_confidence,
+            "metadata": {
+                "pdf_feature_status": "ok",
+                "pdf_text_extractable": bool(total_chars > 0),
+                "pdf_pages_with_images": pages_with_images,
+            },
+        }
+    except Exception as exc:
+        return {
+            "text_sample": "",
+            "page_count_hint": 0,
+            "char_density_hint": 0.0,
+            "image_ratio_hint": 0.0,
+            "ocr_confidence_hint": 0.0,
+            "metadata": {
+                "pdf_feature_status": "error",
+                "pdf_feature_error": str(exc),
+            },
+        }
+
+
 def detect_document_features(path: str, max_chars: int = 8000) -> DocumentFeatures:
     """Detect file, mime, and lightweight structural signals for routing."""
     resolved = str(Path(path).resolve())
@@ -254,12 +340,28 @@ def detect_document_features(path: str, max_chars: int = 8000) -> DocumentFeatur
         size = 0
 
     sample = ""
+    page_count_hint = 0
+    char_density_hint = 0.0
+    image_ratio_hint = 0.0
+    ocr_confidence_hint = 0.0
+    metadata: Dict[str, Any] = {}
     if ext in ("md", "markdown", "txt", "text", "html", "htm"):
         try:
             with open(resolved, "r", encoding="utf-8", errors="ignore") as f:
                 sample = f.read(max_chars)
         except Exception:
             sample = ""
+    elif ext == "pdf":
+        pdf_features = _extract_pdf_features(resolved, max_chars=max_chars)
+        sample = str(pdf_features.get("text_sample", "") or "")
+        page_count_hint = int(pdf_features.get("page_count_hint", 0) or 0)
+        char_density_hint = float(pdf_features.get("char_density_hint", 0.0) or 0.0)
+        image_ratio_hint = float(pdf_features.get("image_ratio_hint", 0.0) or 0.0)
+        ocr_confidence_hint = float(pdf_features.get("ocr_confidence_hint", 0.0) or 0.0)
+        metadata = dict(pdf_features.get("metadata", {}) or {})
+        broken_fonts = detect_broken_fonts(resolved)
+        if broken_fonts:
+            metadata["broken_fonts"] = broken_fonts
 
     heading_density = sample.count("\n#") / max(len(sample), 1)
     table_density = (sample.count("|") + sample.count("\t")) / max(len(sample), 1)
@@ -272,12 +374,16 @@ def detect_document_features(path: str, max_chars: int = 8000) -> DocumentFeatur
         mime_type=mime,
         file_size_bytes=size,
         text_sample=sample,
+        page_count_hint=page_count_hint,
+        char_density_hint=char_density_hint,
         heading_density=heading_density,
         table_density=table_density,
+        image_ratio_hint=image_ratio_hint,
         citation_density=citation_density,
         code_block_density=code_density,
+        ocr_confidence_hint=ocr_confidence_hint,
+        metadata=metadata,
     )
 
     logger.debug("document_features_detected", path=resolved, extension=ext, mime_type=mime)
     return features
-

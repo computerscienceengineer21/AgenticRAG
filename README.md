@@ -50,6 +50,14 @@ uv pip install -e ".[dev,test,docs,lint]"
 
 If you use a virtualenv shell workflow, activate `.venv` after creating it. If you use `uv run`, activation is not required.
 
+For a fresh machine or automation setup, use the bootstrap script instead:
+
+```bash
+bash scripts/setup.sh
+```
+
+That script installs `uv` if needed, creates `.venv`, installs dependencies, creates a default `.env` when missing, starts `qdrant` + `elasticsearch` + `phoenix`, starts the API, and waits for `/api/v1/health`.
+
 ## Environment
 
 The app loads environment variables from a project-root `.env` if present. A minimal local example:
@@ -57,7 +65,8 @@ The app loads environment variables from a project-root `.env` if present. A min
 ```bash
 OLLAMA_BASE_URL=http://localhost:11434
 OLLAMA_MODEL=gemma4:31b-cloud
-OLLAMA_EMBEDDING_MODEL=nomic-embed-text:latest
+OLLAMA_EMBEDDING_BASE_URL=https://your-ollama-host.example.com
+OLLAMA_EMBEDDING_MODEL=bge-m3
 
 QDRANT_URL=http://localhost:6333
 ELASTICSEARCH_URL=http://localhost:9200
@@ -98,6 +107,18 @@ To stop the local services later:
 ```bash
 docker compose stop qdrant elasticsearch phoenix
 ```
+
+For CI/CD or non-interactive bootstrap flows:
+
+```bash
+bash scripts/setup.sh --ci
+```
+
+Useful variants:
+
+- `bash scripts/setup.sh --no-api`
+- `bash scripts/setup.sh --prod --no-api`
+- `bash scripts/setup.sh --foreground-api`
 
 ## API Surface
 

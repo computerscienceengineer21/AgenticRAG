@@ -2,9 +2,10 @@
 
 from functools import lru_cache
 from typing import Any, Dict, List, Optional
+from typing_extensions import Annotated
 
-from pydantic import Field
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import AliasChoices, Field, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 class DatabaseSettings(BaseSettings):
@@ -59,6 +60,8 @@ class LLMSettings(BaseSettings):
     openai_api_key: Optional[str] = Field(default=None)
     anthropic_api_key: Optional[str] = Field(default=None)
     cohere_api_key: Optional[str] = Field(default=None)
+    bedrock_region: Optional[str] = Field(default=None)
+    bedrock_rerank_model_arn: Optional[str] = Field(default=None)
     openai_embedding_model: str = Field(default="text-embedding-3-small")
     bge_model_name: str = Field(default="BAAI/bge-large-en-v1.5")
 
@@ -92,11 +95,39 @@ class APISettings(BaseSettings):
     port: int = Field(default=8000)
     workers: int = Field(default=4)
     reload: bool = Field(default=True)
-    allowed_origins: List[str] = Field(
-        default=["http://localhost:3000", "http://localhost:8000"]
+    prewarm_models: bool = Field(default=True)
+    allowed_origins: Annotated[List[str], NoDecode] = Field(
+        default=[
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://localhost:8000",
+            "http://127.0.0.1:8000",
+        ],
+        validation_alias=AliasChoices("API_ALLOWED_ORIGINS", "ALLOWED_ORIGINS"),
     )
 
     model_config = SettingsConfigDict(env_prefix="API_")
+
+    @field_validator("allowed_origins", mode="before")
+    @classmethod
+    def _normalize_allowed_origins(cls, value: object) -> object:
+        if isinstance(value, str):
+            value = [origin.strip() for origin in value.split(",") if origin.strip()]
+        if isinstance(value, list):
+            expanded: List[str] = []
+            for origin in value:
+                if not isinstance(origin, str):
+                    continue
+                normalized = origin.strip()
+                if not normalized:
+                    continue
+                expanded.append(normalized)
+                if normalized.startswith("http://localhost:"):
+                    expanded.append(normalized.replace("http://localhost:", "http://127.0.0.1:", 1))
+                elif normalized.startswith("http://127.0.0.1:"):
+                    expanded.append(normalized.replace("http://127.0.0.1:", "http://localhost:", 1))
+            return list(dict.fromkeys(expanded))
+        return value
 
 
 class Settings(BaseSettings):

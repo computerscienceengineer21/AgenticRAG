@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, List, Optional
 
+from opentelemetry import trace
 import structlog
 
 from packages.core.agents.base import BaseAgent
@@ -11,6 +12,7 @@ from packages.core.agents.capability import AgentCapability
 from packages.core.context import ExecutionContext
 from packages.core.metrics import MetricsCollector
 from packages.core.registry import ToolRegistry
+from packages.observability.attributes import SpanAttributes
 from packages.observability.decorators import trace_agent
 from packages.retrieval.sparse_store.elasticsearch_store import ElasticsearchSparseStore
 from packages.shared.config import get_settings
@@ -57,6 +59,14 @@ class SparseIndexAgent(BaseAgent):
                 data=None,
                 error="SparseIndexAgent expects List[Chunk]",
             )
+        span = trace.get_current_span()
+        if span and span.is_recording():
+            span.set_attribute(SpanAttributes.INGESTION_EXECUTOR, "SparseIndexAgent")
+            span.set_attribute(SpanAttributes.INGESTION_CHUNK_COUNT, len(chunks))
+            if input_data.metadata.get("step_id"):
+                span.set_attribute(SpanAttributes.PLAN_ID, str(input_data.metadata.get("plan_id", "")))
+                span.set_attribute(SpanAttributes.PLAN_STEP_NAME, str(input_data.metadata.get("step_id", "")))
+                span.set_attribute(SpanAttributes.PLAN_STEP_AGENT, str(input_data.metadata.get("step_agent", "")))
 
         es = get_settings().elasticsearch
         try:

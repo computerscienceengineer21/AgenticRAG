@@ -35,6 +35,7 @@ from packages.core.metrics import MetricsCollector
 from packages.core.registry import ToolRegistry
 from packages.retrieval.query_transform.planner import QueryTransformPlanner
 from packages.retrieval.query_transform.schemas import (
+    Message,
     QueryTransformConfig,
     QueryTransformInput,
     QueryTransformOutput,
@@ -180,8 +181,21 @@ class QueryTransformAgent(BaseAgent):
             # Input from orchestrator - construct QueryTransformInput
             from uuid import uuid4
             query_text = input_data.data.get("query", "")
+            raw_history = input_data.data.get("conversation_history") or []
+            conversation_history = []
+            if isinstance(raw_history, list):
+                for item in raw_history:
+                    if not isinstance(item, dict):
+                        continue
+                    role = item.get("role")
+                    content = item.get("content")
+                    if role in {"user", "assistant", "system"} and isinstance(content, str) and content.strip():
+                        conversation_history.append(
+                            Message(role=role, content=content.strip())
+                        )
             qt_input = QueryTransformInput(
                 user_query=query_text,
+                conversation_history=conversation_history,
                 request_id=uuid4(),
             )
         else:

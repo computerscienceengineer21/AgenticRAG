@@ -12,13 +12,17 @@ from packages.observability.evaluation.evaluators import (
 from packages.observability.evaluation.phoenix_exporter import PhoenixExporter
 from packages.observability.evaluation.pipeline import EvaluationPipeline
 from packages.observability.evaluation.ragas_evaluators import (
+    AnswerRelevanceEvaluator as RagasAnswerRelevanceEvaluator,
     ContextPrecisionEvaluator,
     ContextRecallEvaluator,
+    ContextUtilizationEvaluator,
     GroundednessEvaluator,
     MRREvaluator,
     NDCGEvaluator,
     PrecisionAtKEvaluator,
     RecallAtKEvaluator,
+    build_ragas_hf_embeddings,
+    build_ragas_ollama_llm,
 )
 from packages.observability.evaluation.schemas import (
     EvaluationDataset,
@@ -49,7 +53,11 @@ __all__ = [
     # Context quality (Ragas-backed)
     "ContextPrecisionEvaluator",
     "ContextRecallEvaluator",
+    "ContextUtilizationEvaluator",
     "GroundednessEvaluator",
+    "RagasAnswerRelevanceEvaluator",
+    "build_ragas_ollama_llm",
+    "build_ragas_hf_embeddings",
     # Pipeline & datasets
     "EvaluationPipeline",
     "DatasetGenerator",

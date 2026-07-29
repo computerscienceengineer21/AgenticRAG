@@ -8,7 +8,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
-from packages.retrieval.corpus_store import InMemoryCorpusStore
 from packages.shared.types import Chunk, Document, Query
 
 
@@ -170,6 +169,7 @@ class MiluRetrievalBenchmark:
     limit: Optional[int] = 100
     token: Optional[str] = None
     data_path: Optional[Union[str, Path]] = None
+    corpus_id: str = "milu"
     chunks: List[Chunk] = field(default_factory=list)
     queries: List[Query] = field(default_factory=list)
     gold_chunk_ids: Dict[str, str] = field(default_factory=dict)
@@ -199,6 +199,7 @@ class MiluRetrievalBenchmark:
                 or content.split("\n", 1)[0]
             )
             metadata = {
+                "corpus_id": self.corpus_id,
                 "language": self.language,
                 "split": self.split,
                 "subject": row.get("subject") or row.get("Subject"),
@@ -218,16 +219,17 @@ class MiluRetrievalBenchmark:
             query = Query(
                 id=f"q-{chunk_id}",
                 text=str(question).strip(),
-                metadata=metadata,
+                metadata={
+                    **metadata,
+                    "metadata_filters": {
+                        "corpus_id": self.corpus_id,
+                    },
+                },
             )
             self.queries.append(query)
             self.gold_chunk_ids[query.id] = chunk_id
 
         return self
-
-    def to_corpus(self) -> InMemoryCorpusStore:
-        """Sparse / hybrid BM25 leg."""
-        return InMemoryCorpusStore(self.chunks)
 
     def to_documents(self) -> List[Document]:
         return [

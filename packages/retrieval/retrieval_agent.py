@@ -11,7 +11,6 @@ from packages.core.context import ExecutionContext
 from packages.core.metrics import MetricsCollector
 from packages.core.registry import StrategyRegistry, ToolRegistry
 from packages.retrieval.bootstrap import register_retrieval_strategies
-from packages.retrieval.corpus_store import InMemoryCorpusStore
 from packages.retrieval.sparse_store.elasticsearch_store import ElasticsearchSparseStore
 from packages.retrieval.routing import resolve_retrieval_parameters
 from packages.shared.types import AgentInput, AgentResult, Query, RetrievalResult
@@ -33,11 +32,11 @@ class RetrievalAgent(BaseAgent):
         context.metadata["sparse_store"] = ElasticsearchSparseStore(...)
         (index via SparseIndexAgent or ``index_chunks()``)
 
-    Sparse / hybrid fallback (tests)::
+    Qdrant + BGE-M3 for default ``dense`` and hybrid dense branch::
 
-        context.metadata["corpus"] = InMemoryCorpusStore(...)
+        context.metadata["vector_store"] = QdrantVectorStore(...)
 
-    Chroma + BGE-M3 for ``dense_bge_m3`` (and hybrid with ``dense_backend=bge_m3``)::
+    Chroma + BGE-M3 for explicit ``dense_bge_m3``::
 
         context.metadata["vector_store"] = ChromaVectorStore(...)
         vector_store.index_chunks(chunks)
@@ -101,12 +100,15 @@ class RetrievalAgent(BaseAgent):
         ``query_type``, ``document_type``, ``clarification_needed``, ``need_diversity``.
         """
         meta = query.metadata or {}
+        sanitized_overrides = {
+            key: value for key, value in (extra or {}).items() if value is not None
+        }
         routed = resolve_retrieval_parameters(
             query_type=meta.get("query_type"),
             document_type=meta.get("document_type"),
             clarification_needed=bool(meta.get("clarification_needed", False)),
             need_diversity=bool(meta.get("need_diversity", False)),
-            overrides=extra,
+            overrides=sanitized_overrides,
         )
         if strategy is not None:
             routed["strategy"] = strategy
@@ -147,9 +149,21 @@ class RetrievalAgent(BaseAgent):
             except (ValueError, TypeError) as exc:
                 return AgentResult(success=False, data=None, error=str(exc))
 
+        dense_backend = str(params.get("dense_backend", "qdrant")).lower()
+        if strategy_name in {"dense", "dense_qdrant"} or (
+            strategy_name == "hybrid"
+            and dense_backend in {"qdrant", "dense_qdrant", "default"}
+        ):
+            if context.get_metadata("vector_store") is None:
+                return AgentResult(
+                    success=False,
+                    data=None,
+                    error="vector_store missing from context (QdrantVectorStore required)",
+                )
+
         if strategy_name == "dense_bge_m3" or (
             strategy_name == "hybrid"
-            and str(params.get("dense_backend", "lexical")).lower() in {"bge_m3", "bge-m3", "dense_bge_m3"}
+            and dense_backend in {"chroma", "dense_bge_m3"}
         ):
             if context.get_metadata("vector_store") is None:
                 return AgentResult(
@@ -171,6 +185,22 @@ class RetrievalAgent(BaseAgent):
 
         try:
             retrieval_result = await strategy.execute(query, context)
+            corpus_source = context.get_metadata("corpus_source")
+            corpus_source_kind = context.get_metadata("corpus_source_kind") or "durable_store_only"
+            has_sparse_store = context.get_metadata("sparse_store") is not None
+            query_corpus_id = (query.metadata or {}).get("corpus_id")
+            retrieved_document_ids = sorted({chunk.document_id for chunk in retrieval_result.chunks if chunk.document_id})
+            retrieval_result.metadata = {
+                **dict(retrieval_result.metadata or {}),
+                "query_text": query.text,
+                "query_id": query.id,
+                "query_metadata": dict(query.metadata or {}),
+                "corpus_source": corpus_source,
+                "corpus_source_kind": corpus_source_kind,
+                "has_sparse_store": has_sparse_store,
+                "corpus_id": query_corpus_id,
+                "document_ids": retrieved_document_ids,
+            }
 
             # Enrich the active span with routing metadata
             try:
@@ -183,8 +213,27 @@ class RetrievalAgent(BaseAgent):
                     _span.set_attribute(_SA.RETRIEVAL_STRATEGY, strategy_name)
                     _span.set_attribute(_SA.RETRIEVAL_TOP_K, top_k)
                     _span.set_attribute(
+                        _SA.RETRIEVAL_USE_MMR, bool(params.get("use_mmr", False))
+                    )
+                    _span.set_attribute(
                         _SA.RETRIEVAL_NUM_RESULTS, len(retrieval_result.chunks)
                     )
+                    if query_corpus_id:
+                        _span.set_attribute(_SA.RETRIEVAL_CORPUS_ID, str(query_corpus_id))
+                    if retrieved_document_ids:
+                        _span.set_attribute(
+                            _SA.RETRIEVAL_DOCUMENT_IDS, _json.dumps(retrieved_document_ids[:50])
+                        )
+                    _span.set_attribute(
+                        "rag.retrieval.corpus_source_kind", str(corpus_source_kind)
+                    )
+                    _span.set_attribute(
+                        "rag.retrieval.has_sparse_store", has_sparse_store
+                    )
+                    if corpus_source:
+                        _span.set_attribute(
+                            "rag.retrieval.corpus_source", str(corpus_source)
+                        )
                     if params:
                         _span.set_attribute(
                             "rag.retrieval.routing_params", _json.dumps(params)
@@ -222,6 +271,11 @@ class RetrievalAgent(BaseAgent):
                     "num_results": len(retrieval_result.chunks),
                     "top_k": top_k,
                     "routing": params,
+                    "corpus_source": corpus_source,
+                    "corpus_source_kind": corpus_source_kind,
+                    "has_sparse_store": has_sparse_store,
+                    "corpus_id": query_corpus_id,
+                    "document_ids": retrieved_document_ids,
                 },
             )
         except Exception as e:
@@ -230,26 +284,10 @@ class RetrievalAgent(BaseAgent):
 
     @staticmethod
     def _validate_sparse_backend(context: ExecutionContext, params: Dict[str, Any]) -> None:
-        backend = str(params.get("sparse_backend", "")).lower()
-        sparse_store = context.get_metadata("sparse_store")
-        corpus = context.get_metadata("corpus")
-
-        if backend in {"elasticsearch", "es"}:
-            RetrievalAgent._sparse_store_from_context(context)
-            return
-        if backend in {"memory", "in_memory"}:
-            RetrievalAgent._corpus_from_context(context)
-            return
-        if sparse_store is not None:
-            RetrievalAgent._sparse_store_from_context(context)
-            return
-        if corpus is not None:
-            RetrievalAgent._corpus_from_context(context)
-            return
-        raise ValueError(
-            "Sparse retrieval requires context.metadata['sparse_store'] (Elasticsearch) "
-            "or context.metadata['corpus'] (in-memory tests)."
-        )
+        backend = str(params.get("sparse_backend", "elasticsearch")).lower()
+        if backend not in {"", "elasticsearch", "es"}:
+            raise ValueError(f"Unsupported sparse backend '{backend}'. Expected Elasticsearch.")
+        RetrievalAgent._sparse_store_from_context(context)
 
     @staticmethod
     def _sparse_store_from_context(context: ExecutionContext) -> ElasticsearchSparseStore:
@@ -264,19 +302,6 @@ class RetrievalAgent(BaseAgent):
         if store.count == 0:
             raise ValueError("Elasticsearch index is empty; index chunks before retrieval.")
         return store
-
-    @staticmethod
-    def _corpus_from_context(context: ExecutionContext) -> InMemoryCorpusStore:
-        corpus = context.get_metadata("corpus")
-        if corpus is None:
-            raise ValueError(
-                "No corpus in context. Set context.metadata['corpus'] to an InMemoryCorpusStore."
-            )
-        if not isinstance(corpus, InMemoryCorpusStore):
-            raise TypeError("context.metadata['corpus'] must be an InMemoryCorpusStore")
-        if not corpus.chunks:
-            raise ValueError("Corpus is empty; load raw documents before retrieval.")
-        return corpus
 
     @trace_retrieval(retrieval_type="configurable", capture_chunks=True)
     async def retrieve(
@@ -294,7 +319,7 @@ class RetrievalAgent(BaseAgent):
             query: Query object (routing hints in ``query.metadata``)
             strategy: Override routed strategy name
             top_k: Override routed top_k
-            context: Must include ``metadata['corpus']``
+            context: Must include durable retrieval stores in metadata
             **parameters: Extra strategy params (fusion, alpha, use_mmr, …)
         """
         context = context or ExecutionContext()
@@ -303,10 +328,18 @@ class RetrievalAgent(BaseAgent):
 
         if effective_strategy in {"sparse", "hybrid"}:
             self._validate_sparse_backend(context, params)
+        dense_backend = str(params.get("dense_backend", parameters.get("dense_backend", "qdrant"))).lower()
+        if effective_strategy in {"dense", "dense_qdrant"} or (
+            effective_strategy == "hybrid"
+            and dense_backend in {"qdrant", "dense_qdrant", "default"}
+        ):
+            if "vector_store" not in context.metadata:
+                raise ValueError(
+                    "context.metadata['vector_store'] (QdrantVectorStore) is required for dense retrieval"
+                )
         if effective_strategy in {"dense_bge_m3"} or (
             effective_strategy == "hybrid"
-            and str(params.get("dense_backend", parameters.get("dense_backend", "lexical"))).lower()
-            in {"bge_m3", "bge-m3", "dense_bge_m3"}
+            and dense_backend in {"chroma", "dense_bge_m3"}
         ):
             if "vector_store" not in context.metadata:
                 raise ValueError(

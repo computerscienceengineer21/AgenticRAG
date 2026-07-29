@@ -12,6 +12,7 @@ from packages.generation.strategies import (
 from packages.ingestion.strategies.chunking import (
     FixedChunking,
     HierarchicalChunking,
+    HtmlAwareChunking,
     LateChunking,
     SemanticChunking,
     StructureAwareChunking,
@@ -26,10 +27,12 @@ from packages.ingestion.strategies.embedding import (
 from packages.retrieval.bootstrap import register_retrieval_strategies
 from packages.ingestion.strategies.parsing import (
     CompositePdfMixParser,
+    HtmlParser,
     JsonParser,
     MarkerTxtParser,
     PandasParser,
     PdfPlumberParser,
+    PyMuPDFParser,
     PyTesseractParser,
     SarvamVisionParser,
     TextParser,
@@ -63,7 +66,9 @@ def register_all_strategies(registry: StrategyRegistry) -> None:
     registry.register_strategy("parsing", "unstructured", UnstructuredParser)
     registry.register_strategy("parsing", "unstructured_hi_res", UnstructuredHiResParser)
     registry.register_strategy("parsing", "pdfplumber", PdfPlumberParser)
+    registry.register_strategy("parsing", "pymupdf", PyMuPDFParser)
     registry.register_strategy("parsing", "marker_txt", MarkerTxtParser)
+    registry.register_strategy("parsing", "html_parser", HtmlParser)
     registry.register_strategy("parsing", "pytesseract", PyTesseractParser)
     registry.register_strategy("parsing", "sarvam_vision", SarvamVisionParser)
     registry.register_strategy("parsing", "composite_pdf_mix", CompositePdfMixParser)
@@ -77,6 +82,7 @@ def register_all_strategies(registry: StrategyRegistry) -> None:
     registry.register_strategy("chunking", "hierarchical", HierarchicalChunking)
     registry.register_strategy("chunking", "late_chunking", LateChunking)
     registry.register_strategy("chunking", "structure_aware", StructureAwareChunking)
+    registry.register_strategy("chunking", "html_aware", HtmlAwareChunking)
 
     # Register embedding strategies
     registry.register_strategy("embedding", "openai",           OpenAIEmbedding)

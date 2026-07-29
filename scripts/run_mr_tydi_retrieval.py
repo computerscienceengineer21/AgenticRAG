@@ -18,9 +18,13 @@ import asyncio
 from pathlib import Path
 
 from packages.core.context import ExecutionContext
+from packages.core.registry import ToolRegistry
+from packages.ingestion.sparse_index_agent import SparseIndexAgent
 from packages.retrieval.mr_tydi.loader import MR_TYDI_LANGUAGES, MrTydiRetrievalBenchmark
 from packages.retrieval.retrieval_agent import RetrievalAgent
+from packages.retrieval.sparse_store.elasticsearch_store import ElasticsearchSparseStore
 from packages.retrieval.vector_store.chroma_store import ChromaVectorStore
+from packages.shared.types import AgentInput
 
 
 def recall_at_k(retrieved_ids: list[str], gold_ids: set[str], k: int) -> float:
@@ -36,6 +40,7 @@ async def run(args: argparse.Namespace) -> None:
         corpus_mode=args.corpus_mode,
         corpus_limit=args.corpus_limit,
         max_corpus_shards=args.max_corpus_shards,
+        corpus_id=f"mr-tydi-{args.language}-{args.split}-{args.corpus_mode}",
     ).load()
 
     coverage = benchmark.gold_coverage()
@@ -65,8 +70,16 @@ async def run(args: argparse.Namespace) -> None:
         print(f"Using existing index ({vector_store.count} vectors)")
 
     context = ExecutionContext()
-    context.metadata["corpus"] = benchmark.to_corpus()
     context.metadata["vector_store"] = vector_store
+    if args.strategy in {"sparse", "hybrid"}:
+        sparse_agent = SparseIndexAgent(ToolRegistry())
+        sparse_result = await sparse_agent.execute(
+            AgentInput(data=benchmark.chunks, parameters={}),
+            context,
+        )
+        if not sparse_result.success:
+            raise SystemExit(sparse_result.error)
+        context.metadata["sparse_store"] = ElasticsearchSparseStore.from_settings()
 
     agent = RetrievalAgent.create_with_defaults()
     extra: dict = {}

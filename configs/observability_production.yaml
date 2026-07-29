@@ -73,6 +73,17 @@ evaluation:
   auto_evaluate_retrieval_relevance: false
   auto_evaluate_hallucination: false
   auto_evaluate_faithfulness: false
+  async_per_query_enabled: true
+  per_query_evaluators:
+    - context_utilization
+    - groundedness
+    - answer_relevance
+  per_query_concurrency: 2
+  judge_provider: ollama
+  judge_model: gemma4:31b-cloud
+  judge_base_url: http://localhost:11434
+  judge_timeout_seconds: 30.0
+  judge_embedding_model: sentence-transformers/all-MiniLM-L6-v2
   batch_size: 100
   evaluation_concurrency: 8
   auto_generate_datasets: true

@@ -1,10 +1,12 @@
 """Planner agent for building execution plans."""
 
+from dataclasses import asdict, dataclass
 from pathlib import Path
 import structlog
 from typing import Any, List, Optional
 import json
 import os
+import re
 
 from opentelemetry import trace
 from packages.core.agents.base import BaseAgent
@@ -31,10 +33,12 @@ from packages.orchestration.tools.ingestion_strategy_selector import (
 from packages.orchestration.decision_engine import DecisionEngine
 from packages.orchestration.execution_plan import ExecutionPlan, ExecutionMode
 from packages.orchestration.feedback_manager import FeedbackManager
+from packages.orchestration.query_policy import QueryPolicyEngine, canonicalize_query_type
 from packages.orchestration.workflow_context import WorkflowContext
 from packages.retrieval.query_transform.decision_tree_executor import (
     QueryTransformDecisionTreeExecutor,
 )
+from packages.retrieval.reranking_decision_tree import RerankingDecisionTreeExecutor
 from packages.shared.types import AgentInput, AgentResult, Document, Query
 
 logger = structlog.get_logger(__name__)
@@ -48,156 +52,112 @@ llm = Ollama(
     temperature=0.0,
 )
 
+QUERY_SIGNAL_PROMPT = """
+You are a query analysis component for an agentic RAG system.
 
-RETRIEVAL_DECISION_TREE = """
-QUERY TRANSFORM RULES
+Infer typed planning signals from the user query. Do not choose retrieval or
+generation strategies directly. You DO decide reranking by following the
+reranking decision tree below. Return only valid JSON.
 
-1. Query clarity check:
-- If query is clear → keep original query, proceed to query type transformation
-- If query is unclear → check ambiguity type
+Query transform decision tree:
+1. should_query_transform: Decide if QueryTransformAgent should run.
+   - Set false when the query is already retrieval-ready:
+     * query_type is factual or conceptual
+     * is_query_clear is true
+     * ambiguity_type is none
+     * complexity is simple
+     * needs_decomposition, needs_comparison, and needs_temporal_resolution are false
+   - Set true when transformation adds value:
+     * ambiguous or unclear queries (too_broad, multiple_meanings)
+     * multi-hop, comparison, summarization, code, analytical, or exploratory queries
+     * moderate or complex queries needing rewrite, expansion, or decomposition
+2. query_transform_reason: Short explanation tied to the signals above.
 
-2. Ambiguity handling:
-- If too broad → apply narrow_scope transformation
-- If multiple meanings → generate query_variants
+Reranking decision tree:
+1. should_rerank: Decide if reranking the retrieved chunks is worthwhile.
+   - Set false for simple, unambiguous factoid lookups where the top retrieval
+     score is already trustworthy.
+   - Set true when ordering matters: analytical, comparison, multi-hop, code, or
+     ambiguous/broad queries, or whenever precision of the top chunks is
+     important.
+2. need_high_precision: Only meaningful when should_rerank is true. Set true
+   when the answer demands the most relevant chunks at the very top (e.g.
+   multi-hop reasoning, comparisons, high-stakes precision). This enables a
+   two-stage (cascading) reranker for large candidate pools.
+3. rerank_model_preference: Only meaningful when should_rerank is true. Pick the
+   reranker family that best fits the query:
+   - low_latency      -> fast MiniLM cross-encoder, latency-sensitive queries
+   - balanced         -> BGE base, good default accuracy/speed tradeoff
+   - high_accuracy    -> BGE large, accuracy-critical queries
+   - multilingual     -> BGE v2 m3, non-English or mixed-language data
+   - code             -> code-aware reranking for code/API/documentation queries
 
-3. Query transformation by query type (apply after clarity/ambiguity handling):
-- Factoid → keyword_expansion
-- Conceptual → semantic_rewrite
-- Multi-hop → sub_query_decomposition
-- Comparison → comparison_query_generation
-- Summarization → summary_focused_rewrite
-- Code docs → technical_entity_extraction
+Allowed query_type values:
+- factual
+- conceptual
+- exploratory
+- analytical
+- comparison
+- multi-hop
+- summarization
+- code
+- ambiguous
 
-RETRIEVAL RULES
+Allowed ambiguity_type values:
+- none
+- too_broad
+- multiple_meanings
 
-1. Choose retrieval type according to query type:
-- Factoid → sparse retrieval
-- Conceptual → dense retrieval
-- Multi-hop → hybrid retrieval
-- Comparison → hybrid retrieval
-- Summarization → dense retrieval
-- Code docs → hybrid retrieval
+Allowed complexity values:
+- simple
+- moderate
+- complex
 
-2. Choose base initial_k according to query type:
-- Factoid → 5 to 10
-- Conceptual → 10 to 20
-- Multi-hop → 30 to 50
-- Comparison → 20 to 40
-- Summarization → 20 to 50
-- Code docs → 10 to 20
+Allowed answer_shape values:
+- factoid
+- explanatory
+- comparison
+- summary
+- code
 
-3. Ambiguity handling:
-- If ambiguity detected:
-  increase initial_k by 10 to 20
-  use exploratory retrieval
+Allowed domain values:
+- general
+- code
+- financial
+- temporal
 
-4. Multi-hop handling:
-- If multi-hop reasoning needed:
-  increase initial_k to 50 to 100
+Return JSON with this schema:
+{
+  "query_type": "<allowed query_type>",
+  "is_query_clear": true,
+  "ambiguity_type": "<allowed ambiguity_type>",
+  "complexity": "<allowed complexity>",
+  "answer_shape": "<allowed answer_shape>",
+  "domain": "<allowed domain>",
+  "needs_decomposition": false,
+  "needs_comparison": false,
+  "needs_temporal_resolution": false,
+  "need_diversity": false,
+  "should_query_transform": true,
+  "query_transform_reason": "short explanation of the query transform decision",
+  "should_rerank": true,
+  "need_high_precision": false,
+  "rerank_model_preference": "<allowed rerank_model_preference>",
+  "rerank_reason": "short explanation of the reranking decision",
+  "planner_confidence": 0.75,
+  "reason": "short explanation"
+}
 
-5. Query variant handling:
-- If query variants exist:
-  split K equally across variants
-  aggregate retrieved results
-
-6. Hybrid retrieval:
-- If hybrid retrieval enabled:
-  combine BM25 + dense retrieval
-  increase initial_k by 20 to 30 percent
-
-MMR RULES
-
-1. Use MMR before reranking when:
-- query type is conceptual
-- query type is multi-hop
-- query type is comparison
-- query type is summarization
-
-2. MMR settings:
-- fetch_k = initial_k
-- lambda = 0.5 to 0.8
-- preserve chunk diversity
-
-RERANKING RULES
-
-1. Skip reranking when:
-- fewer than 5 documents
-- dense retrieval confidence > 0.88
-
-2. Use reranking when:
-- query type is multi-hop
-- query type is comparison
-- query type is analytical
-- query type is code docs
-- retrieval is sparse
-- retrieval is hybrid
-
-3. Candidate pool rules:
-- candidate_k = initial_k
-- if candidate pool >= 50:
-  consider cascading reranking
-
-4. Cascading reranking:
-- first-stage reranker:
-  MiniLM or BGE-base
-- rerank top 20 to 50 docs
-- then apply stronger reranker
-
-RERANKER MODEL RULES
-
-1. Low latency:
-- cross-encoder/ms-marco-MiniLM-L-6-v2
-
-2. Balanced accuracy:
-- bge-reranker-base
-
-3. High accuracy:
-- bge-reranker-large
-
-4. Multilingual:
-- bge-reranker-v2-m3
-
-5. Code docs:
-- code-aware reranker
-
-
-FINAL K RULES
-
-1. Compute final_k using:
-- rerank results
-
-2. Minimum final_k:
-- never below 3 to 5
-
-GENERATION RULES
-
-1. Factoid:
-- concise grounded answer
-
-2. Conceptual:
-- explanatory answer
-
-3. Multi-hop:
-- reasoned synthesis
-
-4. Comparison:
-- structured comparison
-
-5. Summarization:
-- condensed summary
-
-6. Code docs:
-- code-aware answer
-
-7. If context insufficient:
-- return partial answer
-- or explicitly say insufficient context
+Allowed rerank_model_preference values:
+- low_latency
+- balanced
+- high_accuracy
+- multilingual
+- code
 """
 
 
 def _extract_json_object(text: str) -> str:
-    import re
-
     candidates = [
         re.search(r"```json\s*(.*?)\s*```", text, re.DOTALL),
         re.search(r"```\s*(.*?)\s*```", text, re.DOTALL),
@@ -211,6 +171,48 @@ def _extract_json_object(text: str) -> str:
     if start != -1 and end != -1 and end > start:
         return text[start : end + 1].strip()
     return text.strip()
+
+
+def _is_supported_reranker_model(model_name: str) -> bool:
+    if model_name in {
+        "cross-encoder/ms-marco-MiniLM-L-6-v2",
+        "bge-reranker-base",
+        "bge-reranker-large",
+        "bge-reranker-v2-m3",
+        "code_aware",
+        "bedrock_default",
+    }:
+        return True
+    return model_name.startswith("bedrock:") or model_name.startswith("arn:aws")
+
+
+@dataclass
+class QueryPlanningSignals:
+    """Typed query-state used by the code-owned planner policy."""
+
+    query_type: str
+    is_query_clear: bool = True
+    ambiguity_type: str = "none"
+    complexity: str = "simple"
+    answer_shape: str = "explanatory"
+    domain: str = "general"
+    needs_decomposition: bool = False
+    needs_comparison: bool = False
+    needs_temporal_resolution: bool = False
+    need_diversity: bool = False
+    should_query_transform: bool = True
+    query_transform_reason: str = ""
+    should_rerank: bool = False
+    need_high_precision: bool = False
+    rerank_model_preference: str = "balanced"
+    rerank_reason: str = ""
+    signals_from_llm: bool = False
+    planner_confidence: float = 0.5
+    reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert planning signals to a JSON-serializable dict."""
+        return asdict(self)
 
 class PlannerAgent(BaseAgent):
     """
@@ -264,7 +266,9 @@ class PlannerAgent(BaseAgent):
         self.decision_engine = decision_engine
         self.feedback_manager = feedback_manager
         self.qt_decision_executor = QueryTransformDecisionTreeExecutor()
+        self.rerank_decision_executor = RerankingDecisionTreeExecutor()
         self.classifier = DocumentClassifierEngine()
+        self.query_policy_engine = QueryPolicyEngine()
         policy_path = Path("configs/ingestion_dynamic.yaml")
         if not policy_path.exists():
             project_root = Path(__file__).resolve().parents[2]
@@ -384,9 +388,13 @@ class PlannerAgent(BaseAgent):
             query_type = query.metadata.get("query_type", "conceptual") if hasattr(query, "metadata") else "conceptual"
 
         strategy = self.build_retrieval_strategy_with_llm(
-            query_text="What is the difference between savings and current account?",
-            query_type="Comparison",
+            query_text=query.text,
+            query_type=str(query_type),
         )
+        plan.metadata["query_signals"] = strategy.get("query_signals", {})
+        plan.metadata["strategy_reason"] = strategy.get("reason", "")
+        self._set_span_attr_json("rag.planner.query_signals", strategy.get("query_signals", {}))
+        self._set_span_attr_json("rag.planner.strategy", strategy)
 
         # Validate query transform decisions
         qt_decisions = strategy["query_transform"]
@@ -397,30 +405,49 @@ class PlannerAgent(BaseAgent):
                 message="LLM decisions are inconsistent with flowchart rules"
             )
 
-        # Build query transform tool configuration from decisions
-        qt_tool_config = self.qt_decision_executor.build_tool_config(qt_decisions)
+        query_signals = strategy.get("query_signals", {})
+        skip_transform, skip_reason = self._resolve_query_transform_skip(query_signals)
+        plan.metadata["query_transform_skipped"] = skip_transform
+        if skip_transform:
+            plan.metadata["query_transform_skip_reason"] = skip_reason
+            self.logger.info(
+                "query_transform_skipped",
+                query_id=query.id,
+                reason=skip_reason,
+                query_type=strategy.get("query_type"),
+            )
 
-        # Step 1: Query transformation
-        query_transform_step = plan.add_step(
-            agent_name="QueryTransformAgent",
-            input_data={"query": query.text},
-            parameters={
-                "query_type": strategy["query_type"],
-                "is_query_clear": qt_decisions["is_query_clear"],
-                "ambiguity_type": qt_decisions["ambiguity_type"],
-                "clarity_transformation": qt_decisions["clarity_transformation"],
-                "type_transformation": qt_decisions["type_transformation"],
-                "tool_config": qt_tool_config.model_dump(),  # Pass tool configuration
-                "query_variants": strategy["retrieval"]["query_variants"],
-                "split_k_across_variants": strategy["retrieval"]["split_k_across_variants"],
-            },
-        )
+        query_transform_step = None
+        if not skip_transform:
+            qt_tool_config = self.qt_decision_executor.build_tool_config(qt_decisions)
+            query_transform_step = plan.add_step(
+                agent_name="QueryTransformAgent",
+                input_data={
+                    "query": query.text,
+                    "conversation_history": list(
+                        query.metadata.get("conversation_history", [])
+                    ),
+                },
+                parameters={
+                    "query_type": strategy["query_type"],
+                    "is_query_clear": qt_decisions["is_query_clear"],
+                    "ambiguity_type": qt_decisions["ambiguity_type"],
+                    "clarity_transformation": qt_decisions["clarity_transformation"],
+                    "type_transformation": qt_decisions["type_transformation"],
+                    "tool_config": qt_tool_config.model_dump(),
+                    "query_variants": strategy["retrieval"]["query_variants"],
+                    "split_k_across_variants": strategy["retrieval"]["split_k_across_variants"],
+                },
+            )
 
         # Step 2: Retrieval
+        retrieval_dependencies = (
+            [query_transform_step.step_id] if query_transform_step is not None else []
+        )
         retrieval_step = plan.add_step(
             agent_name="RetrievalAgent",
             input_data={"query": query.text},
-            dependencies=[query_transform_step.step_id],
+            dependencies=retrieval_dependencies,
             parameters={
                 "strategy": strategy["retrieval"]["retrieval_type"],
                 "top_k": strategy["retrieval"]["initial_k"],
@@ -449,7 +476,11 @@ class PlannerAgent(BaseAgent):
         # Step 4: Generation
         plan.add_step(
             agent_name="GenerationAgent",
-            input_data={"query": query.text},
+            input_data={
+                "query": query.text,
+                "conversation_history": list(query.metadata.get("conversation_history", [])),
+                "response_style": query.metadata.get("response_style", "concise"),
+            },
             dependencies=[current_step.step_id],
             parameters={
                 "strategy": strategy["generation"]["strategy"],
@@ -541,6 +572,12 @@ class PlannerAgent(BaseAgent):
 
         if signals.get("pdf_is_textual") is False and "pytesseract" in parser_chain:
             selected_parser = "pytesseract"
+        # Broken embedded fonts (e.g. legacy rupee fonts) corrupt symbols for every
+        # text extractor; force the font-aware pymupdf parser which repairs them.
+        if signals.get("has_broken_fonts"):
+            selected_parser = "pymupdf"
+            if "pymupdf" not in parser_chain:
+                parser_chain = ["pymupdf"] + parser_chain
         if cls.category == "financial_report" and "structure_aware" in chunker_chain:
             selected_chunker = "structure_aware"
 
@@ -585,6 +622,10 @@ class PlannerAgent(BaseAgent):
             except Exception as exc:
                 self.logger.warning("hybrid_evaluation_unavailable_falling_back", error=str(exc))
 
+        # Broken-font repair is deterministic and must not be overridden by the LLM.
+        if signals.get("has_broken_fonts"):
+            selected_parser = "pymupdf"
+
         self.logger.info(
             "ingestion_execution_plan_created",
             source_path=str(source_path),
@@ -606,11 +647,27 @@ class PlannerAgent(BaseAgent):
         span = trace.get_current_span()
         if span and span.is_recording():
             span.set_attribute(SpanAttributes.INGESTION_EVALUATION_MODE, evaluation_mode)
+            span.set_attribute(SpanAttributes.INGESTION_SOURCE_PATH, str(source_path))
+            span.set_attribute(SpanAttributes.INGESTION_FILE_EXTENSION, features.extension)
+            span.set_attribute(SpanAttributes.INGESTION_MIME_TYPE, features.mime_type)
             span.set_attribute(SpanAttributes.INGESTION_DOCUMENT_CATEGORY, cls.category)
             span.set_attribute(SpanAttributes.INGESTION_CLASSIFICATION_CONFIDENCE, float(cls.confidence))
             span.set_attribute(SpanAttributes.INGESTION_PARSER_STRATEGY, selected_parser)
             span.set_attribute(SpanAttributes.INGESTION_CHUNKING_STRATEGY, selected_chunker)
+            span.set_attribute(SpanAttributes.INGESTION_EMBEDDING_STRATEGY, "bge_multilingual")
+            span.set_attribute(SpanAttributes.INGESTION_REQUIRE_OCR, bool(routing.require_ocr))
+            span.set_attribute(SpanAttributes.INGESTION_TABLE_MODE, routing.table_mode)
+            span.set_attribute(SpanAttributes.INGESTION_MULTIMODAL_MODE, routing.multimodal_mode)
+            self._set_span_attr_json(SpanAttributes.INGESTION_DOCUMENT_FEATURES, raw_features)
+            self._set_span_attr_json(SpanAttributes.INGESTION_CLASSIFICATION_SIGNALS, cls.signals)
+            self._set_span_attr_json(SpanAttributes.INGESTION_CLASSIFICATION_LABELS, cls.labels)
+            self._set_span_attr_json(SpanAttributes.INGESTION_PARSER_CHAIN, parser_chain)
+            self._set_span_attr_json(SpanAttributes.INGESTION_CHUNKER_CHAIN, chunker_chain)
             self._set_span_attr_json(SpanAttributes.INGESTION_PLANNER_SIGNALS, signals)
+            self._set_span_attr_json(
+                SpanAttributes.INGESTION_PLANNER_TOOLS,
+                [features_tool.name, pdf_text_tool.name, summarize_tool.name],
+            )
             self._set_span_attr_json(SpanAttributes.INGESTION_LLM_DECISION, llm_decision or {})
 
         # Create execution plan
@@ -657,6 +714,19 @@ class PlannerAgent(BaseAgent):
                 "qdrant_url": "http://localhost:6333",
                 "qdrant_collection": "documents",
             },
+        )
+
+        self._set_span_attr_json(
+            SpanAttributes.INGESTION_PLAN_STEPS,
+            [
+                {
+                    "agent_name": step.agent_name,
+                    "step_id": str(step.step_id),
+                    "dependencies": [str(dep_id) for dep_id in step.dependencies],
+                    "parameters": dict(step.parameters or {}),
+                }
+                for step in plan.steps
+            ],
         )
         
         plan.estimated_cost = await self._estimate_cost(plan)
@@ -777,173 +847,335 @@ class PlannerAgent(BaseAgent):
 
 
     def build_retrieval_strategy_with_llm(
-    self,
-    query_text: str,
-    query_type: str,
-) -> dict:
-        
-        print("FUNCTION STARTED")
+        self,
+        query_text: str,
+        query_type: str,
+    ) -> dict:
+        """Infer typed signals with the LLM, then choose a strategy in code."""
+        signals = self._infer_query_signals_with_llm(
+            query_text=query_text,
+            query_type=query_type,
+        )
+        strategy = self._select_strategy_from_signals(signals)
+        strategy["query_signals"] = signals.to_dict()
+        self._apply_llm_query_transform_decision(strategy, signals)
+        self._apply_llm_reranking_decision(strategy, signals)
+        return self.validate_strategy(strategy)
 
+    def _resolve_query_transform_skip(self, query_signals: dict[str, Any]) -> tuple[bool, str]:
+        """Resolve whether to skip QueryTransformAgent from LLM or policy fallback."""
+        if query_signals.get("signals_from_llm") and self.query_policy_engine.validate_query_transform_decision(
+            query_signals
+        ):
+            should_transform = bool(query_signals.get("should_query_transform", True))
+            skip_transform = not should_transform
+            skip_reason = str(query_signals.get("query_transform_reason", "") or "")
+            if skip_transform and not skip_reason:
+                skip_reason = (
+                    f"LLM skipped query transform for clear "
+                    f"{query_signals.get('query_type', 'unknown')} query."
+                )
+            return skip_transform, skip_reason
 
-        prompt = f"""
-    You are a RAG retrieval strategy planner.
+        if query_signals.get("signals_from_llm"):
+            self.logger.warning(
+                "query_transform_decision_invalid",
+                query_signals=query_signals,
+                message="LLM query transform decision failed validation; using policy fallback",
+            )
 
-    You will receive:
-    1. User query
-    2. Query type
-    3. Decision tree
+        return self.query_policy_engine.should_skip_query_transform(query_signals)
 
-    Your job:
-    Generate ONE retrieval strategy JSON according to the decision tree.
+    def _apply_llm_query_transform_decision(
+        self,
+        strategy: dict[str, Any],
+        signals: QueryPlanningSignals,
+    ) -> None:
+        """Record the LLM query-transform decision on the strategy when valid."""
+        if not signals.signals_from_llm:
+            self.logger.info(
+                "query_transform_decision_skipped",
+                message="LLM signals unavailable; query transform skip uses policy at plan time",
+            )
+            return
 
-    User query:
-    {query_text}
+        if not self.query_policy_engine.validate_query_transform_decision(signals):
+            self.logger.warning(
+                "query_transform_decisions_invalid",
+                should_query_transform=signals.should_query_transform,
+                message="LLM query transform decision failed validation; policy fallback at plan time",
+            )
+            return
 
-    Query type:
-    {query_type}
+        strategy.setdefault("query_transform", {})
+        strategy["query_transform"]["should_run"] = signals.should_query_transform
+        strategy["query_transform"]["skip_reason"] = signals.query_transform_reason
 
-    Decision tree:
-    {RETRIEVAL_DECISION_TREE}
+    def _apply_llm_reranking_decision(
+        self,
+        strategy: dict[str, Any],
+        signals: QueryPlanningSignals,
+    ) -> None:
+        """Override the policy reranking block with the LLM decision-tree result.
 
-    Return ONLY valid JSON with this schema:
+        Falls back to the policy-derived reranking block when the LLM was
+        unavailable (heuristic signals) or the decision fails the decision-tree
+        validation rules.
+        """
+        if not signals.signals_from_llm:
+            self.logger.info(
+                "reranking_decision_skipped",
+                message="LLM signals unavailable; keeping policy reranking decision",
+            )
+            return
 
-    {{
-    "query_type": "{query_type}",
-    "query_transform": {{
-        "is_query_clear": true,
-        "ambiguity_type": "none | too_broad | multiple_meanings",
-        "clarity_transformation": "none | narrow_scope | generate_variants",
-        "type_transformation": "keyword_expansion | semantic_rewrite | sub_query_decomposition | comparison_query_generation | summary_focused_rewrite | technical_entity_extraction"
-    }},
-    "retrieval": {{
-        "retrieval_type": "sparse | dense | hybrid",
-        "initial_k": 10,
-        "query_variants": [],
-        "split_k_across_variants": false
-    }},
-    "mmr": {{
-        "enabled": true,
-        "fetch_k": 10,
-        "lambda_mult": 0.7
-    }},
-    "reranking": {{
-        "enabled": true,
-        "candidate_k": 10,
-        "mode": "single | cascading | none",
-        "model": "cross-encoder/ms-marco-MiniLM-L-6-v2 | bge-reranker-base | bge-reranker-large | bge-reranker-v2-m3 | code_aware | none"
-    }},
-    "context": {{
-        "token_budget_constrained": false,
-        "compression_enabled": false,
-        "long_context_available": false,
-        "final_k": 10
-    }},
-    "generation": {{
-        "strategy": "concise_grounded_answer | clear_explanatory_answer | reasoned_answer_synthesis | structured_comparison | condensed_summary | code_aware_answer"
-    }},
-    "reason": "short reason"
-    }}
-    """
-        
-        print("CALLING LLM")
+        rerank_decisions = {
+            "should_rerank": signals.should_rerank,
+            "need_high_precision": signals.need_high_precision,
+            "rerank_model_preference": signals.rerank_model_preference,
+        }
 
+        if not self.rerank_decision_executor.validate_decisions(rerank_decisions):
+            self.logger.warning(
+                "reranking_decisions_invalid",
+                decisions=rerank_decisions,
+                message="LLM reranking decision failed validation; keeping policy default",
+            )
+            return
+
+        initial_k = int(strategy.get("retrieval", {}).get("initial_k", 20) or 20)
+        query_type = str(strategy.get("query_type", signals.query_type))
+        strategy["reranking"] = self.rerank_decision_executor.build_reranking_config(
+            rerank_decisions,
+            initial_k=initial_k,
+            query_type=query_type,
+        )
+
+    def _infer_query_signals_with_llm(
+        self,
+        *,
+        query_text: str,
+        query_type: str,
+    ) -> QueryPlanningSignals:
+        """Ask the LLM for typed query signals instead of a full execution plan."""
+        prompt = f"""{QUERY_SIGNAL_PROMPT}
+
+User query:
+{query_text}
+
+Caller-provided query type hint:
+{query_type}
+"""
         response = llm.invoke(prompt)
-
-        print("RAW LLM RESPONSE:")
-        print(repr(response))
-
         llm_response = getattr(response, "content", None)
         if not isinstance(llm_response, str) or not llm_response.strip():
             llm_response = str(response)
 
         if not llm_response or not llm_response.strip():
-            logger.warning("planner_llm_empty_response", query_text=query_text, query_type=query_type)
-            return self.validate_strategy(self._fallback_strategy(query_type=query_type))
+            logger.warning(
+                "planner_signal_llm_empty_response",
+                query_text=query_text,
+                query_type=query_type,
+            )
+            return self._fallback_query_signals(query_text=query_text, query_type=query_type)
 
-        json_str = _extract_json_object(llm_response)
-
-        # Remove JSON comments (// style)
-        import re
-
-        json_str = re.sub(r"//.*", "", json_str)
-
+        json_str = re.sub(r"//.*", "", _extract_json_object(llm_response))
         try:
-            strategy = json.loads(json_str)
+            parsed = json.loads(json_str)
         except json.JSONDecodeError:
             logger.warning(
-                "planner_llm_json_parse_failed",
+                "planner_signal_llm_json_parse_failed",
                 query_text=query_text,
                 query_type=query_type,
                 response_preview=llm_response[:200],
             )
-            return self.validate_strategy(self._fallback_strategy(query_type=query_type))
+            return self._fallback_query_signals(query_text=query_text, query_type=query_type)
 
-        return self.validate_strategy(strategy)
+        return self._normalize_query_signals(parsed, query_text=query_text, query_type=query_type)
 
-    def _fallback_strategy(self, *, query_type: str) -> dict:
-        qtype = (query_type or "").strip().lower()
-        if qtype in {"comparison", "compare"}:
-            retrieval_type = "hybrid"
-            initial_k = 20
-            generation = "structured_comparison"
-            type_transformation = "comparison_query_generation"
-        elif qtype in {"multi-hop", "multihop"}:
-            retrieval_type = "hybrid"
-            initial_k = 40
-            generation = "reasoned_answer_synthesis"
-            type_transformation = "sub_query_decomposition"
-        elif qtype in {"summarization", "summary"}:
-            retrieval_type = "dense"
-            initial_k = 30
-            generation = "condensed_summary"
-            type_transformation = "summary_focused_rewrite"
-        elif qtype in {"factoid", "factual"}:
-            retrieval_type = "sparse"
-            initial_k = 10
-            generation = "concise_grounded_answer"
-            type_transformation = "keyword_expansion"
-        else:
-            retrieval_type = "hybrid"
-            initial_k = 20
-            generation = "clear_explanatory_answer"
-            type_transformation = "semantic_rewrite"
+    def _fallback_query_signals(
+        self,
+        *,
+        query_text: str,
+        query_type: str,
+    ) -> QueryPlanningSignals:
+        """Heuristic query-state extraction when the LLM is unavailable."""
+        raw_hint = self._canonicalize_query_type(query_type)
+        text = query_text.lower()
 
-        return {
-            "query_type": query_type,
-            "query_transform": {
-                "is_query_clear": True,
-                "ambiguity_type": "none",
-                "clarity_transformation": "none",
-                "type_transformation": type_transformation,
-            },
-            "retrieval": {
-                "retrieval_type": retrieval_type,
-                "initial_k": initial_k,
-                "query_variants": [],
-                "split_k_across_variants": False,
-            },
-            "mmr": {
-                "enabled": retrieval_type != "sparse",
-                "fetch_k": initial_k,
-                "lambda_mult": 0.7,
-            },
-            "reranking": {
-                "enabled": retrieval_type != "sparse",
-                "candidate_k": initial_k,
-                "mode": "single",
-                "model": "bge-reranker-base",
-            },
-            "context": {
-                "token_budget_constrained": False,
-                "compression_enabled": False,
-                "long_context_available": False,
-                "final_k": max(5, min(initial_k, 20)),
-            },
-            "generation": {
-                "strategy": generation,
-            },
-            "reason": "Fallback strategy used because Ollama returned empty or non-JSON output.",
+        inferred_type = raw_hint
+        if any(token in text for token in ["compare", "difference", "versus", " vs "]):
+            inferred_type = "comparison"
+        elif any(token in text for token in ["summarize", "summary", "overview"]):
+            inferred_type = "summarization"
+        elif any(token in text for token in ["code", "api", "function", "class", "stack trace"]):
+            inferred_type = "code"
+        elif any(token in text for token in [" and ", " then ", "after", "before", "across"]):
+            inferred_type = "multi-hop" if raw_hint == "conceptual" else raw_hint
+        elif any(
+            token in text
+            for token in ["how many", "what is", "which", "when", "who", "list"]
+        ):
+            inferred_type = "factual" if raw_hint == "conceptual" else raw_hint
+
+        needs_temporal = any(
+            token in text
+            for token in ["today", "latest", "recent", "before", "after", "when", "current"]
+        )
+        needs_comparison = inferred_type == "comparison"
+        needs_decomposition = inferred_type == "multi-hop"
+        ambiguity_type = "multiple_meanings" if any(
+            token in text for token in ["bank", "apple", "python", "java"]
+        ) and len(text.split()) <= 4 else "none"
+        if any(token in text for token in ["types", "options", "benefits"]) and len(text.split()) > 10:
+            ambiguity_type = "too_broad"
+
+        complexity = "complex" if needs_decomposition else "moderate" if len(text.split()) > 10 else "simple"
+        answer_shape = {
+            "comparison": "comparison",
+            "summarization": "summary",
+            "code": "code",
+            "factual": "factoid",
+        }.get(inferred_type, "explanatory")
+        domain = "code" if inferred_type == "code" else "financial" if "bank" in text else "temporal" if needs_temporal else "general"
+
+        should_rerank = inferred_type in {"analytical", "comparison", "multi-hop", "code"} or ambiguity_type != "none"
+        need_high_precision = inferred_type in {"multi-hop", "comparison", "analytical"}
+        rerank_model_preference = "code" if inferred_type == "code" else "balanced"
+
+        fallback_signals = {
+            "query_type": inferred_type,
+            "is_query_clear": ambiguity_type == "none",
+            "ambiguity_type": ambiguity_type,
+            "complexity": complexity,
+            "needs_decomposition": needs_decomposition,
+            "needs_comparison": needs_comparison,
+            "needs_temporal_resolution": needs_temporal,
         }
+        policy_skip, policy_skip_reason = self.query_policy_engine.should_skip_query_transform(
+            fallback_signals
+        )
+        should_query_transform = not policy_skip
+
+        return QueryPlanningSignals(
+            query_type=inferred_type,
+            is_query_clear=ambiguity_type == "none",
+            ambiguity_type=ambiguity_type,
+            complexity=complexity,
+            answer_shape=answer_shape,
+            domain=domain,
+            needs_decomposition=needs_decomposition,
+            needs_comparison=needs_comparison,
+            needs_temporal_resolution=needs_temporal,
+            need_diversity=inferred_type in {"conceptual", "exploratory", "summarization"},
+            should_query_transform=should_query_transform,
+            query_transform_reason=(
+                policy_skip_reason.replace("Skipped query transform", "Skipped query transform (heuristic)")
+                if policy_skip
+                else "Heuristic fallback: query transform required."
+            ),
+            should_rerank=should_rerank,
+            need_high_precision=need_high_precision,
+            rerank_model_preference=rerank_model_preference,
+            rerank_reason="Heuristic fallback reranking decision.",
+            planner_confidence=0.45,
+            reason="Heuristic fallback signals used because query-signal inference was unavailable.",
+        )
+
+    def _normalize_query_signals(
+        self,
+        raw: dict[str, Any],
+        *,
+        query_text: str,
+        query_type: str,
+    ) -> QueryPlanningSignals:
+        """Normalize LLM-extracted query signals into a strict internal schema."""
+        fallback = self._fallback_query_signals(query_text=query_text, query_type=query_type)
+        normalized_query_type = self._canonicalize_query_type(
+            str(raw.get("query_type", fallback.query_type))
+        )
+        ambiguity_type = str(raw.get("ambiguity_type", fallback.ambiguity_type))
+        if ambiguity_type not in {"none", "too_broad", "multiple_meanings"}:
+            ambiguity_type = fallback.ambiguity_type
+
+        complexity = str(raw.get("complexity", fallback.complexity))
+        if complexity not in {"simple", "moderate", "complex"}:
+            complexity = fallback.complexity
+
+        answer_shape = str(raw.get("answer_shape", fallback.answer_shape))
+        if answer_shape not in {"factoid", "explanatory", "comparison", "summary", "code"}:
+            answer_shape = fallback.answer_shape
+
+        domain = str(raw.get("domain", fallback.domain))
+        if domain not in {"general", "code", "financial", "temporal"}:
+            domain = fallback.domain
+
+        planner_confidence = float(raw.get("planner_confidence", fallback.planner_confidence) or 0.0)
+        planner_confidence = min(max(planner_confidence, 0.0), 1.0)
+
+        rerank_model_preference = str(
+            raw.get("rerank_model_preference", fallback.rerank_model_preference)
+        ).lower()
+        if rerank_model_preference not in {
+            "low_latency",
+            "balanced",
+            "high_accuracy",
+            "multilingual",
+            "code",
+        }:
+            rerank_model_preference = fallback.rerank_model_preference
+
+        normalized_signals = {
+            "query_type": normalized_query_type,
+            "is_query_clear": bool(raw.get("is_query_clear", fallback.is_query_clear)),
+            "ambiguity_type": ambiguity_type,
+            "complexity": complexity,
+            "needs_decomposition": bool(raw.get("needs_decomposition", fallback.needs_decomposition)),
+            "needs_comparison": bool(raw.get("needs_comparison", fallback.needs_comparison)),
+            "needs_temporal_resolution": bool(
+                raw.get("needs_temporal_resolution", fallback.needs_temporal_resolution)
+            ),
+        }
+        if "should_query_transform" in raw:
+            should_query_transform = bool(raw.get("should_query_transform"))
+        else:
+            policy_skip, _ = self.query_policy_engine.should_skip_query_transform(normalized_signals)
+            should_query_transform = not policy_skip
+
+        return QueryPlanningSignals(
+            query_type=normalized_query_type,
+            is_query_clear=bool(raw.get("is_query_clear", fallback.is_query_clear)),
+            ambiguity_type=ambiguity_type,
+            complexity=complexity,
+            answer_shape=answer_shape,
+            domain=domain,
+            needs_decomposition=bool(raw.get("needs_decomposition", fallback.needs_decomposition)),
+            needs_comparison=bool(raw.get("needs_comparison", fallback.needs_comparison)),
+            needs_temporal_resolution=bool(
+                raw.get("needs_temporal_resolution", fallback.needs_temporal_resolution)
+            ),
+            need_diversity=bool(raw.get("need_diversity", fallback.need_diversity)),
+            should_query_transform=should_query_transform,
+            query_transform_reason=str(
+                raw.get("query_transform_reason", fallback.query_transform_reason)
+            ),
+            should_rerank=bool(raw.get("should_rerank", fallback.should_rerank)),
+            need_high_precision=bool(raw.get("need_high_precision", fallback.need_high_precision)),
+            rerank_model_preference=rerank_model_preference,
+            rerank_reason=str(raw.get("rerank_reason", fallback.rerank_reason)),
+            signals_from_llm=True,
+            planner_confidence=planner_confidence,
+            reason=str(raw.get("reason", fallback.reason)),
+        )
+
+    @staticmethod
+    def _canonicalize_query_type(query_type: str) -> str:
+        """Normalize caller or LLM query-family labels to planner-supported values."""
+        return canonicalize_query_type(query_type)
+
+    def _select_strategy_from_signals(self, signals: QueryPlanningSignals) -> dict[str, Any]:
+        """Choose execution strategy from the declarative query-policy engine."""
+        return self.query_policy_engine.select_strategy(signals)
     
     
     def validate_strategy(self, strategy: dict) -> dict:
@@ -953,6 +1185,7 @@ class PlannerAgent(BaseAgent):
         reranking = strategy.get("reranking", {})
         context = strategy.get("context", {})
         generation = strategy.get("generation", {})
+        query_signals = strategy.get("query_signals", {})
 
         # Validate query transform
         is_query_clear = bool(query_transform.get("is_query_clear", True))
@@ -1000,14 +1233,7 @@ class PlannerAgent(BaseAgent):
                 mode = "single"
 
             model = reranking.get("model", "cross-encoder/ms-marco-MiniLM-L-6-v2")
-            allowed_models = [
-                "cross-encoder/ms-marco-MiniLM-L-6-v2",
-                "bge-reranker-base",
-                "bge-reranker-large",
-                "bge-reranker-v2-m3",
-                "code_aware",
-            ]
-            if model not in allowed_models:
+            if not _is_supported_reranker_model(str(model)):
                 model = "cross-encoder/ms-marco-MiniLM-L-6-v2"
         else:
             candidate_k = None
@@ -1037,7 +1263,7 @@ class PlannerAgent(BaseAgent):
         generation_strategy = generation_strategy_aliases.get(raw_generation_strategy, "standard")
 
         return {
-            "query_type": strategy.get("query_type"),
+            "query_type": self._canonicalize_query_type(str(strategy.get("query_type", "conceptual"))),
 
             "query_transform": {
                 "is_query_clear": is_query_clear,
@@ -1086,4 +1312,5 @@ class PlannerAgent(BaseAgent):
             },
 
             "reason": strategy.get("reason", ""),
+            "query_signals": query_signals,
         }

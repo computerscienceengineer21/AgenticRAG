@@ -1,39 +1,174 @@
 """Query endpoints."""
 
+import asyncio
 import json
-import os
 import re
-from pathlib import Path
 import structlog
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from agentic_rag.query import UserQueryPipeline
 from packages.core.context import ExecutionContext
+from packages.ingestion.utils.locators import is_word_document
+from packages.ingestion.vector_store_agent import QdrantVectorStore
+from packages.observability.evaluation.async_query_evaluator import AsyncQueryEvaluator
 from packages.orchestration.orchestrator import GlobalOrchestrator
-from packages.retrieval.corpus_store import InMemoryCorpusStore
 from packages.retrieval.sparse_store.elasticsearch_store import ElasticsearchSparseStore
+from packages.shared.config import get_settings
 from packages.shared.types import GenerationResult, Query
 
 logger = structlog.get_logger(__name__)
 
 router = APIRouter()
 
-DEFAULT_CORPUS_PATH = (
-    Path(__file__).resolve().parents[3] / "packages" / "retrieval" / "sample_data" / "corpus.json"
+_EMPTY_RETRIEVAL_ERROR_MARKERS = (
+    "elasticsearch index is empty",
+    "qdrant collection is empty",
+    "index chunks before retrieval",
+    "run sparseindexagent or index_chunks() first",
 )
+
+
+class ConversationMessage(BaseModel):
+    """Relevant prior chat message used for follow-up disambiguation."""
+
+    role: Literal["user", "assistant"] = Field(..., description="Message role")
+    content: str = Field(..., min_length=1, description="Message text")
 
 
 class QueryRequest(BaseModel):
     """Query request model."""
 
+    model_config = {
+        "json_schema_extra": {
+            "example": {
+                "query": "string",
+                "parameters": {},
+                "corpus_id": None,
+                "document_id": None,
+                "user_id": "string",
+                "session_id": "string",
+            }
+        }
+    }
+
     query: str = Field(..., description="User query")
     parameters: Dict[str, Any] = Field(default_factory=dict, description="Query parameters")
+    response_style: Literal["concise", "comprehensive"] = Field(
+        "concise",
+        description="Desired answer detail level",
+    )
+    corpus_id: Optional[str] = Field(
+        None,
+        description="Corpus identifier to scope retrieval",
+        json_schema_extra={"example": None},
+    )
+    document_id: Optional[str] = Field(
+        None,
+        description="Document identifier to scope retrieval",
+        json_schema_extra={"example": None},
+    )
+    document_ids: Optional[List[str]] = Field(
+        None,
+        description="Multiple document identifiers to scope retrieval across",
+        json_schema_extra={"example": None},
+    )
     user_id: Optional[str] = Field(None, description="User identifier")
     session_id: Optional[str] = Field(None, description="Session identifier")
+    conversation_history: List[ConversationMessage] = Field(
+        default_factory=list,
+        description="Relevant prior conversation turns for context-aware follow-up queries",
+    )
+
+
+class CitationLink(BaseModel):
+    """Clickable link extracted from an HTML source chunk."""
+
+    text: str
+    href: str
+
+
+class Citation(BaseModel):
+    """Structured source citation with document locators."""
+
+    chunk_id: str
+    document_id: str
+    filename: Optional[str] = None
+    page_start: Optional[int] = None
+    page_end: Optional[int] = None
+    line_start: Optional[int] = None
+    line_end: Optional[int] = None
+    char_start: Optional[int] = None
+    char_end: Optional[int] = None
+    excerpt: Optional[str] = None
+    source_url: Optional[str] = Field(
+        None,
+        description="Primary page URL for this citation (e.g. canonical or detail page)",
+    )
+    links: List[CitationLink] = Field(
+        default_factory=list,
+        description="Clickable links found in the cited chunk",
+    )
+
+
+class ExecutionDebugChunk(BaseModel):
+    """Compact chunk payload for playground execution inspection."""
+
+    id: str
+    content: Optional[str] = None
+    document_id: Optional[str] = None
+    chunk_index: Optional[int] = None
+    source: Optional[str] = None
+    filename: Optional[str] = None
+    page_start: Optional[int] = None
+    page_end: Optional[int] = None
+    source_url: Optional[str] = None
+    links: List[CitationLink] = Field(default_factory=list)
+
+
+class ExecutionDebugHistoryEntry(BaseModel):
+    """Single orchestration step recorded during query execution."""
+
+    step_id: Optional[str] = None
+    agent_name: Optional[str] = None
+    success: Optional[bool] = None
+    timestamp: Optional[str] = None
+    duration_ms: Optional[int] = None
+
+
+class ExecutionDebugTransformationEntry(BaseModel):
+    """Compact transform tool audit entry."""
+
+    tool: str = ""
+    description: str = ""
+
+
+class ExecutionDebug(BaseModel):
+    """Optional debug payload for the query playground."""
+
+    original_query: Optional[str] = None
+    transformed_query: Optional[str] = None
+    query_transform_skipped: Optional[bool] = None
+    query_transform_skip_reason: Optional[str] = None
+    retrieval_intent: Optional[str] = None
+    retrieval_strategy: Optional[str] = None
+    query_type: Optional[str] = None
+    rewritten_queries: List[str] = Field(default_factory=list)
+    applied_tools: List[str] = Field(default_factory=list)
+    transformation_trace: List[ExecutionDebugTransformationEntry] = Field(default_factory=list)
+    keyword_queries: List[str] = Field(default_factory=list)
+    semantic_queries: List[str] = Field(default_factory=list)
+    retrieved_chunks: List[ExecutionDebugChunk] = Field(default_factory=list)
+    reranked_chunks: List[ExecutionDebugChunk] = Field(default_factory=list)
+    retrieval_backend: Optional[str] = None
+    generation_model: Optional[str] = None
+    generation_strategy: Optional[str] = None
+    generation_provider: Optional[str] = None
+    execution_history: List[ExecutionDebugHistoryEntry] = Field(default_factory=list)
 
 
 class QueryResponse(BaseModel):
@@ -52,6 +187,14 @@ class QueryResponse(BaseModel):
     source_chunk_ids: List[str] = Field(
         default_factory=list,
         description="Chunk IDs used as evidence (UUIDs from retrieval)",
+    )
+    citations: List[Citation] = Field(
+        default_factory=list,
+        description="Structured citations with extension-specific locators (page or char offsets), line numbers, and excerpts",
+    )
+    execution_debug: Optional[ExecutionDebug] = Field(
+        None,
+        description="Pipeline debug metadata when include_debug is enabled",
     )
 
 
@@ -85,12 +228,186 @@ def _extract_structured_payload(text: str) -> Optional[Dict[str, Any]]:
     return parsed if isinstance(parsed, dict) else None
 
 
+def _optional_int(value: Any) -> Optional[int]:
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_citation_links(raw_links: Any) -> List[CitationLink]:
+    if not isinstance(raw_links, list):
+        return []
+    links: List[CitationLink] = []
+    for item in raw_links:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("text") or "").strip()
+        href = str(item.get("href") or "").strip()
+        if text and href:
+            links.append(CitationLink(text=text, href=href))
+    return links
+
+
+def _parse_citations(raw_citations: Any) -> List[Citation]:
+    if not isinstance(raw_citations, list):
+        return []
+
+    citations: List[Citation] = []
+    for item in raw_citations:
+        if not isinstance(item, dict):
+            continue
+        chunk_id = item.get("chunk_id")
+        document_id = item.get("document_id")
+        if not chunk_id or not document_id:
+            continue
+        filename = str(item["filename"]) if item.get("filename") else None
+        locator_fields: Dict[str, Optional[int]] = {}
+        if is_word_document(filename):
+            locator_fields["char_start"] = _optional_int(item.get("char_start"))
+            locator_fields["char_end"] = _optional_int(item.get("char_end"))
+        else:
+            locator_fields["page_start"] = _optional_int(item.get("page_start"))
+            locator_fields["page_end"] = _optional_int(item.get("page_end"))
+
+        citations.append(
+            Citation(
+                chunk_id=str(chunk_id),
+                document_id=str(document_id),
+                filename=filename,
+                line_start=_optional_int(item.get("line_start")),
+                line_end=_optional_int(item.get("line_end")),
+                excerpt=str(item["excerpt"]) if item.get("excerpt") else None,
+                source_url=str(item["source_url"]) if item.get("source_url") else None,
+                links=_parse_citation_links(item.get("links")),
+                **locator_fields,
+            )
+        )
+    return citations
+
+
+def _parse_execution_debug(raw_debug: Any) -> Optional[ExecutionDebug]:
+    if not isinstance(raw_debug, dict):
+        return None
+
+    def _parse_chunks(raw_chunks: Any) -> List[ExecutionDebugChunk]:
+        if not isinstance(raw_chunks, list):
+            return []
+        chunks: List[ExecutionDebugChunk] = []
+        for item in raw_chunks[:10]:
+            if not isinstance(item, dict):
+                continue
+            chunk_id = str(item.get("id") or "")
+            if not chunk_id:
+                continue
+            chunks.append(
+                ExecutionDebugChunk(
+                    id=chunk_id,
+                    content=str(item["content"]) if item.get("content") else None,
+                    document_id=str(item["document_id"]) if item.get("document_id") else None,
+                    chunk_index=_optional_int(item.get("chunk_index")),
+                    source=str(item["source"]) if item.get("source") else None,
+                    filename=str(item["filename"]) if item.get("filename") else None,
+                    page_start=_optional_int(item.get("page_start")),
+                    page_end=_optional_int(item.get("page_end")),
+                    source_url=str(item["source_url"]) if item.get("source_url") else None,
+                    links=_parse_citation_links(item.get("links")),
+                )
+            )
+        return chunks
+
+    def _parse_history(raw_history: Any) -> List[ExecutionDebugHistoryEntry]:
+        if not isinstance(raw_history, list):
+            return []
+        history: List[ExecutionDebugHistoryEntry] = []
+        for item in raw_history:
+            if not isinstance(item, dict):
+                continue
+            timestamp = item.get("timestamp")
+            history.append(
+                ExecutionDebugHistoryEntry(
+                    step_id=str(item["step_id"]) if item.get("step_id") else None,
+                    agent_name=str(item["agent_name"]) if item.get("agent_name") else None,
+                    success=bool(item["success"]) if item.get("success") is not None else None,
+                    timestamp=str(timestamp) if timestamp is not None else None,
+                    duration_ms=_optional_int(item.get("duration_ms")),
+                )
+            )
+        return history
+
+    def _parse_string_list(raw_values: Any) -> List[str]:
+        if not isinstance(raw_values, list):
+            return []
+        return [str(item) for item in raw_values if item is not None]
+
+    def _parse_transformation_trace(raw_trace: Any) -> List[ExecutionDebugTransformationEntry]:
+        if not isinstance(raw_trace, list):
+            return []
+        trace: List[ExecutionDebugTransformationEntry] = []
+        for item in raw_trace[:10]:
+            if not isinstance(item, dict):
+                continue
+            trace.append(
+                ExecutionDebugTransformationEntry(
+                    tool=str(item.get("tool") or item.get("tool_name") or ""),
+                    description=str(item.get("description") or ""),
+                )
+            )
+        return trace
+
+    return ExecutionDebug(
+        original_query=str(raw_debug["original_query"])
+        if raw_debug.get("original_query")
+        else None,
+        transformed_query=str(raw_debug["transformed_query"])
+        if raw_debug.get("transformed_query")
+        else None,
+        query_transform_skipped=bool(raw_debug["query_transform_skipped"])
+        if raw_debug.get("query_transform_skipped") is not None
+        else None,
+        query_transform_skip_reason=str(raw_debug["query_transform_skip_reason"])
+        if raw_debug.get("query_transform_skip_reason")
+        else None,
+        retrieval_intent=str(raw_debug["retrieval_intent"])
+        if raw_debug.get("retrieval_intent")
+        else None,
+        retrieval_strategy=str(raw_debug["retrieval_strategy"])
+        if raw_debug.get("retrieval_strategy")
+        else None,
+        query_type=str(raw_debug["query_type"]) if raw_debug.get("query_type") else None,
+        rewritten_queries=_parse_string_list(raw_debug.get("rewritten_queries")),
+        applied_tools=_parse_string_list(raw_debug.get("applied_tools")),
+        transformation_trace=_parse_transformation_trace(raw_debug.get("transformation_trace")),
+        keyword_queries=_parse_string_list(raw_debug.get("keyword_queries")),
+        semantic_queries=_parse_string_list(raw_debug.get("semantic_queries")),
+        retrieved_chunks=_parse_chunks(raw_debug.get("retrieved_chunks")),
+        reranked_chunks=_parse_chunks(raw_debug.get("reranked_chunks")),
+        retrieval_backend=str(raw_debug["retrieval_backend"])
+        if raw_debug.get("retrieval_backend")
+        else None,
+        generation_model=str(raw_debug["generation_model"])
+        if raw_debug.get("generation_model")
+        else None,
+        generation_strategy=str(raw_debug["generation_strategy"])
+        if raw_debug.get("generation_strategy")
+        else None,
+        generation_provider=str(raw_debug["generation_provider"])
+        if raw_debug.get("generation_provider")
+        else None,
+        execution_history=_parse_history(raw_debug.get("execution_history")),
+    )
+
+
 def _build_query_response(
     *,
     query_id: str,
     request_id: str,
     response_id: str,
     generation_result: Any,
+    include_debug: bool = False,
+    result_metadata: Optional[Dict[str, Any]] = None,
 ) -> QueryResponse:
     """Map pipeline output: plain answer in response, quality fields alongside."""
     if not isinstance(generation_result, GenerationResult):
@@ -106,6 +423,7 @@ def _build_query_response(
     confidence = meta.get("confidence")
     missing_information = meta.get("missing_information")
     source_chunk_ids = list(meta.get("source_chunk_ids") or generation_result.citations or [])
+    citations = _parse_citations(meta.get("citations"))
 
     # Fallback for older runs that still embed JSON in text.
     if confidence is None and missing_information is None and not source_chunk_ids:
@@ -125,6 +443,12 @@ def _build_query_response(
     if confidence is not None:
         confidence = str(confidence)
 
+    execution_debug = None
+    if include_debug:
+        execution_debug = _parse_execution_debug(
+            dict(result_metadata or {}).get("execution_debug")
+        )
+
     return QueryResponse(
         query_id=query_id,
         request_id=request_id,
@@ -133,6 +457,40 @@ def _build_query_response(
         confidence=confidence,
         missing_information=missing_information,
         source_chunk_ids=source_chunk_ids,
+        citations=citations,
+        execution_debug=execution_debug,
+    )
+
+
+def _is_empty_retrieval_error(error: Any) -> bool:
+    message = str(error or "").lower()
+    return any(marker in message for marker in _EMPTY_RETRIEVAL_ERROR_MARKERS)
+
+
+def _build_empty_retrieval_response(
+    *,
+    query_id: str,
+    request_id: str,
+    response_id: str,
+) -> QueryResponse:
+    return _build_query_response(
+        query_id=query_id,
+        request_id=request_id,
+        response_id=response_id,
+        generation_result=GenerationResult(
+            text=(
+                "No indexed documents are available yet for retrieval. "
+                "Re-ingest the document and try the query again."
+            ),
+            citations=[],
+            metadata={
+                "confidence": "low",
+                "missing_information": True,
+                "source_chunk_ids": [],
+                "citations": [],
+                "reason": "empty_retrieval_store",
+            },
+        ),
     )
 
 
@@ -150,6 +508,20 @@ def get_orchestrator(request: Request) -> GlobalOrchestrator:
     return injector.get(GlobalOrchestrator)
 
 
+def get_async_query_evaluator(request: Request) -> Optional[AsyncQueryEvaluator]:
+    """Get the async query evaluator when the app injector is available."""
+    app = getattr(request, "app", None)
+    state = getattr(app, "state", None)
+    injector = getattr(state, "injector", None)
+    if injector is None:
+        return None
+    try:
+        return injector.get(AsyncQueryEvaluator)
+    except Exception as exc:
+        logger.warning("async_query_evaluator_unavailable", error=str(exc))
+        return None
+
+
 def get_query_pipeline(
     orchestrator: GlobalOrchestrator = Depends(get_orchestrator),
 ) -> UserQueryPipeline:
@@ -157,46 +529,92 @@ def get_query_pipeline(
     return UserQueryPipeline(orchestrator=orchestrator)
 
 
-def _resolve_corpus_path(request: QueryRequest) -> Optional[Path]:
-    candidate = (
-        request.parameters.get("corpus_path")
-        or request.parameters.get("corpus")
-        or os.getenv("RAG_CORPUS_PATH")
-        or os.getenv("CORPUS_PATH")
+def _sanitize_query_parameters(parameters: Dict[str, Any]) -> Dict[str, Any]:
+    """Drop null-valued request parameters so downstream defaults can apply."""
+    return {
+        key: value
+        for key, value in parameters.items()
+        if value is not None
+    }
+
+
+def _build_query_metadata(request: QueryRequest) -> Dict[str, Any]:
+    query_metadata: Dict[str, Any] = {"response_style": request.response_style}
+    metadata_filters = dict(request.parameters.get("metadata_filters") or {})
+
+    document_ids = [str(doc_id) for doc_id in (request.document_ids or []) if doc_id]
+
+    if document_ids:
+        # Multi-document scope: filter by document ids only. Selected documents
+        # may span corpora (each upload batch has its own corpus), so a single
+        # corpus filter is intentionally omitted here.
+        query_metadata["document_ids"] = document_ids
+        metadata_filters["document_id"] = document_ids
+    else:
+        if request.corpus_id:
+            query_metadata["corpus_id"] = str(request.corpus_id)
+            metadata_filters["corpus_id"] = str(request.corpus_id)
+        if request.document_id:
+            query_metadata["document_id"] = str(request.document_id)
+            metadata_filters["document_id"] = str(request.document_id)
+
+    if metadata_filters:
+        query_metadata["metadata_filters"] = metadata_filters
+    if request.conversation_history:
+        query_metadata["conversation_history"] = [
+            message.model_dump() for message in request.conversation_history
+        ]
+    return query_metadata
+
+
+def _build_query_and_context(
+    request: QueryRequest,
+    http_request: Request,
+) -> Tuple[Query, ExecutionContext]:
+    """Build the query object and execution context (with retrieval stores)."""
+    query = Query(
+        id=str(uuid4()),
+        text=request.query,
+        parameters=_sanitize_query_parameters(request.parameters),
+        metadata=_build_query_metadata(request),
     )
 
-    if candidate:
-        return Path(str(candidate)).expanduser()
+    context = ExecutionContext(
+        user_id=request.user_id,
+        session_id=request.session_id,
+    )
+    context.add_metadata("request_id", getattr(http_request.state, "request_id", ""))
+    context.add_metadata("response_id", getattr(http_request.state, "response_id", ""))
+    context.add_metadata("corpus_source_kind", "durable_store_only")
+    if request.corpus_id:
+        context.add_metadata("corpus_id", str(request.corpus_id))
+    if request.document_id:
+        context.add_metadata("document_id", str(request.document_id))
 
-    if DEFAULT_CORPUS_PATH.exists():
-        return DEFAULT_CORPUS_PATH
+    settings = get_settings()
 
-    return None
+    # BM25 sparse retrieval against ingested uploads (Elasticsearch)
+    try:
+        sparse_store = ElasticsearchSparseStore.from_settings()
+        context.metadata["sparse_store"] = sparse_store
+        context.add_metadata("sparse_store_backend", "elasticsearch")
+    except Exception as exc:
+        logger.warning("elasticsearch_sparse_store_unavailable", error=str(exc))
 
+    # Dense retrieval against ingested uploads (Qdrant)
+    try:
+        vector_store = QdrantVectorStore(
+            url=settings.vector_store.qdrant_url,
+            collection_name="documents",
+        )
+        context.metadata["vector_store"] = vector_store
+        context.add_metadata("vector_store_backend", "qdrant")
+        context.add_metadata("vector_store_url", settings.vector_store.qdrant_url)
+        context.add_metadata("corpus_source", settings.vector_store.qdrant_url)
+    except Exception as exc:
+        logger.warning("qdrant_vector_store_unavailable", error=str(exc))
 
-def _inject_corpus_if_available(
-    request: QueryRequest,
-    context: ExecutionContext,
-    http_request: Request,
-) -> None:
-    if context.get_metadata("corpus") is not None:
-        return
-
-    latest_ingested_corpus = getattr(http_request.app.state, "latest_ingested_corpus", None)
-    if latest_ingested_corpus is not None:
-        context.add_metadata("corpus", latest_ingested_corpus)
-        latest_filename = getattr(http_request.app.state, "latest_ingested_filename", None)
-        if latest_filename:
-            context.add_metadata("corpus_source", str(latest_filename))
-        return
-
-    corpus_path = _resolve_corpus_path(request)
-    if corpus_path is None:
-        return
-
-    corpus = InMemoryCorpusStore.from_raw_path(corpus_path)
-    context.add_metadata("corpus", corpus)
-    context.add_metadata("corpus_path", str(corpus_path))
+    return query, context
 
 
 @router.post("/query", response_model=QueryResponse)
@@ -216,47 +634,177 @@ async def execute_query(
         Query response
     """
     logger.info("query_request_received", query=request.query)
+    request_id = getattr(http_request.state, "request_id", "")
+    response_id = getattr(http_request.state, "response_id", "")
     
     try:
-        # Create query object
-        query = Query(
-            id=str(uuid4()),
-            text=request.query,
-            parameters=request.parameters,
-        )
-        
-        # Create execution context
-        context = ExecutionContext(
-            user_id=request.user_id,
-            session_id=request.session_id,
-        )
-        context.add_metadata("request_id", getattr(http_request.state, "request_id", ""))
-        context.add_metadata("response_id", getattr(http_request.state, "response_id", ""))
-
-        # BM25 sparse / hybrid retrieval against ingested uploads (Elasticsearch)
-        try:
-            context.metadata["sparse_store"] = ElasticsearchSparseStore.from_settings()
-        except Exception as exc:
-            logger.warning("elasticsearch_sparse_store_unavailable", error=str(exc))
-
-        _inject_corpus_if_available(request, context, http_request)
+        query, context = _build_query_and_context(request, http_request)
         
         # Execute query
         result = await query_pipeline.run(query, context)
         
         if not result.success:
+            if _is_empty_retrieval_error(result.error):
+                logger.warning("query_empty_retrieval_store", error=result.error, query_id=query.id)
+                return _build_empty_retrieval_response(
+                    query_id=query.id,
+                    request_id=request_id,
+                    response_id=response_id,
+                )
             raise HTTPException(status_code=500, detail=result.error)
         
+        evaluator = get_async_query_evaluator(http_request)
+        evaluation_payload = dict(result.metadata or {}).get("evaluation_payload")
+        if evaluator is not None and evaluation_payload:
+            evaluator.schedule(
+                query_id=query.id,
+                request_id=request_id,
+                response_id=response_id,
+                payload=evaluation_payload,
+            )
+
+        include_debug = bool(request.parameters.get("include_debug"))
         return _build_query_response(
             query_id=query.id,
-            request_id=getattr(http_request.state, "request_id", ""),
-            response_id=getattr(http_request.state, "response_id", ""),
+            request_id=request_id,
+            response_id=response_id,
             generation_result=result.data,
+            include_debug=include_debug,
+            result_metadata=dict(result.metadata or {}),
         )
         
+    except HTTPException:
+        raise
     except Exception as e:
+        if _is_empty_retrieval_error(e):
+            logger.warning("query_empty_retrieval_store", error=str(e), query_id=query.id)
+            return _build_empty_retrieval_response(
+                query_id=query.id,
+                request_id=request_id,
+                response_id=response_id,
+            )
         logger.error("query_execution_failed", error=str(e), exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
+
+
+def _sse_frame(payload: Dict[str, Any]) -> str:
+    """Serialize a dict as a Server-Sent Events data frame."""
+    return f"data: {json.dumps(payload, default=str)}\n\n"
+
+
+@router.post("/query/stream")
+async def execute_query_stream(
+    request: QueryRequest,
+    http_request: Request,
+    query_pipeline: UserQueryPipeline = Depends(get_query_pipeline),
+) -> StreamingResponse:
+    """
+    Execute a query and stream real-time pipeline step events over SSE.
+
+    Emits ``step_start`` / ``step_complete`` events as each agent runs, then a
+    final ``done`` event carrying the full :class:`QueryResponse`, or an
+    ``error`` event on failure.
+    """
+    logger.info("query_stream_request_received", query=request.query)
+
+    query, context = _build_query_and_context(request, http_request)
+    request_id = getattr(http_request.state, "request_id", "")
+    response_id = getattr(http_request.state, "response_id", "")
+    include_debug = bool(request.parameters.get("include_debug"))
+
+    queue: "asyncio.Queue[Dict[str, Any]]" = asyncio.Queue()
+
+    async def listener(event: Dict[str, Any]) -> None:
+        await queue.put(event)
+
+    context.metadata["step_listener"] = listener
+
+    async def run_pipeline() -> Dict[str, Any]:
+        """Run the pipeline and return the terminal SSE event payload."""
+        try:
+            result = await query_pipeline.run(query, context)
+
+            if not result.success:
+                if _is_empty_retrieval_error(result.error):
+                    logger.warning(
+                        "query_empty_retrieval_store", error=result.error, query_id=query.id
+                    )
+                    response = _build_empty_retrieval_response(
+                        query_id=query.id,
+                        request_id=request_id,
+                        response_id=response_id,
+                    )
+                    return {"type": "done", "response": response.model_dump()}
+                return {"type": "error", "detail": str(result.error)}
+
+            evaluator = get_async_query_evaluator(http_request)
+            evaluation_payload = dict(result.metadata or {}).get("evaluation_payload")
+            if evaluator is not None and evaluation_payload:
+                evaluator.schedule(
+                    query_id=query.id,
+                    request_id=request_id,
+                    response_id=response_id,
+                    payload=evaluation_payload,
+                )
+
+            response = _build_query_response(
+                query_id=query.id,
+                request_id=request_id,
+                response_id=response_id,
+                generation_result=result.data,
+                include_debug=include_debug,
+                result_metadata=dict(result.metadata or {}),
+            )
+            return {"type": "done", "response": response.model_dump()}
+        except Exception as exc:
+            if _is_empty_retrieval_error(exc):
+                logger.warning(
+                    "query_empty_retrieval_store", error=str(exc), query_id=query.id
+                )
+                response = _build_empty_retrieval_response(
+                    query_id=query.id,
+                    request_id=request_id,
+                    response_id=response_id,
+                )
+                return {"type": "done", "response": response.model_dump()}
+            logger.error("query_stream_execution_failed", error=str(exc), exc_info=True)
+            return {"type": "error", "detail": str(exc)}
+
+    async def event_generator():
+        task = asyncio.create_task(run_pipeline())
+        try:
+            while True:
+                queue_get = asyncio.create_task(queue.get())
+                done, _ = await asyncio.wait(
+                    {queue_get, task}, return_when=asyncio.FIRST_COMPLETED
+                )
+
+                # Drain any step events that arrived before the task finished.
+                if queue_get in done:
+                    yield _sse_frame(queue_get.result())
+                else:
+                    queue_get.cancel()
+
+                if task in done:
+                    # Flush any remaining buffered step events.
+                    while not queue.empty():
+                        yield _sse_frame(queue.get_nowait())
+                    break
+
+            yield _sse_frame(task.result())
+        finally:
+            if not task.done():
+                task.cancel()
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.get("/query/{query_id}")

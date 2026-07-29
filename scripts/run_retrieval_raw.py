@@ -13,12 +13,15 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import uuid
 from pathlib import Path
 
 from packages.core.context import ExecutionContext
-from packages.retrieval.corpus_store import InMemoryCorpusStore
+from packages.ingestion.vector_store_agent import QdrantVectorStore
+from packages.retrieval.raw_corpus import load_chunks_from_raw_path
 from packages.retrieval.retrieval_agent import RetrievalAgent
 from packages.retrieval.sparse_store.elasticsearch_store import ElasticsearchSparseStore
+from packages.shared.config import get_settings
 from packages.shared.types import Query
 
 DEFAULT_CORPUS = Path(__file__).resolve().parent.parent / "packages/retrieval/sample_data/corpus.json"
@@ -27,20 +30,35 @@ DEFAULT_QUERIES = Path(__file__).resolve().parent.parent / "packages/retrieval/s
 
 async def run(args: argparse.Namespace) -> None:
     context = ExecutionContext()
-    if args.elasticsearch:
-        store = ElasticsearchSparseStore.from_settings()
-        print(f"Elasticsearch index '{store.index_name}' document count: {store.count}")
-        if store.count == 0:
-            raise SystemExit(
-                "Elasticsearch index is empty. Ingest via API or run "
-                "scripts/index_corpus_elasticsearch.py after setting .env."
-            )
-        context.metadata["sparse_store"] = store
-        extra_sparse = {"sparse_backend": "elasticsearch"}
-    else:
-        corpus = InMemoryCorpusStore.from_raw_path(args.corpus)
-        context.metadata["corpus"] = corpus
-        extra_sparse = {}
+    settings = get_settings()
+    corpus_id = args.corpus_id or f"raw-{Path(args.corpus).stem}"
+    chunks = load_chunks_from_raw_path(args.corpus)
+    for chunk in chunks:
+        chunk.metadata = {
+            **dict(chunk.metadata or {}),
+            "corpus_id": corpus_id,
+        }
+
+    vector_store = QdrantVectorStore(
+        url=settings.vector_store.qdrant_url,
+        collection_name=args.collection_name,
+    )
+    if args.reindex:
+        vector_store.reset()
+    vector_count = vector_store.upsert_chunks(chunks)
+    context.metadata["vector_store"] = vector_store
+
+    store = ElasticsearchSparseStore.from_settings()
+    if args.reindex:
+        store.ensure_index(delete_existing=True)
+    indexed = store.index_chunks(chunks)
+    context.metadata["sparse_store"] = store
+    extra_sparse = {"sparse_backend": "elasticsearch"}
+
+    print(
+        f"Prepared durable corpus '{corpus_id}' "
+        f"(Qdrant upserts={vector_count}, Elasticsearch indexed={indexed})"
+    )
 
     agent = RetrievalAgent.create_with_defaults()
 
@@ -50,7 +68,14 @@ async def run(args: argparse.Namespace) -> None:
             Query(
                 id=item.get("id", f"q-{i}"),
                 text=item["text"],
-                metadata=item.get("metadata", {}),
+                metadata={
+                    **dict(item.get("metadata", {})),
+                    "corpus_id": corpus_id,
+                    "metadata_filters": {
+                        **dict((item.get("metadata") or {}).get("metadata_filters") or {}),
+                        "corpus_id": corpus_id,
+                    },
+                },
             )
             for i, item in enumerate(queries_payload)
         ]
@@ -60,8 +85,12 @@ async def run(args: argparse.Namespace) -> None:
                 id="adhoc",
                 text=args.query,
                 metadata={
+                    "corpus_id": corpus_id,
                     "query_type": args.query_type,
                     "document_type": args.document_type,
+                    "metadata_filters": {
+                        "corpus_id": corpus_id,
+                    },
                 },
             )
         ]
@@ -102,11 +131,9 @@ def main() -> None:
     parser.add_argument("--fusion", type=str, default=None, choices=["alpha", "rrf"])
     parser.add_argument("--alpha", type=float, default=None)
     parser.add_argument("--top-k", type=int, default=None)
-    parser.add_argument(
-        "--elasticsearch",
-        action="store_true",
-        help="Use Elasticsearch BM25 (connection from .env only)",
-    )
+    parser.add_argument("--corpus-id", type=str, default=None)
+    parser.add_argument("--collection-name", type=str, default=f"raw-smoke-{uuid.uuid4().hex[:8]}")
+    parser.add_argument("--reindex", action="store_true")
     args = parser.parse_args()
 
     if args.queries_file is None and args.query is None:

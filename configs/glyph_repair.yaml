@@ -1,0 +1,21 @@
+# Glyph repair table for PDFs that embed symbols via broken fonts.
+#
+# Some PDFs (notably Indian annual reports) render the rupee sign and other
+# symbols with legacy fonts that place the glyph on the wrong character slot and
+# omit a correct ToUnicode mapping. Every text extractor then emits the wrong
+# codepoint (e.g. ₹ comes out as a backtick "`").
+#
+# Repairs are applied ONLY to characters drawn with a matching font, so legitimate
+# occurrences of the source character (in normal/code fonts) are never touched.
+#
+# To support a new broken font, add an entry: list name fragments to match
+# (case-insensitive, matched against the embedded base font name) and the
+# character remap to apply.
+
+broken_fonts:
+  # Legacy rupee fonts (Foradian "Rupee", WebRupee, and subset variants like
+  # "QFXNRC+Rupee") map ₹ onto the grave-accent / backtick slot (U+0060).
+  - match: ["rupee", "foradian", "webrupee"]
+    remap:
+      "`": "\u20b9"   # GRAVE ACCENT -> INDIAN RUPEE SIGN
+      "~": "\u20b9"   # some variants use tilde for the same glyph

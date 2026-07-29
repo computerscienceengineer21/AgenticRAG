@@ -1,0 +1,221 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from unittest.mock import MagicMock
+from uuid import uuid4
+
+import pytest
+
+from packages.core.context import ExecutionContext
+from packages.core.registry import ToolRegistry
+from packages.orchestration.execution_plan import ExecutionPlan, ExecutionStep
+from packages.orchestration.orchestrator import GlobalOrchestrator
+from packages.orchestration.planner import PlannerAgent
+from packages.orchestration.workflow_context import WorkflowContext
+from packages.retrieval.query_transform.schemas import (
+    QueryTransformOutput,
+    RetrievalIntent,
+    RetrievalStrategy,
+    RetrieverHints,
+)
+from packages.shared.types import AgentResult, Chunk, GenerationResult, Query, RetrievalResult
+
+
+def _make_orchestrator() -> GlobalOrchestrator:
+    planner = MagicMock(spec=PlannerAgent)
+    return GlobalOrchestrator(
+        planner=planner,
+        decision_engine=MagicMock(),
+        state_store=MagicMock(),
+    )
+
+
+def test_build_step_input_uses_query_transform_output_for_retrieval() -> None:
+    orchestrator = _make_orchestrator()
+    workflow_query = Query(
+        id="q1",
+        text="raw user query",
+        parameters={"existing": "value"},
+        metadata={"query_type": "conceptual"},
+    )
+    workflow_context = WorkflowContext(query=workflow_query)
+
+    transform_step_id = uuid4()
+    retrieval_step = ExecutionStep(
+        agent_name="RetrievalAgent",
+        input_data={"query": workflow_query.text},
+        dependencies=[transform_step_id],
+    )
+    transform_output = QueryTransformOutput(
+        normalized_query="normalized user query",
+        rewritten_queries=["rewrite one", "rewrite two"],
+        keyword_queries=["keyword query"],
+        semantic_queries=["semantic query"],
+        metadata_filters={"language": "en"},
+        retrieval_intent=RetrievalIntent.CONCEPTUAL,
+        retrieval_strategy=RetrievalStrategy.SEMANTIC,
+        retriever_hints=RetrieverHints(
+            top_k=12,
+            use_mmr=True,
+            preferred_document_types=["faq"],
+        ),
+        hypothetical_document="synthetic passage",
+        inferred_document_types=["guide"],
+        ambiguity_score=0.2,
+        confidence_score=0.9,
+    )
+    results = {
+        transform_step_id: AgentResult(success=True, data=transform_output),
+    }
+
+    built_query = orchestrator._build_step_input(retrieval_step, results, workflow_context)
+
+    assert isinstance(built_query, Query)
+    assert built_query.text == "normalized user query"
+    assert built_query.parameters["existing"] == "value"
+    assert built_query.parameters["top_k"] == 12
+    assert built_query.metadata["original_query_text"] == "raw user query"
+    assert built_query.metadata["normalized_query"] == "normalized user query"
+    assert built_query.metadata["rewritten_queries"] == ["rewrite one", "rewrite two"]
+    assert built_query.metadata["keyword_queries"] == ["keyword query"]
+    assert built_query.metadata["semantic_queries"] == ["semantic query"]
+    assert built_query.metadata["metadata_filters"] == {"language": "en"}
+    assert built_query.metadata["retrieval_strategy"] == "RetrievalStrategy.SEMANTIC"
+    assert built_query.metadata["retrieval_intent"] == "RetrievalIntent.CONCEPTUAL"
+    assert built_query.metadata["document_type"] == "faq"
+    assert built_query.metadata["need_diversity"] is True
+    assert built_query.metadata["hypothetical_document"] == "synthetic passage"
+
+
+def test_capture_evaluation_payload_records_transformed_query() -> None:
+    orchestrator = _make_orchestrator()
+    evaluation_payload: dict = {}
+
+    orchestrator._capture_evaluation_payload(
+        evaluation_payload=evaluation_payload,
+        agent_name="QueryTransformAgent",
+        step_input_data=None,
+        result=AgentResult(
+            success=True,
+            data=QueryTransformOutput(normalized_query="normalized user query"),
+        ),
+    )
+
+    assert evaluation_payload["transformed_query"] == "normalized user query"
+
+
+@dataclass
+class _RecordingAgent:
+    result: AgentResult
+
+    def __post_init__(self) -> None:
+        self.calls = []
+
+    async def execute(self, agent_input, context):
+        self.calls.append((agent_input, context))
+        return self.result
+
+
+@pytest.mark.asyncio
+async def test_execute_plan_stops_on_failed_result_and_does_not_run_downstream_step() -> None:
+    orchestrator = _make_orchestrator()
+    failing_agent = _RecordingAgent(
+        AgentResult(success=False, data=None, error="upstream failed")
+    )
+    downstream_agent = _RecordingAgent(
+        AgentResult(success=True, data={"unexpected": True})
+    )
+
+    orchestrator.register_agent("QueryTransformAgent", failing_agent)
+    orchestrator.register_agent("RetrievalAgent", downstream_agent)
+
+    plan = ExecutionPlan()
+    first_step = plan.add_step(
+        agent_name="QueryTransformAgent",
+        input_data={"query": "raw user query"},
+    )
+    second_step = plan.add_step(
+        agent_name="RetrievalAgent",
+        input_data={"query": "raw user query"},
+        dependencies=[first_step.step_id],
+    )
+
+    result = await orchestrator._execute_plan(
+        plan=plan,
+        workflow_context=WorkflowContext(query=Query(id="q1", text="raw user query")),
+        context=ExecutionContext(),
+    )
+
+    assert result.success is False
+    assert result.error == "upstream failed"
+    assert first_step.status.name == "FAILED"
+    assert second_step.status.name == "PENDING"
+    assert len(failing_agent.calls) == 1
+    assert downstream_agent.calls == []
+
+
+@pytest.mark.asyncio
+async def test_execute_plan_attaches_async_evaluation_payload_to_final_result() -> None:
+    orchestrator = _make_orchestrator()
+
+    retrieval_result = RetrievalResult(
+        chunks=[
+            Chunk(
+                id="chunk-1",
+                content="RAG combines retrieval with generation.",
+                document_id="doc-1",
+                chunk_index=0,
+                metadata={"source": "doc-1.pdf", "corpus_id": "corpus-1"},
+            )
+        ],
+        scores=[0.92],
+        metadata={"corpus_id": "corpus-1", "document_ids": ["doc-1"]},
+    )
+    reranked_result = RetrievalResult(
+        chunks=retrieval_result.chunks,
+        scores=[0.97],
+        metadata={"document_ids": ["doc-1"]},
+    )
+    generation_result = GenerationResult(
+        text="RAG is retrieval-augmented generation.",
+        citations=["chunk-1"],
+        metadata={"source_chunk_ids": ["chunk-1"]},
+    )
+
+    retrieval_agent = _RecordingAgent(AgentResult(success=True, data=retrieval_result))
+    reranking_agent = _RecordingAgent(AgentResult(success=True, data=reranked_result))
+    generation_agent = _RecordingAgent(AgentResult(success=True, data=generation_result))
+
+    orchestrator.register_agent("RetrievalAgent", retrieval_agent)
+    orchestrator.register_agent("ReRankingAgent", reranking_agent)
+    orchestrator.register_agent("GenerationAgent", generation_agent)
+
+    plan = ExecutionPlan()
+    retrieval_step = plan.add_step(
+        agent_name="RetrievalAgent",
+        input_data={"query": "What is RAG?"},
+    )
+    rerank_step = plan.add_step(
+        agent_name="ReRankingAgent",
+        input_data={},
+        dependencies=[retrieval_step.step_id],
+    )
+    plan.add_step(
+        agent_name="GenerationAgent",
+        input_data={"query": "What is RAG?"},
+        dependencies=[rerank_step.step_id],
+    )
+
+    result = await orchestrator._execute_plan(
+        plan=plan,
+        workflow_context=WorkflowContext(query=Query(id="q1", text="What is RAG?")),
+        context=ExecutionContext(),
+    )
+
+    payload = result.metadata["evaluation_payload"]
+    assert payload["query"] == "What is RAG?"
+    assert payload["response"] == "RAG is retrieval-augmented generation."
+    assert payload["retrieved_chunks"][0]["id"] == "chunk-1"
+    assert payload["reranked_chunks"][0]["id"] == "chunk-1"
+    assert payload["citations"] == ["chunk-1"]
+    assert "RAG combines retrieval with generation." in payload["context_used"]

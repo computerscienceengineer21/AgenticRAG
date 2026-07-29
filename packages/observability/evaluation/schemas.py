@@ -88,7 +88,7 @@ class EvaluationResult(BaseModel):
 
     sample_id: UUID
     evaluator_name: str
-    score: float = Field(ge=0.0, le=1.0)
+    score: float | None = Field(default=None, ge=0.0, le=1.0)
     passed: bool = True
     explanation: str = ""
     metadata: dict[str, Any] = Field(default_factory=dict)
@@ -108,7 +108,7 @@ class EvaluationReport(BaseModel):
     results: list[EvaluationResult] = Field(default_factory=list)
 
     # Aggregate metrics
-    mean_scores: dict[str, float] = Field(default_factory=dict)
+    mean_scores: dict[str, float | None] = Field(default_factory=dict)
     pass_rates: dict[str, float] = Field(default_factory=dict)
     total_samples: int = 0
     failed_evaluations: int = 0
@@ -128,10 +128,14 @@ class EvaluationReport(BaseModel):
             scores_by_evaluator[result.evaluator_name].append(result.score)
             passes_by_evaluator[result.evaluator_name].append(result.passed)
 
-        self.mean_scores = {
-            name: round(sum(scores) / len(scores), 4)
-            for name, scores in scores_by_evaluator.items()
-        }
+        self.mean_scores = {}
+        for name, scores in scores_by_evaluator.items():
+            valid_scores = [score for score in scores if score is not None]
+            self.mean_scores[name] = (
+                round(sum(valid_scores) / len(valid_scores), 4)
+                if valid_scores
+                else None
+            )
         self.pass_rates = {
             name: round(sum(passes) / len(passes), 4)
             for name, passes in passes_by_evaluator.items()

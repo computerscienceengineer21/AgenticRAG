@@ -109,7 +109,14 @@ class ScriptedLLMClient(BaseLLMClient):
         **kwargs: Any,
     ) -> LLMResponse:
         self.call_count += 1
-        for key, response in self.SCRIPTS.items():
+        # Match longer, more specific prompt markers first so broad substrings
+        # such as "entities" do not hijack unrelated prompts like
+        # retrieval_strategy ("Has entities: ...").
+        for key, response in sorted(
+            self.SCRIPTS.items(),
+            key=lambda item: len(item[0]),
+            reverse=True,
+        ):
             if key in prompt:
                 return LLMResponse(content=response, tokens_used=10, model="scripted")
         return LLMResponse(content="{}", tokens_used=1, model="scripted")

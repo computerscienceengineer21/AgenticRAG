@@ -1,87 +1,80 @@
-# Observability in Agentic RAG Platform
+# Observability
 
-This document describes the architecture, implementation, and usage of the observability module in the Agentic RAG platform.
+This repository bootstraps observability at API startup and uses it across the query, ingestion, retrieval, generation, and evaluation paths.
 
-## Overview
+## Where It Starts
 
-The observability module provides production-grade distributed tracing, metrics collection, structured logging, and evaluation infrastructure. It is designed to give full visibility into the execution of complex, multi-step agentic pipelines.
+The FastAPI app creates observability during app construction and stores the manager on `app.state`.
 
-### Key Components
+The main entry points are:
 
-1.  **ObservabilityManager**: The central facade for all instrumentation. It manages the OpenTelemetry SDK, provides named tracers, and handles high-level telemetry events.
-2.  **Arize Phoenix Integration**: All traces and evaluation datasets are exported to Arize Phoenix for visual debugging, performance analysis, and experiment tracking.
-3.  **MetricsCollector**: Collects and emits metrics to OTLP (Phoenix) or Prometheus.
-4.  **Evaluation Framework**: A comprehensive system for offline and online evaluation of RAG quality (Retrieval Relevance, Hallucination, Faithfulness, etc.).
-5.  **Experiment Tracker**: Manages A/B testing of different RAG strategies and detects performance regressions.
+- `apps/api/main.py`
+- `packages.observability.config.load_observability_config(...)`
+- `packages.observability.manager.setup_observability(...)`
+- `packages.observability.middleware.instrument_fastapi(...)`
 
-## Architecture
+## Main Responsibilities
 
-```mermaid
-graph TD
-    A[Business Logic] --> B[Observability Decorators]
-    B --> C[ObservabilityManager]
-    C --> D[OpenTelemetry SDK]
-    D --> E[OTLP Exporter]
-    E --> F[Arize Phoenix]
-    C --> G[MetricsCollector]
-    G --> H[Prometheus / OTLP]
-    C --> I[Redactor]
-    I --> D
-```
+- Distributed tracing through OpenTelemetry
+- Phoenix export for trace and evaluation visibility
+- Metrics collection
+- Structured logging with trace correlation
+- Offline evaluation support
+- Async per-query evaluation for live traffic when enabled
 
-## Usage
+## Configuration Model
 
-### Tracing Agents
+Observability configuration is loaded from `configs/observability.yaml` or `OBSERVABILITY_CONFIG_PATH`, then can be overridden by environment variables.
 
-Use the `@trace_agent` decorator on any `BaseAgent` subclass:
+The main sections are:
 
-```python
-@trace_agent(name="MyCustomAgent")
-async def _execute_internal(self, input_data, context, tool):
-    # Tracing, latency, and success/failure are captured automatically
-    ...
-```
+- `phoenix`
+- `tracing`
+- `metrics`
+- `privacy`
+- `evaluation`
+- `experiment`
 
-### Tracing LLM Calls
+Important evaluation flags in the current code:
 
-Use the `@trace_llm` decorator for direct LLM client calls:
+- `evaluation.enabled`
+- `evaluation.async_per_query_enabled`
+- `evaluation.per_query_evaluators`
+- `evaluation.judge_provider`
+- `evaluation.judge_model`
+- `evaluation.judge_base_url`
 
-```python
-@trace_llm(provider="openai", model="gpt-4o")
-async def complete(self, prompt, ...):
-    ...
-```
+## Phoenix and OTLP
 
-### Structured Logging
+Phoenix is the primary local observability target.
 
-The platform uses `structlog` for JSON-formatted logs with trace correlation:
+- `PHOENIX_COLLECTOR_ENDPOINT` defaults to `http://localhost:6006`
+- `OTEL_EXPORTER_OTLP_ENDPOINT` defaults to `http://localhost:4317`
+- `OTEL_EXPORTER_OTLP_HTTP_ENDPOINT` defaults to `http://localhost:6006`
 
-```python
-import structlog
-logger = structlog.get_logger(__name__)
+The default exporter protocol in the config model is HTTP.
 
-logger.info("something_happened", extra_field="value")
-# Output: {"event": "something_happened", "extra_field": "value", "trace_id": "...", "span_id": "..."}
-```
+## Live Query Evaluation
 
-## Evaluation Pipeline
+The current code supports non-blocking per-query evaluation through `packages/observability/evaluation/async_query_evaluator.py`.
 
-The evaluation pipeline allows running multiple evaluators over a dataset:
+When enabled, the evaluator schedules background work off the live query response path and can emit spans for:
 
-```python
-pipeline = EvaluationPipeline(
-    evaluators=[
-        RetrievalRelevanceEvaluator(),
-        HallucinationEvaluator(),
-    ]
-)
-report = await pipeline.run(dataset)
-```
+- `context_precision`
+- `groundedness`
+- `answer_relevance`
 
-## Debugging Guide
+Legacy evaluator names such as `retrieval_relevance`, `hallucination`, and `faithfulness` are mapped to the current names internally.
 
-1.  **Missing Traces**: Ensure `setup_observability()` is called at application startup.
-2.  **PII in Logs**: Check `PrivacyConfig` and the `Redactor` settings.
-3.  **Phoenix Connection**: Verify `otlp_http_endpoint` in your configuration.
-4.  **No Metrics**: Check if `metrics.enabled` is True and the appropriate backend is configured.
-```
+## Debugging Checklist
+
+1. Missing traces: confirm the app is starting through `apps/api/main.py` and that observability setup is not bypassed.
+2. Phoenix not receiving data: verify the collector and OTLP endpoints in config and local services.
+3. Per-query evaluation not appearing: confirm `evaluation.async_per_query_enabled` is true and that the payload includes both query text and response text.
+4. Sensitive data in telemetry: review `privacy.redaction_policy`, `privacy.sensitive_fields`, and payload capture settings.
+
+## Related Docs
+
+- [Quick Start](QUICKSTART.md)
+- [Query Pipeline Execution Flow](Query%20pipeline(execution%20flow).md)
+- [Ingestion Architecture](ingestion-architecture-current.md)

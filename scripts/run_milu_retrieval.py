@@ -20,9 +20,13 @@ import asyncio
 from pathlib import Path
 
 from packages.core.context import ExecutionContext
+from packages.core.registry import ToolRegistry
+from packages.ingestion.sparse_index_agent import SparseIndexAgent
 from packages.retrieval.milu.loader import MiluDatasetAccessError, MiluRetrievalBenchmark, resolve_hf_token
 from packages.retrieval.retrieval_agent import RetrievalAgent
+from packages.retrieval.sparse_store.elasticsearch_store import ElasticsearchSparseStore
 from packages.retrieval.vector_store.chroma_store import ChromaVectorStore
+from packages.shared.types import AgentInput
 
 DEFAULT_LOCAL_MILU = (
     Path(__file__).resolve().parent.parent / "packages" / "retrieval" / "sample_data" / "milu_sample.json"
@@ -35,12 +39,18 @@ def recall_at_k(retrieved_ids: list[str], gold_id: str, k: int) -> float:
 
 async def run(args: argparse.Namespace) -> None:
     try:
+        corpus_id = (
+            f"milu-{Path(args.data_path).stem}"
+            if args.data_path
+            else f"milu-{args.language.lower()}-{args.split}"
+        )
         benchmark = MiluRetrievalBenchmark(
             language=args.language,
             split=args.split,
             limit=args.limit,
             token=args.hf_token,
             data_path=args.data_path,
+            corpus_id=corpus_id,
         ).load()
     except MiluDatasetAccessError as exc:
         if args.fallback_local:
@@ -52,6 +62,7 @@ async def run(args: argparse.Namespace) -> None:
                 split=args.split,
                 limit=args.limit,
                 data_path=args.data_path,
+                corpus_id=f"milu-{Path(args.data_path).stem}",
             ).load()
         else:
             raise SystemExit(str(exc)) from exc
@@ -76,10 +87,17 @@ async def run(args: argparse.Namespace) -> None:
     else:
         print(f"Using existing Chroma collection ({vector_store.count} vectors)")
 
-    corpus = benchmark.to_corpus()
     context = ExecutionContext()
-    context.metadata["corpus"] = corpus
     context.metadata["vector_store"] = vector_store
+    if args.strategy in {"sparse", "hybrid"}:
+        sparse_agent = SparseIndexAgent(ToolRegistry())
+        sparse_result = await sparse_agent.execute(
+            AgentInput(data=benchmark.chunks, parameters={}),
+            context,
+        )
+        if not sparse_result.success:
+            raise SystemExit(sparse_result.error)
+        context.metadata["sparse_store"] = ElasticsearchSparseStore.from_settings()
 
     agent = RetrievalAgent.create_with_defaults()
     strategy = args.strategy
@@ -139,7 +157,7 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--collection-name", default=None)
     parser.add_argument("--strategy", default="dense_bge_m3", help="dense_bge_m3 | hybrid | dense | sparse")
-    parser.add_argument("--dense-backend", default="bge_m3", help="For hybrid: bge_m3 or lexical")
+    parser.add_argument("--dense-backend", default="bge_m3", help="For hybrid: bge_m3 or qdrant")
     parser.add_argument("--fusion", default=None, choices=["alpha", "rrf"])
     parser.add_argument("--alpha", type=float, default=0.7)
     parser.add_argument("--top-k", type=int, default=10)

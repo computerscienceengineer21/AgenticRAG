@@ -1,154 +1,98 @@
-# Quick Start Guide - Agentic RAG Platform
+# Quick Start
 
-Get up and running with the Agentic RAG platform in 5 minutes!
+This guide reflects the current local development path in the repository.
 
 ## Prerequisites
 
-- Python 3.12 or higher
-- [uv](https://github.com/astral-sh/uv) package manager
-- Docker and Docker Compose
-- Git
+- Python 3.12+
+- [uv](https://github.com/astral-sh/uv)
+- Docker with `docker compose`
+- Optional but recommended: local Ollama at `http://localhost:11434`
 
-## Installation
-
-### 1. Install uv (if not already installed)
+## Install
 
 ```bash
-curl -LsSf https://astral.sh/uv/install.sh | sh
+uv venv
+uv pip install -e ".[dev,test,docs,lint]"
 ```
 
-### 2. Clone the Repository
+If you prefer the bootstrap flow:
 
 ```bash
-git clone <your-repo-url>
-cd AgenticRAG
+bash scripts/setup.sh
 ```
 
-### 3. Run Setup Script
+That script creates `.venv`, installs dependencies, creates a default `.env` when missing, starts the main local services, starts the API, and waits for the health endpoint.
+
+## Minimal Environment
 
 ```bash
-chmod +x scripts/setup.sh
-./scripts/setup.sh
+OLLAMA_BASE_URL=http://localhost:11434
+OLLAMA_MODEL=gemma4:31b-cloud
+OLLAMA_EMBEDDING_BASE_URL=https://your-ollama-host.example.com
+OLLAMA_EMBEDDING_MODEL=bge-m3
+
+QDRANT_URL=http://localhost:6333
+ELASTICSEARCH_URL=http://localhost:9200
+ELASTICSEARCH_INDEX_NAME=chunks
+
+PHOENIX_COLLECTOR_ENDPOINT=http://localhost:6006
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317
+OTEL_EXPORTER_OTLP_HTTP_ENDPOINT=http://localhost:4318
 ```
 
-This will:
-- Create a virtual environment
-- Install all dependencies
-- Copy `.env.example` to `.env`
-- Start infrastructure services (PostgreSQL, Redis, Vector DBs)
+If you use cloud providers on some paths, add the relevant credentials such as `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `COHERE_API_KEY`.
 
-### 4. Configure Environment
+## Start Locally
 
-Edit `.env` file with your API keys:
+The simplest local entrypoint is:
 
 ```bash
-# Required for OpenAI embeddings and LLM
-OPENAI_API_KEY=your-key-here
-
-# Optional: Other providers
-ANTHROPIC_API_KEY=your-key-here
-COHERE_API_KEY=your-key-here
+make dev-up
 ```
 
-## Running the Platform
+That target starts:
 
-### Start the API Server
+- `qdrant`
+- `elasticsearch`
+- `phoenix`
+- `uv run uvicorn apps.api.main:app --reload --host 0.0.0.0 --port 8000`
+
+Useful URLs:
+
+- API docs: `http://localhost:8000/docs`
+- Health: `http://localhost:8000/api/v1/health`
+- Phoenix UI: `http://localhost:6006`
+- Qdrant: `http://localhost:6333`
+- Elasticsearch: `http://localhost:9200`
+
+To stop the local services later:
 
 ```bash
-# Development mode (with auto-reload)
-make run-api
-
-# Or manually
-uvicorn apps.api.main:app --reload --host 0.0.0.0 --port 8000
+docker compose stop qdrant elasticsearch phoenix
 ```
 
-The API will be available at:
-- **API**: http://localhost:8000
-- **Swagger UI**: http://localhost:8000/docs
-- **ReDoc**: http://localhost:8000/redoc
-
-### Verify Installation
-
-```bash
-# Check health
-curl http://localhost:8000/api/v1/health
-
-# Expected response:
-# {"status":"healthy","version":"0.1.0"}
-```
-
-## Your First Query
-
-### Using curl
+## Query Example
 
 ```bash
 curl -X POST http://localhost:8000/api/v1/query \
   -H "Content-Type: application/json" \
   -d '{
-    "query": "What is machine learning?",
+    "query": "What does the uploaded document say about eligibility?",
     "parameters": {}
   }'
 ```
 
-### Using Python
+## Ingestion Examples
 
-```python
-import httpx
-import asyncio
-
-async def query_rag():
-    async with httpx.AsyncClient() as client:
-        response = await client.post(
-            "http://localhost:8000/api/v1/query",
-            json={
-                "query": "What is machine learning?",
-                "parameters": {}
-            }
-        )
-        print(response.json())
-
-asyncio.run(query_rag())
-```
-
-### Using the Python SDK (Direct)
-
-```python
-import asyncio
-from packages.orchestration import GlobalOrchestrator
-from packages.shared.types import Query
-from packages.infrastructure.di_container import get_injector
-
-async def main():
-    # Get orchestrator from DI container
-    injector = get_injector()
-    orchestrator = injector.get(GlobalOrchestrator)
-    
-    # Create query
-    query = Query(
-        id="1",
-        text="What is machine learning?"
-    )
-    
-    # Execute query
-    result = await orchestrator.execute_query(query)
-    
-    print(f"Success: {result.success}")
-    print(f"Data: {result.data}")
-
-asyncio.run(main())
-```
-
-## Ingesting Documents
-
-### Upload Files
+Upload a file:
 
 ```bash
 curl -X POST http://localhost:8000/api/v1/ingest/upload \
-  -F "files=@document1.pdf" \
-  -F "files=@document2.pdf"
+  -F "file=@/absolute/path/to/document.pdf"
 ```
 
-### Ingest JSON Documents
+Ingest raw text:
 
 ```bash
 curl -X POST http://localhost:8000/api/v1/ingest \
@@ -156,293 +100,29 @@ curl -X POST http://localhost:8000/api/v1/ingest \
   -d '{
     "documents": [
       {
-        "content": "Machine learning is a subset of AI...",
-        "metadata": {"source": "textbook", "chapter": 1}
+        "content": "Your document text goes here",
+        "metadata": {"source": "manual"}
       }
     ],
-    "parameters": {
-      "chunking_strategy": "semantic",
-      "embedding_strategy": "openai"
-    }
+    "parameters": {}
   }'
 ```
 
 ## Development Commands
 
 ```bash
-# Run all tests
 make test
-
-# Run specific test types
 make test-unit
 make test-integration
 make test-e2e
-
-# Code quality checks
-make lint          # Run linter
-make format        # Format code
-make typecheck     # Run type checker
-make check         # Run all checks
-
-# Documentation
-make docs          # Build documentation
-
-# Clean up
-make clean         # Remove temporary files
+make lint
+make format
+make typecheck
+make docs
 ```
 
-## Project Structure Overview
-
-```
-AgenticRAG/
-├── apps/api/              # FastAPI application
-├── packages/
-│   ├── core/             # Core abstractions
-│   ├── orchestration/    # Orchestration engine
-│   ├── ingestion/        # Document ingestion
-│   ├── retrieval/        # Document retrieval
-│   ├── generation/       # Response generation
-│   ├── infrastructure/   # DI container, config
-│   └── plugins/          # Plugin system
-├── tests/                # Test suites
-├── configs/              # Configuration files
-└── docs/                 # Documentation
-```
-
-## Key Concepts
-
-### Agents
-Agents are autonomous components that perform specific tasks:
-- **ParsingAgent**: Parse documents
-- **ChunkingAgent**: Split documents into chunks
-- **EmbeddingAgent**: Generate embeddings
-- **RetrievalAgent**: Retrieve relevant documents
-- **GenerationAgent**: Generate responses
-
-### Strategies
-Strategies are swappable algorithms:
-- **Parsing**: PyPDF, Unstructured, OCR, Tika
-- **Chunking**: Fixed, Semantic, Hierarchical, Agentic
-- **Embedding**: OpenAI, BGE, Qwen, Nomic
-- **Retrieval**: Dense, Sparse, Hybrid, Graph
-
-### Orchestrator
-The GlobalOrchestrator coordinates all agents and manages workflow execution.
-
-## Configuration
-
-### Environment Variables
-
-Key environment variables in `.env`:
-
-```bash
-# Application
-APP_ENV=development
-LOG_LEVEL=INFO
-
-# Database
-DATABASE_URL=postgresql+asyncpg://user:password@localhost:5432/agentic_rag
-
-# Redis
-REDIS_URL=redis://localhost:6379/0
-
-# Vector Stores
-CHROMA_HOST=localhost
-CHROMA_PORT=8001
-
-# LLM Providers
-OPENAI_API_KEY=your-key
-ANTHROPIC_API_KEY=your-key
-
-# Observability
-ENABLE_TRACING=true
-ENABLE_METRICS=true
-PHOENIX_COLLECTOR_ENDPOINT=http://localhost:6006
-OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317
-OTEL_EXPORTER_OTLP_HTTP_ENDPOINT=http://localhost:4318
-```
-
-### Start Arize Phoenix
-
-```bash
-# Start Phoenix only (Docker)
-make run-phoenix
-
-# Tail logs (optional)
-make run-phoenix-logs
-```
-
-Phoenix endpoints used by this project:
-- UI: `http://localhost:6006`
-- OTLP gRPC traces: `http://localhost:4317`
-- OTLP HTTP traces: `http://localhost:4318`
-
-### YAML Configuration
-
-See `configs/example_config.yaml` for comprehensive configuration options.
-
-## Troubleshooting
-
-### Services Not Starting
-
-```bash
-# Check Docker services
-docker-compose ps
-
-# View logs
-docker-compose logs
-
-# Restart services
-docker-compose restart
-```
-
-### Import Errors
-
-```bash
-# Ensure virtual environment is activated
-source .venv/bin/activate
-
-# Reinstall dependencies
-uv pip install -e ".[dev,test]"
-```
-
-### API Not Responding
-
-```bash
-# Check if API is running
-curl http://localhost:8000/api/v1/health
-
-# Check logs
-# (API logs will be in terminal where you ran make run-api)
-```
-
-## Next Steps
-
-### Learn More
-1. Read [ARCHITECTURE.md](ARCHITECTURE.md) for design details
-2. Check [PROJECT_STRUCTURE.md](PROJECT_STRUCTURE.md) for complete structure
-3. Review [CONTRIBUTING.md](CONTRIBUTING.md) for development guidelines
-
-### Extend the Platform
-1. **Add Custom Strategies**: Implement new parsing, chunking, or retrieval strategies
-2. **Create Plugins**: Build plugins for custom functionality
-3. **Integrate Models**: Add support for new LLMs or embedding models
-
-### Example: Adding a Custom Strategy
-
-```python
-from packages.core.strategies.base import Strategy
-from packages.core.context import ExecutionContext
-
-class MyCustomChunking(Strategy):
-    def __init__(self, config):
-        super().__init__(name="my_custom", config=config)
-    
-    async def execute(self, input_data, context: ExecutionContext):
-        # Your chunking logic here
-        chunks = []
-        # ... process input_data ...
-        return chunks
-
-# Register the strategy
-registry.register_strategy("chunking", "my_custom", MyCustomChunking)
-```
-
-## Getting Help
-
-- **Documentation**: Check `docs/` directory
-- **Examples**: See `tests/` for usage examples
-- **Issues**: Open GitHub issues for bugs
-- **Discussions**: Use GitHub discussions for questions
-
-## Common Tasks
-
-### Add a New Endpoint
-
-1. Create route in `apps/api/routes/`
-2. Define request/response models
-3. Implement endpoint logic
-4. Register router in `apps/api/main.py`
-
-### Add a New Agent
-
-1. Extend `BaseAgent` in `packages/`
-2. Implement `_execute_internal()`
-3. Define capabilities
-4. Register in DI container
-
-### Run Experiments
-
-```python
-# Create experiment configuration
-# Run experiment
-# Analyze results
-```
-
-## Production Deployment
-
-### Docker
-
-```bash
-# Build image
-docker build -t agentic-rag:latest .
-
-# Run container
-docker run -p 8000:8000 agentic-rag:latest
-```
-
-### Kubernetes
-
-```bash
-# Apply manifests (to be added)
-kubectl apply -f deployments/k8s/
-```
-
-## Performance Tips
-
-1. **Use Async**: All I/O operations are async
-2. **Batch Operations**: Batch embeddings and retrievals
-3. **Cache Results**: Enable caching for repeated queries
-4. **Scale Horizontally**: Run multiple API instances
-5. **Optimize Strategies**: Choose appropriate strategies for your use case
-
-## Security Checklist
-
-- [ ] Change `SECRET_KEY` in production
-- [ ] Use strong database passwords
-- [ ] Enable authentication
-- [ ] Configure CORS properly
-- [ ] Use HTTPS in production
-- [ ] Rotate API keys regularly
-- [ ] Enable rate limiting
-
-## Monitoring
-
-### Metrics
-
-Access Prometheus metrics at:
-```
-http://localhost:9090/metrics
-```
-
-### Tracing
-
-View traces in Arize Phoenix:
-```
-http://localhost:6006
-```
-
-### Logs
-
-Structured logs are output to stdout. Configure log aggregation in production.
-
-## Resources
-
-- **Documentation**: http://localhost:8000/docs
-- **GitHub**: [Repository URL]
-- **Discord**: [Discord Link]
-- **Blog**: [Blog URL]
-
----
-
-**You're all set!** Start building your Agentic RAG application. 🚀
+## Notes
+
+- `make run-api` runs `uvicorn` directly and assumes the current shell already has the right environment.
+- `make dev-up` is the easiest default because it starts the local dependencies the current query path relies on.
+- `GET /api/v1/query/{query_id}` is currently a minimal status stub, not a persisted job-tracking API.

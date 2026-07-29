@@ -42,8 +42,8 @@ async def main() -> int:
         "--evaluators", type=str, default="all",
         help=(
             "Comma-separated evaluator names to run. "
-            "Options: retrieval_relevance,hallucination,faithfulness,"
-            "answer_relevance,recall_at_k,precision_at_k,mrr,ndcg,"
+            "Options: recall_at_k,precision_at_k,mrr,ndcg,"
+            "answer_relevance,"
             "context_precision,context_recall,groundedness. "
             "Default: all"
         ),
@@ -93,10 +93,7 @@ async def main() -> int:
 
     # ---- 3. Build evaluator list ------------------------------------------
     from packages.observability.evaluation import (
-        RetrievalRelevanceEvaluator,
-        HallucinationEvaluator,
-        FaithfulnessEvaluator,
-        AnswerRelevanceEvaluator,
+        RagasAnswerRelevanceEvaluator,
         RecallAtKEvaluator,
         PrecisionAtKEvaluator,
         MRREvaluator,
@@ -104,20 +101,45 @@ async def main() -> int:
         ContextPrecisionEvaluator,
         ContextRecallEvaluator,
         GroundednessEvaluator,
+        build_ragas_hf_embeddings,
+        build_ragas_ollama_llm,
     )
 
+    ragas_llm = None
+    ragas_llm_error = None
+    ragas_embeddings = None
+    ragas_embeddings_error = None
+    try:
+        ragas_llm = build_ragas_ollama_llm(
+            model=config.evaluation.judge_model,
+            base_url=config.evaluation.judge_base_url,
+            timeout_seconds=config.evaluation.judge_timeout_seconds,
+        )
+    except Exception as exc:
+        ragas_llm_error = str(exc)
+        logger.warning("ragas_judge_init_failed", error=ragas_llm_error)
+
+    try:
+        ragas_embeddings = build_ragas_hf_embeddings(
+            config.evaluation.judge_embedding_model
+        )
+    except Exception as exc:
+        ragas_embeddings_error = str(exc)
+        logger.warning("ragas_embeddings_init_failed", error=ragas_embeddings_error)
+
     all_evaluators = [
-        RetrievalRelevanceEvaluator(),
-        HallucinationEvaluator(),
-        FaithfulnessEvaluator(),
-        AnswerRelevanceEvaluator(),
         RecallAtKEvaluator(),
         PrecisionAtKEvaluator(),
         MRREvaluator(),
         NDCGEvaluator(),
-        ContextPrecisionEvaluator(),
-        ContextRecallEvaluator(),
-        GroundednessEvaluator(),
+        ContextPrecisionEvaluator(llm_client=ragas_llm, setup_error=ragas_llm_error),
+        ContextRecallEvaluator(llm_client=ragas_llm, setup_error=ragas_llm_error),
+        GroundednessEvaluator(llm_client=ragas_llm, setup_error=ragas_llm_error),
+        RagasAnswerRelevanceEvaluator(
+            llm_client=ragas_llm,
+            embeddings_client=ragas_embeddings,
+            setup_error=ragas_llm_error or ragas_embeddings_error,
+        ),
     ]
 
     if args.evaluators.lower() == "all":
