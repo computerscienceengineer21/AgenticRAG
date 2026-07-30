@@ -58,9 +58,12 @@ class QueryRequest(BaseModel):
 
     query: str = Field(..., description="User query")
     parameters: Dict[str, Any] = Field(default_factory=dict, description="Query parameters")
-    response_style: Literal["concise", "comprehensive"] = Field(
+    response_style: Literal["concise", "comprehensive", "genz"] = Field(
         "concise",
-        description="Desired answer detail level",
+        description=(
+            "Desired answer style: 'concise' and 'comprehensive' set detail level; "
+            "'genz' keeps the same grounded facts in a casual Gen Z voice"
+        ),
     )
     corpus_id: Optional[str] = Field(
         None,
@@ -147,6 +150,38 @@ class ExecutionDebugTransformationEntry(BaseModel):
     description: str = ""
 
 
+class DeepResearchHop(BaseModel):
+    """One retrieval sub-question issued by the deep research agent."""
+
+    question: str = ""
+    reason: str = ""
+    depth: Optional[int] = None
+    chunks_found: Optional[int] = None
+    new_chunks: Optional[int] = None
+    duration_ms: Optional[int] = None
+    error: Optional[str] = None
+
+
+class DeepResearchDebug(BaseModel):
+    """Summary of a deep research escalation, when one ran."""
+
+    engaged: bool = False
+    trigger_reason: Optional[str] = Field(
+        None, description="Why normal RAG was judged insufficient"
+    )
+    depth_reached: Optional[int] = None
+    hops_used: Optional[int] = None
+    stopped_because: Optional[str] = None
+    derivation: Optional[str] = Field(
+        None, description="Working shown when the answer is a computed value"
+    )
+    evidence_chunks: Optional[int] = None
+    duration_ms: Optional[int] = None
+    sub_questions: List[DeepResearchHop] = Field(default_factory=list)
+    known_facts: List[str] = Field(default_factory=list)
+    remaining_gaps: List[str] = Field(default_factory=list)
+
+
 class ExecutionDebug(BaseModel):
     """Optional debug payload for the query playground."""
 
@@ -169,6 +204,7 @@ class ExecutionDebug(BaseModel):
     generation_strategy: Optional[str] = None
     generation_provider: Optional[str] = None
     execution_history: List[ExecutionDebugHistoryEntry] = Field(default_factory=list)
+    deep_research: Optional[DeepResearchDebug] = None
 
 
 class QueryResponse(BaseModel):
@@ -357,6 +393,42 @@ def _parse_execution_debug(raw_debug: Any) -> Optional[ExecutionDebug]:
             )
         return trace
 
+    def _parse_deep_research(raw_deep: Any) -> Optional[DeepResearchDebug]:
+        if not isinstance(raw_deep, dict) or not raw_deep.get("engaged"):
+            return None
+        hops: List[DeepResearchHop] = []
+        for item in raw_deep.get("sub_questions") or []:
+            if not isinstance(item, dict):
+                continue
+            hops.append(
+                DeepResearchHop(
+                    question=str(item.get("question") or ""),
+                    reason=str(item.get("reason") or ""),
+                    depth=_optional_int(item.get("depth")),
+                    chunks_found=_optional_int(item.get("chunks_found")),
+                    new_chunks=_optional_int(item.get("new_chunks")),
+                    duration_ms=_optional_int(item.get("duration_ms")),
+                    error=str(item["error"]) if item.get("error") else None,
+                )
+            )
+        return DeepResearchDebug(
+            engaged=True,
+            trigger_reason=str(raw_deep["trigger_reason"])
+            if raw_deep.get("trigger_reason")
+            else None,
+            depth_reached=_optional_int(raw_deep.get("depth_reached")),
+            hops_used=_optional_int(raw_deep.get("hops_used")),
+            stopped_because=str(raw_deep["stopped_because"])
+            if raw_deep.get("stopped_because")
+            else None,
+            derivation=str(raw_deep["derivation"]) if raw_deep.get("derivation") else None,
+            evidence_chunks=_optional_int(raw_deep.get("evidence_chunks")),
+            duration_ms=_optional_int(raw_deep.get("duration_ms")),
+            sub_questions=hops,
+            known_facts=_parse_string_list(raw_deep.get("known_facts")),
+            remaining_gaps=_parse_string_list(raw_deep.get("remaining_gaps")),
+        )
+
     return ExecutionDebug(
         original_query=str(raw_debug["original_query"])
         if raw_debug.get("original_query")
@@ -397,6 +469,7 @@ def _parse_execution_debug(raw_debug: Any) -> Optional[ExecutionDebug]:
         if raw_debug.get("generation_provider")
         else None,
         execution_history=_parse_history(raw_debug.get("execution_history")),
+        deep_research=_parse_deep_research(raw_debug.get("deep_research")),
     )
 
 

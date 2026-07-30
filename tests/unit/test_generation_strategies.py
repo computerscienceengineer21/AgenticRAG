@@ -4,6 +4,7 @@ import pytest
 
 from packages.core.context import ExecutionContext
 from packages.generation.strategies.generation import (
+    _RESPONSE_STYLE_INSTRUCTIONS,
     CitationGeneration,
     StandardGeneration,
     StructuredGeneration,
@@ -11,22 +12,18 @@ from packages.generation.strategies.generation import (
 from packages.shared.types import Chunk
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("strategy_class", "response_text"),
-    [
-        (StandardGeneration, "answer"),
-        (
-            StructuredGeneration,
-            '{"answer":"answer","confidence":"high","missing_information":false,"source_chunks":[]}',
-        ),
-        (CitationGeneration, "answer"),
-    ],
-)
-async def test_generation_system_prompt_uses_selected_response_style(
-    strategy_class,
-    response_text,
-):
+_STRATEGY_CASES = [
+    (StandardGeneration, "answer"),
+    (
+        StructuredGeneration,
+        '{"answer":"answer","confidence":"high","missing_information":false,"source_chunks":[]}',
+    ),
+    (CitationGeneration, "answer"),
+]
+
+
+async def _capture_system_prompt(strategy_class, response_text, **kwargs) -> str:
+    """Run _generate_with_llm against a stub chat and return the system prompt."""
     strategy = strategy_class(config={"model": "test-model"})
     seen: dict[str, object] = {}
 
@@ -36,29 +33,45 @@ async def test_generation_system_prompt_uses_selected_response_style(
 
     strategy._ollama_chat = fake_chat  # type: ignore[method-assign]
 
-    await strategy._generate_with_llm(
-        "prompt",
-        [],
-        response_style="comprehensive",
-    )
+    await strategy._generate_with_llm("prompt", [], **kwargs)
+    return str(seen["system_prompt"])
 
-    assert "Be comprehensive and include useful context" in str(seen["system_prompt"])
+
+# These assert the *wiring* — that the selected style's instruction reaches the
+# system prompt. The exact wording is pinned separately in
+# test_prompt_integrity.py, so tuning a prompt does not falsely fail these.
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("strategy_class", "response_text"), _STRATEGY_CASES)
+@pytest.mark.parametrize("style", sorted(_RESPONSE_STYLE_INSTRUCTIONS))
+async def test_generation_system_prompt_uses_selected_response_style(
+    strategy_class,
+    response_text,
+    style,
+):
+    system_prompt = await _capture_system_prompt(
+        strategy_class,
+        response_text,
+        response_style=style,
+    )
+    assert _RESPONSE_STYLE_INSTRUCTIONS[style] in system_prompt
 
 
 @pytest.mark.asyncio
 async def test_generation_system_prompt_defaults_to_concise_style():
-    strategy = StandardGeneration(config={"model": "test-model"})
-    seen: dict[str, object] = {}
+    system_prompt = await _capture_system_prompt(StandardGeneration, "answer")
+    assert _RESPONSE_STYLE_INSTRUCTIONS["concise"] in system_prompt
 
-    async def fake_chat(prompt, system_prompt=None, chunks=None):
-        seen["system_prompt"] = system_prompt
-        return "answer"
 
-    strategy._ollama_chat = fake_chat  # type: ignore[method-assign]
-
-    await strategy._generate_with_llm("prompt", [])
-
-    assert "Be concise, direct, and exact" in str(seen["system_prompt"])
+@pytest.mark.asyncio
+async def test_unknown_response_style_falls_back_to_concise():
+    """An unsupported style must degrade to concise, not leak into the prompt."""
+    system_prompt = await _capture_system_prompt(
+        StandardGeneration,
+        "answer",
+        response_style="rizzed-up-shakespeare",
+    )
+    assert _RESPONSE_STYLE_INSTRUCTIONS["concise"] in system_prompt
+    assert "rizzed-up-shakespeare" not in system_prompt
 
 
 @pytest.mark.asyncio

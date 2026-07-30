@@ -10,6 +10,8 @@ from uuid import UUID
 from packages.core.agents.base import BaseAgent
 from packages.core.context import ExecutionContext
 from packages.core.metrics import MetricsCollector
+from packages.core.step_events import emit_step_event as _emit_step_event
+from packages.deep_research.config import DeepResearchRuntimeConfig
 from packages.observability.attributes import SpanAttributes
 from packages.observability.decorators import trace_pipeline
 from packages.orchestration.decision_engine import DecisionEngine
@@ -18,6 +20,7 @@ from packages.orchestration.planner import PlannerAgent
 from packages.orchestration.runtime_state import RuntimeStateStore
 from packages.orchestration.workflow_context import WorkflowContext
 from packages.orchestration.trace_manager import TraceManager
+from packages.shared.config import get_settings
 from packages.shared.types import (
     AgentInput,
     AgentResult,
@@ -29,6 +32,17 @@ from packages.shared.types import (
 )
 
 logger = structlog.get_logger(__name__)
+
+# Shown under the "Deep research engaged" step so the user knows why it fired.
+_DEEP_TRIGGER_LABELS = {
+    "missing_information": "The sources did not cover the question — digging deeper.",
+    "low_confidence": "The first answer was low confidence — digging deeper.",
+    "no_sources_cited": "No sources backed the first answer — digging deeper.",
+    "forced_by_user": "Deep research was requested for this query.",
+    "deep_only_requested": (
+        "Deep research ran directly — the single-pass answer was skipped."
+    ),
+}
 
 
 def _set_current_span_json(key: str, value: Any) -> None:
@@ -42,37 +56,17 @@ def _set_current_span_json(key: str, value: Any) -> None:
         pass
 
 
-async def _emit_step_event(
-    context: Optional[ExecutionContext],
-    event: Dict[str, Any],
-) -> None:
-    """Forward a pipeline step event to an optional listener.
-
-    Streaming must never break business logic, so any listener failure is
-    swallowed (mirrors the tracing blocks above).
-    """
-    if context is None:
-        return
-    listener = getattr(context, "metadata", {}).get("step_listener")
-    if listener is None:
-        return
-    try:
-        await listener(event)
-    except Exception:
-        pass
-
-
 class GlobalOrchestrator:
     """
     Global orchestrator for coordinating all agent executions.
-    
+
     Responsibilities:
     - Coordinate agent execution workflows
     - Manage execution plans
     - Handle query and ingestion pipelines
     - Maintain workflow state
     - Emit metrics and traces
-    
+
     This is the main entry point for all RAG operations.
     """
 
@@ -86,7 +80,7 @@ class GlobalOrchestrator:
     ) -> None:
         """
         Initialize the global orchestrator.
-        
+
         Args:
             planner: Planner agent for creating execution plans
             decision_engine: Decision engine for routing and selection
@@ -100,14 +94,14 @@ class GlobalOrchestrator:
         self.metrics_collector = metrics_collector
         self.trace_manager = trace_manager
         self.logger = logger.bind(component="global_orchestrator")
-        
+
         # Registry of available agents
         self._agents: Dict[str, BaseAgent] = {}
 
     def register_agent(self, name: str, agent: BaseAgent) -> None:
         """
         Register an agent with the orchestrator.
-        
+
         Args:
             name: Agent name
             agent: Agent instance
@@ -118,10 +112,10 @@ class GlobalOrchestrator:
     def get_agent(self, name: str) -> Optional[BaseAgent]:
         """
         Get a registered agent by name.
-        
+
         Args:
             name: Agent name
-            
+
         Returns:
             Agent instance or None
         """
@@ -135,23 +129,23 @@ class GlobalOrchestrator:
     ) -> AgentResult:
         """
         Execute a query through the RAG pipeline.
-        
+
         This is the main entry point for query execution:
         1. Create workflow context
         2. Build execution plan
         3. Execute plan steps
         4. Return results
-        
+
         Args:
             query: User query
             context: Optional execution context
-            
+
         Returns:
             AgentResult with query response
         """
         context = context or ExecutionContext()
         self.logger.info("query_execution_started", query_id=query.id)
-        
+
         # Extract query metadata for routing attributes
         query_metadata = getattr(query, "metadata", {}) or {}
         query_type = query_metadata.get("query_type", "conceptual")
@@ -160,7 +154,7 @@ class GlobalOrchestrator:
         retrieval_intent = query_metadata.get("retrieval_intent", "unknown")
         query_corpus_id = query_metadata.get("corpus_id")
         query_document_id = query_metadata.get("document_id")
-        
+
         # Enrich the active span with routing metadata
         try:
             from opentelemetry import trace as _otel_trace
@@ -173,7 +167,7 @@ class GlobalOrchestrator:
                 _span.set_attribute(_SA.RAG_QUERY_CONFIDENCE_SCORE, float(query_confidence))
                 _span.set_attribute(_SA.RAG_QUERY_AMBIGUITY_SCORE, float(query_ambiguity))
                 _span.set_attribute(_SA.RAG_QUERY_RETRIEVAL_INTENT, retrieval_intent)
-                
+
                 # Capture query type
                 if query_type:
                     _span.set_attribute(_SA.RAG_QUERY_TYPE, query_type)
@@ -181,45 +175,356 @@ class GlobalOrchestrator:
                     _span.set_attribute(_SA.RAG_QUERY_CORPUS_ID, str(query_corpus_id))
                 if query_document_id:
                     _span.set_attribute(_SA.RAG_QUERY_DOCUMENT_ID, str(query_document_id))
-                
+
                 # Capture full metadata as JSON
                 if query_metadata:
                     _span.set_attribute(
-                        _SA.RAG_QUERY_METADATA_FILTERS, 
-                        _json.dumps(query_metadata)[:4000]
+                        _SA.RAG_QUERY_METADATA_FILTERS, _json.dumps(query_metadata)[:4000]
                     )
         except Exception:
             pass  # tracing must never break business logic
-        
+
         try:
             # Create workflow context
             workflow_context = WorkflowContext(query=query)
-            
-            # Build execution plan
-            plan = await self.planner.build_execution_plan(
-                query=query,
-                workflow_context=workflow_context,
-                context=context,
-            )
-            
-            # Execute the plan
-            result = await self._execute_plan(plan, workflow_context, context)
-            
+
+            result: Optional[AgentResult] = None
+            deep_attempted = False
+
+            # "deep only": answer with multi-hop research and skip the single
+            # pass entirely. Yields None to ask for the normal pipeline when
+            # deep research is unavailable or fails, so an answer still comes back.
+            if self._deep_research_mode(query) == "only":
+                result, deep_attempted = await self._try_deep_research_only(
+                    workflow_context, context
+                )
+
+            if result is None:
+                # Build execution plan
+                plan = await self.planner.build_execution_plan(
+                    query=query,
+                    workflow_context=workflow_context,
+                    context=context,
+                )
+
+                # Execute the plan
+                result = await self._execute_plan(plan, workflow_context, context)
+
+                # Escalate to multi-hop research when the single pass fell short.
+                # Skipped when deep research already ran and failed above — it
+                # would only burn another full multi-hop budget to fail again.
+                if not deep_attempted:
+                    result = await self._maybe_deep_research(
+                        result, workflow_context, context
+                    )
+
             # Save state checkpoint
             await self.state_store.save_state(
                 execution_id=context.execution_id,
                 state={"workflow": workflow_context, "result": result},
             )
-            
+
             if result.success:
                 self.logger.info("query_execution_completed", query_id=query.id)
             else:
                 self.logger.error("query_execution_failed", query_id=query.id, error=result.error)
             return result
-            
+
         except Exception as e:
             self.logger.error("query_execution_failed", query_id=query.id, error=str(e))
             raise
+
+    @staticmethod
+    def _should_escalate(result: AgentResult) -> Optional[str]:
+        """Decide whether normal RAG failed badly enough to warrant deep research.
+
+        Reads the signals ``StructuredGeneration`` and the grounding heuristics
+        already emit — no prompt or generation change is involved.
+
+        Args:
+            result: Result of the normal execution plan.
+
+        Returns:
+            A short trigger reason, or ``None`` to keep the normal answer.
+        """
+        if not result.success or result.data is None:
+            return None
+
+        meta = dict(getattr(result.data, "metadata", {}) or {})
+
+        # An empty index cannot be fixed by retrieving harder.
+        if str(meta.get("reason") or "") == "empty_retrieval_store":
+            return None
+
+        if bool(meta.get("missing_information")):
+            return "missing_information"
+        if str(meta.get("confidence") or "").lower() == "low":
+            return "low_confidence"
+        if not getattr(result.data, "citations", None):
+            return "no_sources_cited"
+        return None
+
+    async def _maybe_deep_research(
+        self,
+        result: AgentResult,
+        workflow_context: WorkflowContext,
+        context: Optional[ExecutionContext],
+    ) -> AgentResult:
+        """Run the deep research agent when the normal pass could not answer.
+
+        Deep research is best-effort: if it is disabled, unregistered, or raises,
+        the original result is returned untouched so the user still gets the
+        normal answer.
+
+        Args:
+            result: Result of the normal execution plan.
+            workflow_context: Carries the query and the chunks already retrieved.
+            context: Execution context, carrying the stores and step listener.
+
+        Returns:
+            The deep result when escalation ran successfully, else ``result``.
+        """
+        query = workflow_context.query
+        if query is None:
+            return result
+
+        if not self._deep_research_enabled(query):
+            return result
+
+        # "always"/"only" run deep research even when the normal answer looked
+        # fine. Neither can override ``enabled``, so the kill switch still wins.
+        if self._deep_research_mode(query) in ("always", "only"):
+            trigger_reason = "forced_by_user"
+        else:
+            trigger_reason = self._should_escalate(result)
+            if trigger_reason is None:
+                return result
+
+        if self.get_agent("DeepResearchAgent") is None:
+            self.logger.warning("deep_research_agent_not_registered", query_id=query.id)
+            return result
+
+        deep = await self._invoke_deep_research(
+            result,
+            workflow_context,
+            context,
+            trigger_reason=trigger_reason,
+        )
+        return result if deep is None else deep
+
+    @staticmethod
+    def _deep_research_overrides(query: Any) -> Dict[str, Any]:
+        """Return the request's ``parameters.deep_research`` block, or empty."""
+        params = dict(getattr(query, "parameters", {}) or {})
+        overrides = params.get("deep_research")
+        return overrides if isinstance(overrides, dict) else {}
+
+    @classmethod
+    def _deep_research_enabled(cls, query: Any) -> bool:
+        """Whether deep research may run at all for this query."""
+        overrides = cls._deep_research_overrides(query)
+        return bool(overrides.get("enabled", get_settings().deep_research.enabled))
+
+    @classmethod
+    def _deep_research_mode(cls, query: Any) -> str:
+        """Resolve the requested deep research mode.
+
+        Returns one of ``"auto"`` (escalate only when the single pass falls
+        short), ``"always"`` (single pass, then deep research), or ``"only"``
+        (skip the single pass and answer with deep research).
+
+        ``force: true`` is the older spelling of ``"always"`` and is still
+        honoured so existing callers keep working.
+        """
+        overrides = cls._deep_research_overrides(query)
+        mode = str(overrides.get("mode") or "").strip().lower()
+        if mode in ("always", "only", "auto"):
+            return mode
+        return "always" if bool(overrides.get("force")) else "auto"
+
+    async def _try_deep_research_only(
+        self,
+        workflow_context: WorkflowContext,
+        context: Optional[ExecutionContext],
+    ) -> tuple[Optional[AgentResult], bool]:
+        """Answer with deep research directly, skipping the single pass.
+
+        Runs retrieval (and reranking) only, purely to seed the deep agent's
+        evidence pool, then hands off. The expensive query transform and
+        generation steps are never planned — the deep agent does its own
+        decomposition and synthesis.
+
+        Args:
+            workflow_context: Carries the query; receives the seed chunks.
+            context: Execution context, carrying the stores and step listener.
+
+        Returns:
+            ``(result, attempted)``. ``result`` is ``None`` to mean "fall back to
+            the normal pipeline", used when deep research is unavailable or
+            fails, so the user still gets an answer. ``attempted`` says whether
+            the agent actually ran, so the fallback does not invoke a deep agent
+            that just failed a second time.
+        """
+        query = workflow_context.query
+        if query is None:
+            return None, False
+
+        if not self._deep_research_enabled(query):
+            self.logger.info("deep_research_only_disabled", query_id=query.id)
+            return None, False
+
+        if self.get_agent("DeepResearchAgent") is None:
+            self.logger.warning("deep_research_agent_not_registered", query_id=query.id)
+            return None, False
+
+        seed_plan = await self.planner.build_seed_retrieval_plan(
+            query=query,
+            workflow_context=workflow_context,
+            context=context,
+        )
+        seed_result = await self._execute_plan(seed_plan, workflow_context, context)
+
+        # The normal path sets this while building the GenerationAgent step, which
+        # this plan does not have — so seed the evidence pool explicitly or the
+        # deep agent starts cold.
+        seed_chunks = getattr(getattr(seed_result, "data", None), "chunks", None)
+        if isinstance(seed_chunks, list):
+            workflow_context.set_metadata("context_chunks", seed_chunks)
+
+        deep = await self._invoke_deep_research(
+            seed_result,
+            workflow_context,
+            context,
+            trigger_reason="deep_only_requested",
+        )
+        return deep, True
+
+    async def _invoke_deep_research(
+        self,
+        result: AgentResult,
+        workflow_context: WorkflowContext,
+        context: Optional[ExecutionContext],
+        *,
+        trigger_reason: str,
+    ) -> Optional[AgentResult]:
+        """Run the deep research agent and merge its result over ``result``.
+
+        Args:
+            result: Result whose debug payload the deep report is layered onto.
+            workflow_context: Carries the query and the chunks already retrieved.
+            context: Execution context, carrying the stores and step listener.
+            trigger_reason: Why deep research fired; shown in the UI.
+
+        Returns:
+            The merged deep result, or ``None`` when deep research failed.
+        """
+        query = workflow_context.query
+        agent = self.get_agent("DeepResearchAgent")
+        if query is None or agent is None:
+            return None
+
+        params = dict(getattr(query, "parameters", {}) or {})
+        overrides = self._deep_research_overrides(query)
+        settings = get_settings().deep_research
+
+        base_config = DeepResearchRuntimeConfig(
+            max_depth=settings.max_depth,
+            max_total_hops=settings.max_total_hops,
+            breadth=settings.breadth,
+            time_budget_s=settings.time_budget_s,
+            sub_question_top_k=settings.sub_question_top_k,
+            max_evidence_chunks=settings.max_evidence_chunks,
+            stagnation_hops=settings.stagnation_hops,
+        )
+        # Passed per-request rather than assigned onto the agent: the
+        # orchestrator holds one shared agent instance, so mutating it here
+        # would let concurrent queries clobber each other's budgets.
+        run_config = base_config.merged_with(overrides)
+
+        self.logger.info(
+            "deep_research_escalation_triggered",
+            query_id=query.id,
+            trigger_reason=trigger_reason,
+            max_depth=run_config.max_depth,
+            max_total_hops=run_config.max_total_hops,
+        )
+
+        await _emit_step_event(
+            context,
+            {
+                "type": "step_start",
+                "agent_name": "DeepResearchAgent",
+                "step_id": "deep-engaged",
+                "label": "Deep research engaged",
+                "detail": _DEEP_TRIGGER_LABELS.get(
+                    trigger_reason, "The first answer was incomplete."
+                ),
+            },
+        )
+        started = time.perf_counter()
+
+        query_meta = dict(getattr(query, "metadata", {}) or {})
+        payload = {
+            "query": query,
+            "seed_chunks": workflow_context.get_metadata("context_chunks") or [],
+            "trigger_reason": trigger_reason,
+            "response_style": params.get("response_style") or query_meta.get("response_style"),
+            "retrieval_strategy": query_meta.get("retrieval_strategy") or "hybrid",
+            "config": run_config,
+        }
+
+        try:
+            deep_result = await agent.execute(AgentInput(data=payload), context)
+        except Exception as exc:
+            self.logger.error("deep_research_failed", query_id=query.id, error=str(exc))
+            deep_result = AgentResult(success=False, data=None, error=str(exc))
+
+        duration_ms = int((time.perf_counter() - started) * 1000)
+        await _emit_step_event(
+            context,
+            {
+                "type": "step_complete",
+                "agent_name": "DeepResearchAgent",
+                "step_id": "deep-engaged",
+                "label": "Deep research engaged",
+                "detail": "Multi-hop research complete.",
+                "success": bool(deep_result.success),
+                "duration_ms": duration_ms,
+                **({"error": deep_result.error} if not deep_result.success else {}),
+            },
+        )
+
+        if not deep_result.success or deep_result.data is None:
+            return None
+
+        # Preserve the debug/evaluation payloads the normal pass assembled and
+        # layer the deep report on top, so the UI keeps its retrieval detail.
+        execution_debug = dict((result.metadata or {}).get("execution_debug") or {})
+        execution_debug["deep_research"] = dict(
+            (deep_result.metadata or {}).get("deep_research") or {}
+        )
+
+        merged_metadata = {
+            **dict(result.metadata or {}),
+            **dict(deep_result.metadata or {}),
+            "execution_debug": execution_debug,
+        }
+        workflow_context.add_execution_step(
+            {
+                "step_id": "deep-research",
+                "agent_name": "DeepResearchAgent",
+                "success": True,
+                "duration_ms": duration_ms,
+            }
+        )
+        execution_debug["execution_history"] = list(workflow_context.execution_history)
+
+        return AgentResult(
+            success=True,
+            data=deep_result.data,
+            metadata=merged_metadata,
+            execution_time_ms=duration_ms,
+        )
 
     @trace_pipeline(name="ingestion_pipeline")
     async def execute_ingestion(
@@ -229,17 +534,17 @@ class GlobalOrchestrator:
     ) -> AgentResult:
         """
         Execute document ingestion pipeline.
-        
+
         This processes documents through:
         1. Parsing
         2. Chunking
         3. Embedding
         4. Storage
-        
+
         Args:
             documents: Documents to ingest
             context: Optional execution context
-            
+
         Returns:
             AgentResult with ingestion results
         """
@@ -249,10 +554,13 @@ class GlobalOrchestrator:
             {
                 str(doc.metadata.get("corpus_id"))
                 for doc in documents
-                if isinstance(getattr(doc, "metadata", None), dict) and doc.metadata.get("corpus_id")
+                if isinstance(getattr(doc, "metadata", None), dict)
+                and doc.metadata.get("corpus_id")
             }
         )
-        document_ids = [str(getattr(doc, "id", "")) for doc in documents if getattr(doc, "id", None)]
+        document_ids = [
+            str(getattr(doc, "id", "")) for doc in documents if getattr(doc, "id", None)
+        ]
         try:
             from opentelemetry import trace as _otel_trace
             from packages.observability.attributes import SpanAttributes as _SA
@@ -265,21 +573,21 @@ class GlobalOrchestrator:
                     _span.set_attribute(_SA.INGESTION_DOCUMENT_IDS, str(document_ids[:50]))
         except Exception:
             pass
-        
+
         try:
             # Create workflow context
             workflow_context = WorkflowContext()
-            
+
             # Build ingestion plan
             plan = await self.planner.build_ingestion_plan(
                 documents=documents,
                 workflow_context=workflow_context,
                 context=context,
             )
-            
+
             # Execute the plan
             result = await self._execute_plan(plan, workflow_context, context)
-            
+
             if result.success:
                 self.logger.info("ingestion_completed", num_documents=len(documents))
             else:
@@ -289,7 +597,7 @@ class GlobalOrchestrator:
                     error=result.error,
                 )
             return result
-            
+
         except Exception as e:
             self.logger.error("ingestion_failed", error=str(e))
             raise
@@ -302,33 +610,33 @@ class GlobalOrchestrator:
     ) -> AgentResult:
         """
         Execute an execution plan.
-        
+
         Args:
             plan: Execution plan to execute
             workflow_context: Workflow context
             context: Execution context
-            
+
         Returns:
             AgentResult with execution results
         """
         self.logger.info("plan_execution_started", plan_id=plan.plan_id)
-        
+
         # TODO: Implement parallel execution for independent steps
         # TODO: Implement error handling and retry logic
         # TODO: Implement streaming support
-        
+
         results: Dict[UUID, AgentResult] = {}
         evaluation_payload: Dict[str, Any] = {}
         step_index = 0
-        
+
         while not plan.is_complete():
             # Get steps ready to execute
             ready_steps = plan.get_ready_steps()
-            
+
             if not ready_steps:
                 self.logger.warning("no_ready_steps", plan_id=plan.plan_id)
                 break
-            
+
             # Execute ready steps
             for step in ready_steps:
                 agent = self.get_agent(step.agent_name)
@@ -336,7 +644,7 @@ class GlobalOrchestrator:
                     self.logger.error("agent_not_found", agent_name=step.agent_name)
                     step.status = ExecutionStatus.FAILED
                     continue
-                
+
                 # Prepare input
                 step_input_data = self._build_step_input(step, results, workflow_context)
                 agent_input = AgentInput(
@@ -363,7 +671,7 @@ class GlobalOrchestrator:
                         for s in plan.steps
                     ],
                 )
-                
+
                 # Execute agent
                 try:
                     await _emit_step_event(
@@ -391,12 +699,14 @@ class GlobalOrchestrator:
                     )
 
                     # Add to execution history
-                    workflow_context.add_execution_step({
-                        "step_id": str(step.step_id),
-                        "agent_name": step.agent_name,
-                        "success": result.success,
-                        "duration_ms": duration_ms,
-                    })
+                    workflow_context.add_execution_step(
+                        {
+                            "step_id": str(step.step_id),
+                            "agent_name": step.agent_name,
+                            "success": result.success,
+                            "duration_ms": duration_ms,
+                        }
+                    )
 
                     await _emit_step_event(
                         context,
@@ -419,7 +729,7 @@ class GlobalOrchestrator:
                             error=result.error,
                         )
                         return result
-                    
+
                 except Exception as e:
                     self.logger.error("step_execution_failed", step_id=step.step_id, error=str(e))
                     step.status = ExecutionStatus.FAILED
@@ -436,7 +746,7 @@ class GlobalOrchestrator:
                     )
                     step_index += 1
                     return AgentResult(success=False, data=None, error=str(e))
-        
+
         # Return final result (last step's result)
         if results:
             final_result = list(results.values())[-1]
@@ -446,9 +756,7 @@ class GlobalOrchestrator:
                     "query_transform_skipped": bool(
                         plan.metadata.get("query_transform_skipped", False)
                     ),
-                    "query_transform_skip_reason": plan.metadata.get(
-                        "query_transform_skip_reason"
-                    ),
+                    "query_transform_skip_reason": plan.metadata.get("query_transform_skip_reason"),
                     "original_query": (
                         query_meta.get("original_query_text")
                         or (
@@ -488,7 +796,7 @@ class GlobalOrchestrator:
                     "execution_debug": execution_debug,
                 }
             return final_result
-        
+
         return AgentResult(success=False, data=None, error="No steps executed")
 
     def _build_step_input(
@@ -581,23 +889,19 @@ class GlobalOrchestrator:
                 )
             if hasattr(upstream_result, "retriever_hints"):
                 hints = getattr(upstream_result, "retriever_hints")
-                query_metadata["need_diversity"] = bool(
-                    getattr(hints, "use_mmr", False)
-                )
+                query_metadata["need_diversity"] = bool(getattr(hints, "use_mmr", False))
                 query_parameters["top_k"] = int(
                     getattr(hints, "top_k", query_parameters.get("top_k", 10)) or 10
                 )
-                preferred_document_types = getattr(
-                    hints, "preferred_document_types", []
-                ) or []
+                preferred_document_types = getattr(hints, "preferred_document_types", []) or []
                 if preferred_document_types:
                     query_metadata["document_type"] = str(preferred_document_types[0])
             if "document_type" not in query_metadata and hasattr(
                 upstream_result, "inferred_document_types"
             ):
-                inferred_document_types = getattr(
-                    upstream_result, "inferred_document_types", []
-                ) or []
+                inferred_document_types = (
+                    getattr(upstream_result, "inferred_document_types", []) or []
+                )
                 if inferred_document_types:
                     query_metadata["document_type"] = str(inferred_document_types[0])
 
@@ -621,11 +925,16 @@ class GlobalOrchestrator:
             else:
                 base_input["context"] = upstream_result
 
+            # Kept so a deep research escalation can seed its evidence pool with
+            # the passages this pass already found instead of re-retrieving them.
+            if isinstance(base_input["context"], list):
+                workflow_context.set_metadata("context_chunks", base_input["context"])
+
             if workflow_context.query and "query" not in base_input:
                 base_input["query"] = workflow_context.query.text
-                conversation_history = (
-                    getattr(workflow_context.query, "metadata", {}) or {}
-                ).get("conversation_history")
+                conversation_history = (getattr(workflow_context.query, "metadata", {}) or {}).get(
+                    "conversation_history"
+                )
                 if conversation_history and "conversation_history" not in base_input:
                     base_input["conversation_history"] = conversation_history
 
@@ -776,9 +1085,7 @@ class GlobalOrchestrator:
 
             evaluation_payload["response"] = result.data.text
             evaluation_payload["citations"] = list(
-                (result.data.metadata or {}).get("source_chunk_ids")
-                or result.data.citations
-                or []
+                (result.data.metadata or {}).get("source_chunk_ids") or result.data.citations or []
             )
             if context_chunks:
                 serialized_context = self._serialize_chunks_for_evaluation(context_chunks)
@@ -792,7 +1099,9 @@ class GlobalOrchestrator:
             evaluation_payload["generation_provider"] = "ollama"
 
     @staticmethod
-    def _serialize_chunks_for_evaluation(chunks: List[Any], limit: int = 10) -> List[Dict[str, Any]]:
+    def _serialize_chunks_for_evaluation(
+        chunks: List[Any], limit: int = 10
+    ) -> List[Dict[str, Any]]:
         """Convert chunk objects into compact dicts for evaluator inputs."""
         serialized: List[Dict[str, Any]] = []
         for chunk in list(chunks or [])[:limit]:
@@ -803,11 +1112,14 @@ class GlobalOrchestrator:
                         "content": chunk.content,
                         "document_id": chunk.document_id,
                         "chunk_index": chunk.chunk_index,
-                        "source": chunk.metadata.get("source") or chunk.metadata.get("filename") or chunk.document_id,
+                        "source": chunk.metadata.get("source")
+                        or chunk.metadata.get("filename")
+                        or chunk.document_id,
                         "filename": chunk.metadata.get("filename") or chunk.metadata.get("source"),
                         "page_start": chunk.metadata.get("page_start"),
                         "page_end": chunk.metadata.get("page_end"),
-                        "source_url": chunk.metadata.get("source_url") or chunk.metadata.get("page_url"),
+                        "source_url": chunk.metadata.get("source_url")
+                        or chunk.metadata.get("page_url"),
                         "links": chunk.metadata.get("links") or [],
                     }
                 )
@@ -856,28 +1168,28 @@ class GlobalOrchestrator:
     ) -> List[AgentResult]:
         """
         Coordinate execution of multiple agents.
-        
+
         Args:
             agent_names: List of agent names to execute
             input_data: Input data for agents
             context: Execution context
-            
+
         Returns:
             List of agent results
         """
         self.logger.info("coordinating_agents", num_agents=len(agent_names))
-        
+
         results = []
         for agent_name in agent_names:
             agent = self.get_agent(agent_name)
             if not agent:
                 self.logger.warning("agent_not_found", agent_name=agent_name)
                 continue
-            
+
             agent_input = AgentInput(data=input_data)
             result = await agent.execute(agent_input, context)
             results.append(result)
-        
+
         return results
 
     async def manage_workflow(
@@ -887,22 +1199,22 @@ class GlobalOrchestrator:
     ) -> Dict[str, Any]:
         """
         Manage workflow lifecycle.
-        
+
         Args:
             workflow_id: Workflow identifier
             action: Action to perform (pause, resume, cancel)
-            
+
         Returns:
             Workflow status
         """
         self.logger.info("managing_workflow", workflow_id=workflow_id, action=action)
-        
+
         # TODO: Implement workflow management
         # - Pause execution
         # - Resume execution
         # - Cancel execution
         # - Get status
-        
+
         return {"workflow_id": str(workflow_id), "action": action, "status": "pending"}
 
     def __repr__(self) -> str:

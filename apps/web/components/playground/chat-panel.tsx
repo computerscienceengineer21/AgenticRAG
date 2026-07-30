@@ -2,14 +2,20 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
-import { BotMessageSquare, FileCode2, LoaderCircle, SendHorizonal } from "lucide-react";
+import {
+  BotMessageSquare,
+  FileCode2,
+  LoaderCircle,
+  SendHorizonal,
+  Sparkles,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { executeQueryStream } from "@/lib/api";
 import { createTimelineScheduler } from "@/lib/pipeline-steps";
 import { selectRelevantConversationHistory } from "@/lib/query-history";
 import { useConsoleStore } from "@/stores/console-store";
-import type { ResponseStyle } from "@/lib/types";
+import type { DeepResearchMode, ResponseStyle } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { Markdown } from "./markdown";
 
@@ -72,9 +78,93 @@ function MessageBubble({ role, content, isStreaming, isError }: MessageBubblePro
   );
 }
 
+type SegmentedOption<T extends string> = {
+  label: string;
+  value: T;
+  icon?: typeof Sparkles;
+};
+
+type SegmentedControlProps<T extends string> = {
+  label: string;
+  ariaLabel: string;
+  options: ReadonlyArray<SegmentedOption<T>>;
+  value: T;
+  onChange: (value: T) => void;
+  disabled?: boolean;
+  title?: string;
+};
+
+function SegmentedControl<T extends string>({
+  label,
+  ariaLabel,
+  options,
+  value,
+  onChange,
+  disabled,
+  title,
+}: SegmentedControlProps<T>) {
+  return (
+    <div className="flex items-center gap-2">
+      <span className="text-[11px] font-medium text-muted-foreground" title={title}>
+        {label}
+      </span>
+      <div
+        role="radiogroup"
+        aria-label={ariaLabel}
+        className="flex rounded-lg border border-border bg-muted p-0.5"
+      >
+        {options.map((option) => {
+          const selected = value === option.value;
+          const Icon = option.icon;
+          return (
+            <button
+              key={option.value}
+              type="button"
+              role="radio"
+              aria-checked={selected}
+              disabled={disabled}
+              onClick={() => onChange(option.value)}
+              className={cn(
+                "flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] transition-colors",
+                selected
+                  ? "bg-background font-medium text-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground",
+                "disabled:cursor-not-allowed disabled:opacity-50",
+              )}
+            >
+              {Icon ? (
+                <Icon
+                  className={cn(
+                    "h-3 w-3",
+                    selected ? "text-primary" : "text-muted-foreground",
+                  )}
+                />
+              ) : null}
+              {option.label}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+const DEEP_RESEARCH_OPTIONS = [
+  { label: "Auto", value: "auto" },
+  { label: "Always", value: "always", icon: Sparkles },
+  { label: "Deep only", value: "only", icon: Sparkles },
+] as const satisfies ReadonlyArray<SegmentedOption<DeepResearchMode>>;
+
+const RESPONSE_STYLE_OPTIONS = [
+  { label: "Concise", value: "concise" },
+  { label: "Detailed", value: "comprehensive" },
+  { label: "Gen Z", value: "genz" },
+] as const satisfies ReadonlyArray<SegmentedOption<ResponseStyle>>;
+
 export function ChatPanel() {
   const [input, setInput] = useState("");
   const [responseStyle, setResponseStyle] = useState<ResponseStyle>("concise");
+  const [deepMode, setDeepMode] = useState<DeepResearchMode>("auto");
   const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
@@ -107,9 +197,11 @@ export function ChatPanel() {
     mutationFn: async ({
       question,
       responseStyle: selectedResponseStyle,
+      deepResearchMode,
     }: {
       question: string;
       responseStyle: ResponseStyle;
+      deepResearchMode: DeepResearchMode;
     }) => {
       const startedAt = new Date();
       const runId = crypto.randomUUID();
@@ -123,9 +215,16 @@ export function ChatPanel() {
           : documentIds.length > 1
             ? [...documentIds].sort().join(":")
             : undefined;
+      // "auto" leaves the backend's own escalation triggers in charge; "always"
+      // forces the multi-hop path after the single pass; "only" skips the single
+      // pass and answers with deep research directly.
+      const parameters =
+        deepResearchMode === "auto"
+          ? DEFAULT_PARAMS
+          : { ...DEFAULT_PARAMS, deep_research: { mode: deepResearchMode } };
       const payload = {
         query: question,
-        parameters: DEFAULT_PARAMS,
+        parameters,
         response_style: selectedResponseStyle,
         corpus_id: singleScoped?.corpusId,
         document_ids: documentIds.length ? documentIds : undefined,
@@ -144,7 +243,7 @@ export function ChatPanel() {
         status: "running",
         corpusId: payload.corpus_id,
         documentId: documentIds[0],
-        parameters: DEFAULT_PARAMS,
+        parameters,
         requestPayload: payload,
         steps: [],
       });
@@ -197,7 +296,11 @@ export function ChatPanel() {
     setInput("");
     // Reset textarea height
     if (textareaRef.current) textareaRef.current.style.height = "auto";
-    void queryMutation.mutateAsync({ question: q, responseStyle });
+    void queryMutation.mutateAsync({
+      question: q,
+      responseStyle,
+      deepResearchMode: deepMode,
+    });
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -322,41 +425,25 @@ export function ChatPanel() {
 
       {/* Input */}
       <div className="border-t border-border p-4">
-        <div className="mb-2.5 flex items-center justify-between gap-3">
-          <span className="text-[11px] font-medium text-muted-foreground">
-            Answer style
-          </span>
-          <div
-            role="radiogroup"
-            aria-label="Answer style"
-            className="flex rounded-lg border border-border bg-muted p-0.5"
-          >
-            {[
-              { label: "Concise", value: "concise" as const },
-              { label: "Detailed", value: "comprehensive" as const },
-            ].map((option) => {
-              const selected = responseStyle === option.value;
-              return (
-                <button
-                  key={option.value}
-                  type="button"
-                  role="radio"
-                  aria-checked={selected}
-                  disabled={running}
-                  onClick={() => setResponseStyle(option.value)}
-                  className={cn(
-                    "rounded-md px-2.5 py-1 text-[11px] transition-colors",
-                    selected
-                      ? "bg-background font-medium text-foreground shadow-sm"
-                      : "text-muted-foreground hover:text-foreground",
-                    "disabled:cursor-not-allowed disabled:opacity-50",
-                  )}
-                >
-                  {option.label}
-                </button>
-              );
-            })}
-          </div>
+        {/* Controls — one row; wraps only if the panel gets very narrow */}
+        <div className="mb-2.5 flex flex-wrap items-center gap-x-5 gap-y-2">
+          <SegmentedControl
+            label="Deep research"
+            ariaLabel="Deep research mode"
+            title="Deep research decomposes the question and retrieves over several hops. Auto engages it only when the first answer falls short."
+            options={DEEP_RESEARCH_OPTIONS}
+            value={deepMode}
+            onChange={setDeepMode}
+            disabled={running}
+          />
+          <SegmentedControl
+            label="Answer style"
+            ariaLabel="Answer style"
+            options={RESPONSE_STYLE_OPTIONS}
+            value={responseStyle}
+            onChange={setResponseStyle}
+            disabled={running}
+          />
         </div>
         <div
           className={cn(

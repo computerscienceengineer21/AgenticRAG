@@ -53,8 +53,13 @@ export function ExecutionSteps({
     <div className={cn("space-y-0", className)}>
       {steps.map((step, index) => {
         const isLast = index === steps.length - 1;
+        // Deep research sub-question hops nest under the step that spawned them.
+        const isNested = step.depth != null;
         return (
-          <div key={step.id} className="relative flex gap-3">
+          <div
+            key={step.id}
+            className={cn("relative flex gap-3", isNested && "pl-5")}
+          >
             {/* Timeline track */}
             <div className="flex flex-col items-center">
               <div

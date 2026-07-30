@@ -1,13 +1,18 @@
 "use client";
 
 import { useMemo } from "react";
-import { ScanText, Wand2 } from "lucide-react";
+import { ScanText, Sparkles, Wand2 } from "lucide-react";
 
 import { ExecutionSteps } from "@/components/playground/execution-steps";
 import { formatLatency } from "@/lib/format";
 import { selectRetrievalChunks } from "@/lib/execution-debug";
 import { buildStepTimingEntries } from "@/lib/pipeline-steps";
-import type { Citation, ExecutionDebug, ExecutionDebugChunk } from "@/lib/types";
+import type {
+  Citation,
+  DeepResearchDebug,
+  ExecutionDebug,
+  ExecutionDebugChunk,
+} from "@/lib/types";
 import { useConsoleStore } from "@/stores/console-store";
 import { Badge } from "@/components/ui/badge";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -195,6 +200,141 @@ function DebugFieldCard({ field }: { field: RuntimeField }) {
   );
 }
 
+const DEEP_TRIGGER_LABELS: Record<string, string> = {
+  missing_information: "The sources did not cover the question",
+  low_confidence: "The first answer was low confidence",
+  no_sources_cited: "No sources backed the first answer",
+  forced_by_user: "Requested for this query (Always mode)",
+  deep_only_requested: "Ran directly, single pass skipped (Deep only mode)",
+};
+
+const DEEP_STOP_LABELS: Record<string, string> = {
+  evidence_sufficient: "Found enough evidence",
+  planner_reported_sufficient: "Planner had enough to answer",
+  no_new_evidence: "Further hops found nothing new",
+  hop_budget_exhausted: "Hit the retrieval hop budget",
+  max_depth_reached: "Hit the maximum depth",
+  time_budget_exhausted: "Hit the time budget",
+  planner_proposed_no_sub_questions: "Planner had nothing left to ask",
+  planner_repeated_sub_questions: "Planner only repeated earlier questions",
+};
+
+function humanize(value: string, labels: Record<string, string>): string {
+  return labels[value] ?? value.replace(/_/g, " ");
+}
+
+/**
+ * Explains a deep research escalation: why it fired, how far it went, the
+ * sub-questions it asked, and the working behind any derived value.
+ */
+function DeepResearchPanel({ deep }: { deep: DeepResearchDebug }) {
+  const hops = deep.sub_questions ?? [];
+
+  return (
+    <div className="mb-3 rounded-lg border border-primary/20 bg-primary/5 px-4 py-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <Sparkles className="h-3.5 w-3.5 shrink-0 text-primary" />
+        <p className="text-[13px] font-semibold text-foreground">Deep research</p>
+        <Badge variant="secondary">
+          depth {deep.depth_reached ?? 0} · {deep.hops_used ?? 0} hops
+        </Badge>
+        {deep.duration_ms != null ? (
+          <span className="font-mono text-[11px] text-muted-foreground">
+            {formatLatency(deep.duration_ms)}
+          </span>
+        ) : null}
+      </div>
+
+      <dl className="mt-2.5 grid gap-1.5 text-[12px] leading-5">
+        {deep.trigger_reason ? (
+          <div className="flex gap-2">
+            <dt className="shrink-0 text-muted-foreground">Engaged because</dt>
+            <dd className="text-foreground">
+              {humanize(deep.trigger_reason, DEEP_TRIGGER_LABELS)}
+            </dd>
+          </div>
+        ) : null}
+        {deep.stopped_because ? (
+          <div className="flex gap-2">
+            <dt className="shrink-0 text-muted-foreground">Stopped because</dt>
+            <dd className="text-foreground">
+              {humanize(deep.stopped_because, DEEP_STOP_LABELS)}
+            </dd>
+          </div>
+        ) : null}
+        {deep.evidence_chunks != null ? (
+          <div className="flex gap-2">
+            <dt className="shrink-0 text-muted-foreground">Evidence gathered</dt>
+            <dd className="text-foreground">{deep.evidence_chunks} passages</dd>
+          </div>
+        ) : null}
+      </dl>
+
+      {deep.derivation ? (
+        <div className="mt-3 rounded-md border border-border bg-background/60 px-3 py-2">
+          <p className="text-[11px] font-semibold uppercase tracking-widest text-muted-foreground">
+            Derivation
+          </p>
+          <p className="mt-1.5 whitespace-pre-wrap break-words font-mono text-[12px] leading-6 text-foreground">
+            {deep.derivation}
+          </p>
+        </div>
+      ) : null}
+
+      {hops.length ? (
+        <details className="group mt-3">
+          <summary className="cursor-pointer list-none text-[12px] font-medium text-primary">
+            {hops.length} sub-question{hops.length === 1 ? "" : "s"} asked
+            <span className="ml-1 text-muted-foreground group-open:hidden">— show</span>
+            <span className="ml-1 hidden text-muted-foreground group-open:inline">
+              — hide
+            </span>
+          </summary>
+          <ol className="mt-2 space-y-2">
+            {hops.map((hop, index) => (
+              <li
+                key={`${hop.question}-${index}`}
+                className="rounded-md border border-border bg-background/60 px-3 py-2"
+              >
+                <div className="flex items-start gap-2">
+                  <Badge variant="muted">H{hop.depth ?? "?"}</Badge>
+                  <p className="min-w-0 flex-1 text-[12px] leading-5 text-foreground">
+                    {hop.question}
+                  </p>
+                </div>
+                {hop.reason ? (
+                  <p className="mt-1 text-[11px] leading-5 text-muted-foreground">
+                    {hop.reason}
+                  </p>
+                ) : null}
+                <p className="mt-1 font-mono text-[11px] text-muted-foreground">
+                  {hop.error
+                    ? `failed: ${hop.error}`
+                    : `${hop.new_chunks ?? 0} new of ${hop.chunks_found ?? 0} found`}
+                  {hop.duration_ms != null ? ` · ${formatLatency(hop.duration_ms)}` : ""}
+                </p>
+              </li>
+            ))}
+          </ol>
+        </details>
+      ) : null}
+
+      {deep.remaining_gaps?.length ? (
+        <div className="mt-3">
+          <p className="text-[11px] font-semibold uppercase tracking-widest text-muted-foreground">
+            Still missing
+          </p>
+          <ul className="mt-1.5 list-disc space-y-1 pl-4 text-[12px] leading-5 text-foreground">
+            {deep.remaining_gaps.map((gap, index) => (
+              <li key={`${gap}-${index}`}>{gap}</li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export function PipelineView() {
   const queryRuns = useConsoleStore((s) => s.queryRuns);
   const selectedQueryRunId = useConsoleStore((s) => s.selectedQueryRunId);
@@ -222,6 +362,7 @@ export function PipelineView() {
     [debug, selectedRun?.question],
   );
   const stepTimingEntries = useMemo(() => buildStepTimingEntries(debug), [debug]);
+  const deepResearch = debug?.deep_research?.engaged ? debug.deep_research : null;
 
   return (
     <div className="surface-panel flex h-full min-h-0 min-w-0 flex-col">
@@ -250,14 +391,17 @@ export function PipelineView() {
           {/* Timeline */}
           <TabsContent value="timeline" className="min-h-0 flex-1">
             <ScrollArea className="h-full max-h-[560px]">
-              {steps.length ? (
-                <ExecutionSteps steps={steps} className="pr-2" />
-              ) : (
-                <EmptyState
-                  label="No traces available"
-                  detail="Run a query to populate the execution timeline."
-                />
-              )}
+              <div className="pr-2">
+                {deepResearch ? <DeepResearchPanel deep={deepResearch} /> : null}
+                {steps.length ? (
+                  <ExecutionSteps steps={steps} />
+                ) : (
+                  <EmptyState
+                    label="No traces available"
+                    detail="Run a query to populate the execution timeline."
+                  />
+                )}
+              </div>
             </ScrollArea>
           </TabsContent>
 

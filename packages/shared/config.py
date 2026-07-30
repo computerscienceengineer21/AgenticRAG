@@ -79,6 +79,27 @@ class ObservabilitySettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="")
 
 
+class DeepResearchSettings(BaseSettings):
+    """Deep research escalation configuration.
+
+    Applies when normal single-pass RAG fails to answer. ``max_depth`` is
+    additionally clamped to ``packages.deep_research.schemas.HARD_DEPTH_CAP``,
+    and ``max_total_hops`` bounds the whole run so the loop cannot spin
+    indefinitely regardless of how deep it is allowed to reason.
+    """
+
+    enabled: bool = Field(default=True)
+    max_depth: int = Field(default=3)
+    max_total_hops: int = Field(default=12)
+    breadth: int = Field(default=3)
+    time_budget_s: float = Field(default=90.0)
+    sub_question_top_k: int = Field(default=6)
+    max_evidence_chunks: int = Field(default=40)
+    stagnation_hops: int = Field(default=2)
+
+    model_config = SettingsConfigDict(env_prefix="DEEP_RAG_")
+
+
 class PluginSettings(BaseSettings):
     """Plugin system configuration."""
 
@@ -146,6 +167,7 @@ class Settings(BaseSettings):
     elasticsearch: ElasticsearchSettings = Field(default_factory=ElasticsearchSettings)
     llm: LLMSettings = Field(default_factory=LLMSettings)
     observability: ObservabilitySettings = Field(default_factory=ObservabilitySettings)
+    deep_research: DeepResearchSettings = Field(default_factory=DeepResearchSettings)
     plugin: PluginSettings = Field(default_factory=PluginSettings)
     api: APISettings = Field(default_factory=APISettings)
 

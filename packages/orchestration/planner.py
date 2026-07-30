@@ -505,7 +505,82 @@ class PlannerAgent(BaseAgent):
         )
 
         return plan
-    
+
+    async def build_seed_retrieval_plan(
+        self,
+        query: Query,
+        workflow_context: WorkflowContext,
+        context: ExecutionContext,
+    ) -> ExecutionPlan:
+        """Build a retrieval-only plan to seed a deep research run.
+
+        Used by the "deep only" mode, which answers with the deep research agent
+        instead of the single pass. That agent does its own query decomposition
+        and generation, so the only thing worth running first is retrieval —
+        those chunks become its hop-1 evidence pool for a few hundred
+        milliseconds of work.
+
+        Deliberately does **not** call ``build_retrieval_strategy_with_llm``.
+        That is an LLM round-trip whose output only parameterises the query
+        transform, generation and context steps this plan omits, so paying for it
+        here would defeat the purpose of the mode. Parameters come from the
+        request instead.
+
+        Args:
+            query: User query.
+            workflow_context: Workflow context.
+            context: Execution context.
+
+        Returns:
+            An ExecutionPlan with a RetrievalAgent step and, unless the request
+            opted out, a ReRankingAgent step.
+        """
+        _ = (workflow_context, context)
+
+        params = dict(getattr(query, "parameters", {}) or {})
+        plan = ExecutionPlan(execution_mode=ExecutionMode.ASYNC)
+        plan.metadata["seed_retrieval_only"] = True
+        plan.metadata["query_transform_skipped"] = True
+        plan.metadata["query_transform_skip_reason"] = (
+            "Deep research only — the deep agent decomposes the original query itself."
+        )
+
+        top_k = params.get("top_k")
+        try:
+            top_k = max(1, int(top_k))
+        except (TypeError, ValueError):
+            top_k = 8
+
+        retrieval_step = plan.add_step(
+            agent_name="RetrievalAgent",
+            input_data={"query": query.text},
+            parameters={
+                "strategy": str(params.get("retrieval_strategy") or "hybrid"),
+                "top_k": top_k,
+            },
+        )
+
+        # ReRankingAgent falls back to its own default strategy when unset.
+        if params.get("rerank", True):
+            plan.add_step(
+                agent_name="ReRankingAgent",
+                input_data={},
+                dependencies=[retrieval_step.step_id],
+                parameters={"candidate_k": top_k},
+            )
+
+        plan.estimated_cost = await self._estimate_cost(plan)
+        plan.estimated_latency = await self._estimate_latency(plan)
+
+        self.logger.info(
+            "seed_retrieval_plan_built",
+            plan_id=plan.plan_id,
+            steps=len(plan.steps),
+            top_k=top_k,
+        )
+
+        return plan
+
     async def build_ingestion_plan(
         self,
         documents: List[Any],

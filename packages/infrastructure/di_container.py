@@ -45,6 +45,8 @@ from packages.orchestration.orchestrator import GlobalOrchestrator
 from packages.orchestration.planner import PlannerAgent
 from packages.orchestration.runtime_state import InMemoryStateStore, RuntimeStateStore
 from packages.orchestration.trace_manager import InMemoryTraceManager, TraceManager
+from packages.deep_research.agent import DeepResearchAgent
+from packages.deep_research.config import DeepResearchRuntimeConfig
 from packages.retrieval.query_transform.agent import QueryTransformAgent
 from packages.retrieval.query_transform.factory import QueryTransformAgentFactory
 from packages.retrieval.query_transform.schemas import QueryTransformConfig
@@ -439,6 +441,7 @@ class OrchestrationModule(Module):
         reranking_agent: ReRankingAgent,
         generation_agent: GenerationAgent,
         evaluation_agent: EvaluationAgent,
+        deep_research_agent: DeepResearchAgent,
     ) -> GlobalOrchestrator:
         """Provide global orchestrator."""
         orchestrator = GlobalOrchestrator(
@@ -459,7 +462,8 @@ class OrchestrationModule(Module):
         orchestrator.register_agent("ReRankingAgent", reranking_agent)
         orchestrator.register_agent("GenerationAgent", generation_agent)
         orchestrator.register_agent("EvaluationAgent", evaluation_agent)
-        
+        orchestrator.register_agent("DeepResearchAgent", deep_research_agent)
+
         logger.info("global_orchestrator_initialized")
         return orchestrator
 
@@ -529,6 +533,39 @@ class AgentModule(Module):
     ) -> RetrievalAgent:
         """Provide retrieval agent."""
         return RetrievalAgent(strategy_registry, tool_registry, metrics_collector)
+
+    @provider
+    def provide_deep_research_agent(
+        self,
+        retrieval_agent: RetrievalAgent,
+        reranking_agent: ReRankingAgent,
+        qt_config: QueryTransformConfig,
+        tool_registry: ToolRegistry,
+        metrics_collector: MetricsCollector,
+    ) -> DeepResearchAgent:
+        """Provide the deep research escalation agent.
+
+        Shares the query-transform LLM provider config so switching providers
+        stays a single knob, and reuses the retrieval/reranking agents so every
+        hop goes through the same tuned path as the normal pipeline.
+        """
+        settings = get_settings().deep_research
+        return DeepResearchAgent(
+            retrieval_agent=retrieval_agent,
+            reranking_agent=reranking_agent,
+            llm_config=qt_config.llm,
+            config=DeepResearchRuntimeConfig(
+                max_depth=settings.max_depth,
+                max_total_hops=settings.max_total_hops,
+                breadth=settings.breadth,
+                time_budget_s=settings.time_budget_s,
+                sub_question_top_k=settings.sub_question_top_k,
+                max_evidence_chunks=settings.max_evidence_chunks,
+                stagnation_hops=settings.stagnation_hops,
+            ),
+            tool_registry=tool_registry,
+            metrics_collector=metrics_collector,
+        )
 
     @provider
     @singleton

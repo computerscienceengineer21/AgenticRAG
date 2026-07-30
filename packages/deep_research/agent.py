@@ -1,0 +1,702 @@
+"""Deep research agent — iterative plan → retrieve → reflect → derive.
+
+Runs only when the normal single-pass pipeline failed to answer (see
+``GlobalOrchestrator._should_escalate``). Each hop asks an LLM what to look up
+next, retrieves for those sub-questions through the existing ``RetrievalAgent``
+and ``ReRankingAgent``, and reflects on what is still missing. The accumulated
+evidence is then synthesized into an answer that may contain values *derived*
+from the retrieved facts rather than quoted verbatim.
+
+The loop is bounded by four independent stop conditions — configured depth (hard
+capped at :data:`~packages.deep_research.schemas.HARD_DEPTH_CAP`), a total
+retrieval-hop budget, a wall-clock budget, and an evidence-stagnation check — so
+it terminates even if the planner keeps asking for more work.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+import uuid
+from collections.abc import Sequence
+from typing import Any
+
+import structlog
+
+from packages.core.agents.base import BaseAgent, Tool
+from packages.core.agents.capability import AgentCapability
+from packages.core.context import ExecutionContext
+from packages.core.metrics import MetricsCollector
+from packages.core.registry import ToolRegistry
+from packages.core.step_events import emit_step_event
+from packages.deep_research.config import DeepResearchRuntimeConfig
+from packages.deep_research.prompts import (
+    DEEP_PLAN_PROMPT,
+    DEEP_PLAN_SYSTEM_PROMPT,
+    DEEP_REFLECT_PROMPT,
+    DEEP_REFLECT_SYSTEM_PROMPT,
+    DEEP_SYNTHESIS_PROMPT,
+    DEEP_SYNTHESIS_SYSTEM_PROMPT,
+    render_symbol_instruction,
+)
+from packages.deep_research.schemas import (
+    DeepPlan,
+    DeepReflection,
+    DeepResearchReport,
+    DeepSynthesis,
+    HopRecord,
+    SubQuestion,
+)
+from packages.generation.strategies.generation import StructuredGeneration
+from packages.observability.decorators import trace_agent
+from packages.retrieval.query_transform.llm.base import BaseLLMClient
+from packages.retrieval.query_transform.llm.factory import LLMClientFactory
+from packages.retrieval.query_transform.schemas import LLMProviderConfig
+from packages.retrieval.reranking_agent import ReRankingAgent
+from packages.retrieval.retrieval_agent import RetrievalAgent
+from packages.shared.types import (
+    AgentInput,
+    AgentResult,
+    Chunk,
+    GenerationResult,
+    Query,
+    RetrievalResult,
+)
+
+logger = structlog.get_logger(__name__)
+
+# Rendered into prompts when a section has nothing in it yet.
+_NONE_YET = "(nothing yet)"
+
+
+class DeepResearchAgent(BaseAgent):
+    """Multi-hop research agent for questions normal RAG could not answer.
+
+    Attributes:
+        retrieval_agent: Reused for every sub-question retrieval.
+        reranking_agent: Reused to reorder each sub-question's candidate pool.
+        config: Bounds and budgets for the loop.
+    """
+
+    def __init__(
+        self,
+        retrieval_agent: RetrievalAgent,
+        reranking_agent: ReRankingAgent,
+        llm_config: LLMProviderConfig,
+        config: DeepResearchRuntimeConfig | None = None,
+        tool_registry: ToolRegistry | None = None,
+        metrics_collector: MetricsCollector | None = None,
+        llm_client: BaseLLMClient | None = None,
+    ) -> None:
+        """Initialize the deep research agent.
+
+        Args:
+            retrieval_agent: Agent used to retrieve per sub-question.
+            reranking_agent: Agent used to rerank each sub-question's pool.
+            llm_config: Provider config for the planning/reflection/synthesis calls.
+            config: Loop bounds; defaults are read from settings by the caller.
+            tool_registry: Registry required by :class:`BaseAgent`.
+            metrics_collector: Optional metrics collector.
+            llm_client: Pre-built client; primarily an injection seam for tests.
+        """
+        super().__init__(
+            name="DeepResearchAgent",
+            capabilities=[
+                AgentCapability(
+                    name="deep_research",
+                    supported_tasks=["deep_research", "multi_hop_qa", "derived_value"],
+                )
+            ],
+            tool_registry=tool_registry or ToolRegistry(),
+            metrics_collector=metrics_collector,
+        )
+        self.retrieval_agent = retrieval_agent
+        self.reranking_agent = reranking_agent
+        self.config = config or DeepResearchRuntimeConfig()
+        self._llm_config = llm_config
+        self._llm_client = llm_client
+        # StructuredGeneration is used purely as a bag of tested formatting
+        # helpers (context block, citations, chunk-id resolution). Its prompts
+        # and execute() are never invoked from here.
+        self._fmt = StructuredGeneration(
+            config={"model": llm_config.model, "temperature": llm_config.temperature}
+        )
+
+    @property
+    def llm(self) -> BaseLLMClient:
+        """Lazily build the LLM client so construction stays cheap."""
+        if self._llm_client is None:
+            self._llm_client = LLMClientFactory.create(self._llm_config)
+        return self._llm_client
+
+    @trace_agent(name="DeepResearchAgent")
+    async def _execute_internal(
+        self,
+        input_data: AgentInput,
+        context: ExecutionContext,
+        tool: Tool | None,
+    ) -> AgentResult:
+        """Run the deep research loop and synthesize an answer.
+
+        Args:
+            input_data: ``data`` is a payload dict carrying ``query`` (:class:`Query`),
+                ``seed_chunks``, ``trigger_reason``, ``response_style`` and
+                ``retrieval_strategy``.
+            context: Execution context, carrying the stores and step listener.
+            tool: Unused; the loop drives agents directly.
+
+        Returns:
+            ``AgentResult`` whose ``data`` is a :class:`GenerationResult` shaped
+            exactly like the normal generation path, and whose metadata carries
+            the ``deep_research`` report.
+        """
+        _ = tool
+        payload = input_data.data if isinstance(input_data.data, dict) else {}
+        query = payload.get("query")
+        if not isinstance(query, Query):
+            return AgentResult(
+                success=False,
+                data=None,
+                error="DeepResearchAgent expects payload['query'] to be a Query",
+            )
+
+        # The caller may supply per-request budgets; this agent instance is
+        # shared across queries, so nothing here writes back to self.config.
+        cfg = payload.get("config")
+        if not isinstance(cfg, DeepResearchRuntimeConfig):
+            cfg = self.config
+        started = time.perf_counter()
+        report = DeepResearchReport(
+            engaged=True,
+            trigger_reason=payload.get("trigger_reason"),
+        )
+
+        evidence: dict[str, Chunk] = {}
+        self._merge_chunks(evidence, payload.get("seed_chunks") or [], cfg.max_evidence_chunks)
+
+        asked: list[str] = []
+        known_facts: list[str] = []
+        gaps: list[str] = []
+        stagnant_hops = 0
+        stop_reason = "max_depth_reached"
+
+        self.logger.info(
+            "deep_research_started",
+            query_id=query.id,
+            trigger_reason=report.trigger_reason,
+            seed_chunks=len(evidence),
+            max_depth=cfg.max_depth,
+            max_total_hops=cfg.max_total_hops,
+        )
+
+        for depth in range(1, cfg.max_depth + 1):
+            report.depth_reached = depth
+
+            if self._out_of_time(started, cfg.time_budget_s):
+                stop_reason = "time_budget_exhausted"
+                break
+
+            plan = await self._plan_hop(query, evidence, known_facts, gaps, asked, depth, cfg)
+            if plan.sufficient:
+                stop_reason = "planner_reported_sufficient"
+                break
+            if not plan.sub_questions:
+                stop_reason = "planner_proposed_no_sub_questions"
+                break
+
+            sub_questions = self._select_sub_questions(plan.sub_questions, asked, cfg, report)
+            if not sub_questions:
+                stop_reason = (
+                    "hop_budget_exhausted"
+                    if report.hops_used >= cfg.max_total_hops
+                    else "planner_repeated_sub_questions"
+                )
+                break
+
+            new_chunk_count = await self._run_hop(
+                query=query,
+                sub_questions=sub_questions,
+                depth=depth,
+                context=context,
+                evidence=evidence,
+                report=report,
+                retrieval_strategy=str(payload.get("retrieval_strategy") or "hybrid"),
+                cfg=cfg,
+            )
+            asked.extend(sq.question for sq in sub_questions)
+
+            stagnant_hops = stagnant_hops + 1 if new_chunk_count == 0 else 0
+            if stagnant_hops >= cfg.stagnation_hops:
+                stop_reason = "no_new_evidence"
+                break
+
+            reflection = await self._reflect(query, evidence, cfg)
+            known_facts = reflection.known_facts or known_facts
+            gaps = reflection.remaining_gaps or gaps
+            if reflection.sufficient:
+                stop_reason = "evidence_sufficient"
+                break
+
+            if report.hops_used >= cfg.max_total_hops:
+                stop_reason = "hop_budget_exhausted"
+                break
+            if self._out_of_time(started, cfg.time_budget_s):
+                stop_reason = "time_budget_exhausted"
+                break
+
+        report.stopped_because = stop_reason
+        report.known_facts = known_facts
+        report.remaining_gaps = gaps
+        report.evidence_chunks = len(evidence)
+
+        generation_result = await self._synthesize(
+            query=query,
+            evidence=list(evidence.values()),
+            known_facts=known_facts,
+            response_style=payload.get("response_style"),
+            context=context,
+            report=report,
+            cfg=cfg,
+        )
+
+        report.duration_ms = int((time.perf_counter() - started) * 1000)
+        generation_result.metadata["deep_research"] = report.to_dict()
+
+        self.logger.info(
+            "deep_research_completed",
+            query_id=query.id,
+            depth_reached=report.depth_reached,
+            hops_used=report.hops_used,
+            stopped_because=stop_reason,
+            evidence_chunks=report.evidence_chunks,
+            duration_ms=report.duration_ms,
+        )
+
+        return AgentResult(
+            success=True,
+            data=generation_result,
+            metadata={"deep_research": report.to_dict()},
+        )
+
+    # ------------------------------------------------------------------
+    # Loop stages
+    # ------------------------------------------------------------------
+
+    async def _plan_hop(
+        self,
+        query: Query,
+        evidence: dict[str, Chunk],
+        known_facts: Sequence[str],
+        gaps: Sequence[str],
+        asked: Sequence[str],
+        depth: int,
+        cfg: DeepResearchRuntimeConfig,
+    ) -> DeepPlan:
+        """Ask the LLM what to retrieve next.
+
+        A planning failure is not fatal: an empty plan simply ends the loop and
+        the run falls through to synthesis with whatever was gathered.
+        """
+        prompt = DEEP_PLAN_PROMPT.format(
+            query=query.text,
+            evidence=self._evidence_block(list(evidence.values()), cfg),
+            known_facts=self._bullets(known_facts),
+            gaps=self._bullets(gaps),
+            asked=self._bullets(asked),
+            breadth=cfg.breadth,
+        )
+        try:
+            plan = await self.llm.complete_structured(
+                prompt,
+                DeepPlan,
+                system_prompt=DEEP_PLAN_SYSTEM_PROMPT,
+            )
+        except Exception as exc:
+            self.logger.warning("deep_research_plan_failed", depth=depth, error=str(exc))
+            return DeepPlan(sufficient=False, sub_questions=[])
+
+        assert isinstance(plan, DeepPlan)
+        self.logger.info(
+            "deep_research_hop_planned",
+            depth=depth,
+            sufficient=plan.sufficient,
+            num_sub_questions=len(plan.sub_questions),
+        )
+        return plan
+
+    async def _run_hop(
+        self,
+        *,
+        query: Query,
+        sub_questions: Sequence[SubQuestion],
+        depth: int,
+        context: ExecutionContext,
+        evidence: dict[str, Chunk],
+        report: DeepResearchReport,
+        retrieval_strategy: str,
+        cfg: DeepResearchRuntimeConfig,
+    ) -> int:
+        """Retrieve for each sub-question in parallel and merge new evidence.
+
+        Returns:
+            Number of chunks added to ``evidence`` that were not already present.
+        """
+        step_ids = [f"deep-{depth}-{index}" for index in range(len(sub_questions))]
+
+        for sub_question, step_id in zip(sub_questions, step_ids, strict=True):
+            await emit_step_event(
+                context,
+                {
+                    "type": "step_start",
+                    "agent_name": "DeepResearchAgent",
+                    "step_id": step_id,
+                    "label": f"Hop {depth} · {sub_question.question}",
+                    "detail": sub_question.reason or "Looking up a supporting fact.",
+                    "depth": depth,
+                },
+            )
+
+        results = await asyncio.gather(
+            *(
+                self._retrieve_sub_question(
+                    query=query,
+                    sub_question=sub_question,
+                    context=context,
+                    retrieval_strategy=retrieval_strategy,
+                    cfg=cfg,
+                )
+                for sub_question in sub_questions
+            ),
+            return_exceptions=True,
+        )
+
+        new_total = 0
+        for sub_question, step_id, outcome in zip(sub_questions, step_ids, results, strict=True):
+            hop = HopRecord(question=sub_question.question, reason=sub_question.reason, depth=depth)
+
+            if isinstance(outcome, BaseException):
+                hop.error = str(outcome)
+                self.logger.warning(
+                    "deep_research_hop_failed",
+                    depth=depth,
+                    question=sub_question.question,
+                    error=str(outcome),
+                )
+            else:
+                chunks, hop.duration_ms = outcome
+                hop.chunks_found = len(chunks)
+                hop.new_chunks = self._merge_chunks(evidence, chunks, cfg.max_evidence_chunks)
+                new_total += hop.new_chunks
+
+            report.hops_used += 1
+            report.sub_questions.append(hop)
+
+            await emit_step_event(
+                context,
+                {
+                    "type": "step_complete",
+                    "agent_name": "DeepResearchAgent",
+                    "step_id": step_id,
+                    "label": f"Hop {depth} · {sub_question.question}",
+                    "detail": self._hop_detail(hop),
+                    "depth": depth,
+                    "success": hop.error is None,
+                    "duration_ms": hop.duration_ms,
+                    **({"error": hop.error} if hop.error else {}),
+                },
+            )
+
+        return new_total
+
+    async def _retrieve_sub_question(
+        self,
+        *,
+        query: Query,
+        sub_question: SubQuestion,
+        context: ExecutionContext,
+        retrieval_strategy: str,
+        cfg: DeepResearchRuntimeConfig,
+    ) -> tuple[list[Chunk], int]:
+        """Retrieve and rerank for one sub-question.
+
+        The sub-query inherits the original query's metadata so corpus and
+        document scoping stay in force across every hop.
+        """
+        started = time.perf_counter()
+        sub_query = Query(
+            id=str(uuid.uuid4()),
+            text=sub_question.question,
+            parameters=dict(query.parameters or {}),
+            metadata=dict(query.metadata or {}),
+        )
+
+        params = RetrievalAgent.build_parameters(
+            sub_query,
+            strategy=retrieval_strategy,
+            top_k=cfg.sub_question_top_k,
+        )
+        result = await self.retrieval_agent.execute(
+            AgentInput(data=sub_query, parameters=params),
+            context,
+        )
+        if not result.success or not isinstance(result.data, RetrievalResult):
+            raise RuntimeError(result.error or "retrieval returned no result")
+
+        retrieval_result: RetrievalResult = result.data
+        if retrieval_result.chunks:
+            retrieval_result = await self._rerank(retrieval_result, context, cfg)
+
+        duration_ms = int((time.perf_counter() - started) * 1000)
+        return list(retrieval_result.chunks), duration_ms
+
+    async def _rerank(
+        self,
+        retrieval_result: RetrievalResult,
+        context: ExecutionContext,
+        cfg: DeepResearchRuntimeConfig,
+    ) -> RetrievalResult:
+        """Rerank a sub-question's pool, degrading to the raw order on failure."""
+        try:
+            return await self.reranking_agent.rerank(
+                retrieval_result,
+                strategy=cfg.rerank_strategy,
+                context=context,
+            )
+        except Exception as exc:
+            self.logger.warning("deep_research_rerank_failed", error=str(exc))
+            return retrieval_result
+
+    async def _reflect(
+        self,
+        query: Query,
+        evidence: dict[str, Chunk],
+        cfg: DeepResearchRuntimeConfig,
+    ) -> DeepReflection:
+        """Ask the LLM what is now known and what is still missing."""
+        prompt = DEEP_REFLECT_PROMPT.format(
+            query=query.text,
+            evidence=self._evidence_block(list(evidence.values()), cfg),
+        )
+        try:
+            reflection = await self.llm.complete_structured(
+                prompt,
+                DeepReflection,
+                system_prompt=DEEP_REFLECT_SYSTEM_PROMPT,
+            )
+        except Exception as exc:
+            self.logger.warning("deep_research_reflection_failed", error=str(exc))
+            return DeepReflection(sufficient=False)
+
+        assert isinstance(reflection, DeepReflection)
+        self.logger.info(
+            "deep_research_reflected",
+            sufficient=reflection.sufficient,
+            num_known_facts=len(reflection.known_facts),
+            num_gaps=len(reflection.remaining_gaps),
+        )
+        return reflection
+
+    async def _synthesize(
+        self,
+        *,
+        query: Query,
+        evidence: list[Chunk],
+        known_facts: Sequence[str],
+        response_style: Any,
+        context: ExecutionContext,
+        report: DeepResearchReport,
+        cfg: DeepResearchRuntimeConfig,
+    ) -> GenerationResult:
+        """Derive the final answer from the accumulated evidence."""
+        step_id = "deep-synthesis"
+        await emit_step_event(
+            context,
+            {
+                "type": "step_start",
+                "agent_name": "DeepResearchAgent",
+                "step_id": step_id,
+                "label": "Deep synthesis",
+                "detail": f"Deriving an answer from {len(evidence)} gathered passages.",
+            },
+        )
+        started = time.perf_counter()
+
+        if not evidence:
+            result = self._no_evidence_result()
+            await emit_step_event(
+                context,
+                {
+                    "type": "step_complete",
+                    "agent_name": "DeepResearchAgent",
+                    "step_id": step_id,
+                    "label": "Deep synthesis",
+                    "detail": "No evidence could be gathered.",
+                    "success": True,
+                    "duration_ms": int((time.perf_counter() - started) * 1000),
+                },
+            )
+            return result
+
+        prompt = DEEP_SYNTHESIS_PROMPT.format(
+            query=query.text,
+            evidence=self._fmt._build_context_block(evidence, cfg.max_context_chars),
+            known_facts=self._bullets(known_facts),
+            style_instruction=self._fmt._response_style_instruction(response_style),
+            symbol_instruction=render_symbol_instruction(),
+        )
+
+        error: str | None = None
+        try:
+            synthesis = await self.llm.complete_structured(
+                prompt,
+                DeepSynthesis,
+                system_prompt=DEEP_SYNTHESIS_SYSTEM_PROMPT,
+            )
+            assert isinstance(synthesis, DeepSynthesis)
+            result = self._build_generation_result(synthesis, evidence)
+            report.derivation = synthesis.derivation
+        except Exception as exc:
+            error = str(exc)
+            self.logger.error("deep_research_synthesis_failed", error=error)
+            result = self._no_evidence_result(
+                text=(
+                    "I gathered supporting material but could not complete the analysis "
+                    "needed to answer that."
+                )
+            )
+
+        await emit_step_event(
+            context,
+            {
+                "type": "step_complete",
+                "agent_name": "DeepResearchAgent",
+                "step_id": step_id,
+                "label": "Deep synthesis",
+                "detail": "Answer derived from the gathered evidence.",
+                "success": error is None,
+                "duration_ms": int((time.perf_counter() - started) * 1000),
+                **({"error": error} if error else {}),
+            },
+        )
+        return result
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+
+    def _build_generation_result(
+        self,
+        synthesis: DeepSynthesis,
+        evidence: list[Chunk],
+    ) -> GenerationResult:
+        """Shape the deep answer exactly like the normal generation path."""
+        source_chunk_ids = self._fmt._resolve_source_chunk_ids(synthesis.source_chunks, evidence)
+        answer_text = self._fmt._finalize_answer_text(synthesis.answer, chunks=evidence)
+        return GenerationResult(
+            text=answer_text,
+            citations=source_chunk_ids,
+            metadata={
+                "strategy": "deep_research",
+                "model": self._llm_config.model,
+                "temperature": self._llm_config.temperature,
+                "grounded": True,
+                "num_chunks": len(evidence),
+                "confidence": synthesis.confidence,
+                "missing_information": synthesis.missing_information,
+                "derivation": synthesis.derivation,
+                "citations": self._fmt._build_citations(evidence, source_chunk_ids),
+            },
+        )
+
+    def _no_evidence_result(self, text: str | None = None) -> GenerationResult:
+        """Fallback result when nothing could be gathered or synthesized."""
+        return GenerationResult(
+            text=text or "I don't have enough information in the retrieved context to answer that.",
+            citations=[],
+            metadata={
+                "strategy": "deep_research",
+                "model": self._llm_config.model,
+                "temperature": self._llm_config.temperature,
+                "grounded": True,
+                "reason": "no_context",
+                "num_chunks": 0,
+                "confidence": "low",
+                "missing_information": True,
+                "citations": [],
+            },
+        )
+
+    def _select_sub_questions(
+        self,
+        proposed: Sequence[SubQuestion],
+        asked: Sequence[str],
+        cfg: DeepResearchRuntimeConfig,
+        report: DeepResearchReport,
+    ) -> list[SubQuestion]:
+        """Drop repeats and trim to what the breadth and hop budget allow."""
+        seen = {question.strip().lower() for question in asked}
+        remaining_budget = max(0, cfg.max_total_hops - report.hops_used)
+
+        selected: list[SubQuestion] = []
+        for candidate in proposed:
+            question = candidate.question.strip()
+            if not question or question.lower() in seen:
+                continue
+            seen.add(question.lower())
+            selected.append(candidate)
+            if len(selected) >= min(cfg.breadth, remaining_budget):
+                break
+        return selected
+
+    @staticmethod
+    def _merge_chunks(
+        evidence: dict[str, Chunk],
+        chunks: Sequence[Any],
+        cap: int,
+    ) -> int:
+        """Merge chunks into the evidence pool, deduped by id and capped.
+
+        Returns:
+            How many chunks were newly added.
+        """
+        added = 0
+        for chunk in chunks:
+            if not isinstance(chunk, Chunk) or not chunk.id:
+                continue
+            if chunk.id in evidence:
+                continue
+            if len(evidence) >= cap:
+                break
+            evidence[chunk.id] = chunk
+            added += 1
+        return added
+
+    def _evidence_block(self, chunks: list[Chunk], cfg: DeepResearchRuntimeConfig) -> str:
+        """Render the evidence pool for the planning and reflection prompts."""
+        if not chunks:
+            return _NONE_YET
+        return self._fmt._build_context_block(chunks, cfg.max_reasoning_context_chars)
+
+    @staticmethod
+    def _bullets(items: Sequence[str]) -> str:
+        """Render a list as prompt bullets, or a placeholder when empty."""
+        cleaned = [str(item).strip() for item in items if str(item).strip()]
+        if not cleaned:
+            return _NONE_YET
+        return "\n".join(f"- {item}" for item in cleaned)
+
+    @staticmethod
+    def _hop_detail(hop: HopRecord) -> str:
+        """Human-readable outcome of a hop, shown under the step in the UI."""
+        if hop.error:
+            return f"Lookup failed: {hop.error}"
+        if hop.chunks_found == 0:
+            return "No matching passages found."
+        if hop.new_chunks == 0:
+            return f"{hop.chunks_found} passages, all already seen."
+        return f"{hop.new_chunks} new passages (of {hop.chunks_found})."
+
+    @staticmethod
+    def _out_of_time(started: float, budget_s: float) -> bool:
+        """Whether the wall-clock budget for the run has been spent."""
+        return (time.perf_counter() - started) >= budget_s

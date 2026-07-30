@@ -60,6 +60,24 @@ _RESPONSE_STYLE_INSTRUCTIONS = {
         "Do not stop at a one-line answer when additional relevant context exists, "
         "and never invent padding."
     ),
+    # Voice-only override: the slang applies to the connective tissue, never to
+    # the facts. The hard limits below exist because a casual register is exactly
+    # where a model is most tempted to round numbers off or hype up a gap in the
+    # context.
+    "genz": (
+        "RESPONSE MODE: GEN Z. Same facts, different voice. Lead with the answer, "
+        "then keep it to three or four sentences. Write like you are texting a "
+        "friend who asked: casual, high energy, lowercase-leaning, and use current "
+        "slang naturally (no cap, lowkey, fr, tbh, bet, vibes, ate, slaps, mid, "
+        "sus, iykyk, deadass, it's giving). Use one or two slang terms per "
+        "sentence at most and never force one where plain words read better. "
+        "At most one or two emoji. "
+        "HARD LIMITS: never change the substance. Names, numbers, dates, and "
+        "quantities stay exactly as the sources state them — do not round, "
+        "approximate, or dramatise them. If the context does not cover the "
+        "question, say so plainly in the same casual voice; do not hype over a "
+        "gap or guess to keep the energy up."
+    ),
 }
 
 

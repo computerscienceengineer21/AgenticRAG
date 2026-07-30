@@ -1,0 +1,583 @@
+"""Unit tests for the deep research loop and its termination guarantees."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import pytest
+
+from packages.core.context import ExecutionContext
+from packages.deep_research.agent import DeepResearchAgent
+from packages.deep_research.config import DeepResearchRuntimeConfig
+from packages.deep_research.schemas import HARD_DEPTH_CAP
+from packages.retrieval.query_transform.llm.base import BaseLLMClient, LLMResponse
+from packages.retrieval.query_transform.schemas import LLMProviderConfig
+from packages.retrieval.reranking_agent import ReRankingAgent
+from packages.retrieval.retrieval_agent import RetrievalAgent
+from packages.shared.types import (
+    AgentInput,
+    AgentResult,
+    Chunk,
+    GenerationResult,
+    Query,
+    RetrievalResult,
+)
+
+_LLM_CONFIG = LLMProviderConfig(provider="stub", model="stub-model", temperature=0.0)
+
+
+def _chunk(chunk_id: str, content: str = "some passage text") -> Chunk:
+    return Chunk(id=chunk_id, content=content, document_id="doc-1", chunk_index=0)
+
+
+class _StubLLMClient(BaseLLMClient):
+    """Returns scripted JSON, dispatched on which stage is calling.
+
+    Goes through the real ``complete_structured`` so JSON parsing and schema
+    validation are exercised rather than stubbed out.
+    """
+
+    def __init__(
+        self,
+        *,
+        plan_responses: list[dict[str, Any]] | None = None,
+        reflection: dict[str, Any] | None = None,
+        synthesis: dict[str, Any] | None = None,
+        default_plan: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(_LLM_CONFIG)
+        self.plan_responses = list(plan_responses or [])
+        self.default_plan = default_plan
+        self.reflection = reflection or {
+            "sufficient": False,
+            "known_facts": [],
+            "remaining_gaps": [],
+        }
+        self.synthesis = synthesis or {
+            "answer": "derived answer",
+            "confidence": "high",
+            "missing_information": False,
+            "derivation": "12.5 - 9.0 = 3.5",
+            "source_chunks": [],
+        }
+        self.plan_calls = 0
+        self.reflect_calls = 0
+        self.synthesis_calls = 0
+
+    async def complete(
+        self,
+        prompt: str,
+        system_prompt: str | None = None,
+        **kwargs: Any,
+    ) -> LLMResponse:
+        system = system_prompt or ""
+        if "planner" in system:
+            self.plan_calls += 1
+            if self.plan_responses:
+                payload = self.plan_responses.pop(0)
+            elif self.default_plan is not None:
+                # Suffix each question so a repeating stub planner exercises the
+                # budget guards rather than tripping the repeated-question guard.
+                payload = {
+                    **self.default_plan,
+                    "sub_questions": [
+                        {**sq, "question": f"{sq['question']} (round {self.plan_calls})"}
+                        for sq in self.default_plan.get("sub_questions", [])
+                    ],
+                }
+            else:
+                payload = {"sufficient": True, "reasoning": "done", "sub_questions": []}
+        elif "audit" in system:
+            self.reflect_calls += 1
+            payload = self.reflection
+        else:
+            self.synthesis_calls += 1
+            payload = self.synthesis
+        return LLMResponse(content=json.dumps(payload), model="stub-model")
+
+
+class _FakeRetrievalAgent(RetrievalAgent):
+    """Returns a scripted chunk set for every sub-question."""
+
+    def __init__(self, chunk_sets: list[list[Chunk]], repeat_last: bool = True) -> None:
+        super().__init__(*self._registries())
+        self.chunk_sets = list(chunk_sets)
+        self.repeat_last = repeat_last
+        self.queries: list[str] = []
+
+    @staticmethod
+    def _registries():
+        from packages.core.registry import StrategyRegistry, ToolRegistry
+
+        return StrategyRegistry(), ToolRegistry(), None
+
+    async def execute(
+        self,
+        input_data: AgentInput,
+        context: ExecutionContext,
+    ) -> AgentResult:
+        self.queries.append(input_data.data.text)
+        if self.chunk_sets:
+            chunks = (
+                self.chunk_sets.pop(0)
+                if len(self.chunk_sets) > 1 or not self.repeat_last
+                else self.chunk_sets[0]
+            )
+        else:
+            chunks = []
+        return AgentResult(
+            success=True,
+            data=RetrievalResult(chunks=list(chunks), scores=[1.0] * len(chunks)),
+        )
+
+
+class _FakeReRankingAgent(ReRankingAgent):
+    """Passes results through untouched."""
+
+    def __init__(self) -> None:
+        from packages.core.registry import StrategyRegistry, ToolRegistry
+
+        super().__init__(StrategyRegistry(), ToolRegistry(), None)
+
+    async def rerank(self, retrieval_result, strategy="cross_encoder", context=None):
+        return retrieval_result
+
+
+def _build_agent(
+    llm: _StubLLMClient,
+    retrieval: _FakeRetrievalAgent,
+    config: DeepResearchRuntimeConfig | None = None,
+) -> DeepResearchAgent:
+    return DeepResearchAgent(
+        retrieval_agent=retrieval,
+        reranking_agent=_FakeReRankingAgent(),
+        llm_config=_LLM_CONFIG,
+        config=config or DeepResearchRuntimeConfig(),
+        llm_client=llm,
+    )
+
+
+def _payload(**overrides: Any) -> dict[str, Any]:
+    base = {
+        "query": Query(id="q-1", text="What is the change in revenue?"),
+        "seed_chunks": [],
+        "trigger_reason": "missing_information",
+        "response_style": "concise",
+        "retrieval_strategy": "hybrid",
+    }
+    base.update(overrides)
+    return base
+
+
+# ---------------------------------------------------------------------------
+# Configuration bounds
+# ---------------------------------------------------------------------------
+
+
+def test_max_depth_is_clamped_to_the_hard_cap():
+    """A misconfigured depth can never exceed the absolute ceiling."""
+    assert DeepResearchRuntimeConfig(max_depth=50).max_depth == HARD_DEPTH_CAP
+    assert DeepResearchRuntimeConfig(max_depth=0).max_depth == 1
+    assert DeepResearchRuntimeConfig(max_depth=3).max_depth == 3
+
+
+def test_overrides_are_applied_and_reclamped():
+    base = DeepResearchRuntimeConfig()
+    merged = base.merged_with({"max_depth": 99, "breadth": 2, "unknown": 5, "time_budget_s": None})
+    assert merged.max_depth == HARD_DEPTH_CAP
+    assert merged.breadth == 2
+    assert merged.time_budget_s == base.time_budget_s
+    # The original is untouched.
+    assert base.max_depth == 3
+
+
+def test_malformed_override_is_ignored_not_raised():
+    merged = DeepResearchRuntimeConfig().merged_with({"max_depth": "not-a-number"})
+    assert merged.max_depth == 3
+
+
+# ---------------------------------------------------------------------------
+# Loop termination
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_hop_budget_terminates_a_planner_that_never_stops():
+    """A planner stuck in "not sufficient" must still terminate and answer."""
+    llm = _StubLLMClient(
+        default_plan={
+            "sufficient": False,
+            "reasoning": "keep going",
+            "sub_questions": [
+                {"question": f"sub question {i}", "reason": "needed"} for i in range(5)
+            ],
+        },
+    )
+    # Every hop returns a fresh chunk so stagnation never fires.
+    retrieval = _FakeRetrievalAgent(
+        [[_chunk(f"c-{i}-{j}") for j in range(2)] for i in range(60)],
+        repeat_last=False,
+    )
+    config = DeepResearchRuntimeConfig(max_depth=10, max_total_hops=7, breadth=3)
+    agent = _build_agent(llm, retrieval, config)
+
+    result = await agent.execute(AgentInput(data=_payload()), ExecutionContext())
+
+    assert result.success
+    report = result.metadata["deep_research"]
+    assert report["hops_used"] <= 7
+    assert report["stopped_because"] == "hop_budget_exhausted"
+    # It still produced an answer rather than giving up.
+    assert isinstance(result.data, GenerationResult)
+    assert result.data.text == "derived answer"
+
+
+@pytest.mark.asyncio
+async def test_stops_when_hops_stop_adding_new_evidence():
+    """Hops that keep returning already-seen chunks end the run."""
+    repeated = [_chunk("c-1"), _chunk("c-2")]
+    llm = _StubLLMClient(
+        default_plan={
+            "sufficient": False,
+            "reasoning": "keep going",
+            "sub_questions": [{"question": "sub question", "reason": "needed"}],
+        },
+    )
+    retrieval = _FakeRetrievalAgent([repeated], repeat_last=True)
+    config = DeepResearchRuntimeConfig(max_depth=10, max_total_hops=20, stagnation_hops=2)
+    agent = _build_agent(llm, retrieval, config)
+
+    result = await agent.execute(
+        AgentInput(data=_payload(seed_chunks=repeated)), ExecutionContext()
+    )
+
+    report = result.metadata["deep_research"]
+    assert report["stopped_because"] == "no_new_evidence"
+    # Stopped after the stagnation threshold rather than running to max_depth.
+    assert report["depth_reached"] == config.stagnation_hops
+
+
+@pytest.mark.asyncio
+async def test_a_planner_that_only_repeats_itself_is_stopped():
+    """The repeated-question guard prevents re-retrieving the same sub-question."""
+    llm = _StubLLMClient(
+        plan_responses=[
+            {"sufficient": False, "sub_questions": [{"question": "same q", "reason": "r"}]},
+            {"sufficient": False, "sub_questions": [{"question": "same q", "reason": "r"}]},
+        ],
+    )
+    retrieval = _FakeRetrievalAgent([[_chunk("c-1")], [_chunk("c-2")]], repeat_last=False)
+    agent = _build_agent(llm, retrieval)
+
+    result = await agent.execute(AgentInput(data=_payload()), ExecutionContext())
+
+    report = result.metadata["deep_research"]
+    assert report["stopped_because"] == "planner_repeated_sub_questions"
+    # The repeat was never retrieved a second time.
+    assert retrieval.queries == ["same q"]
+
+
+@pytest.mark.asyncio
+async def test_stops_early_when_reflection_reports_sufficient():
+    llm = _StubLLMClient(
+        default_plan={
+            "sufficient": False,
+            "reasoning": "one lookup",
+            "sub_questions": [{"question": "what was revenue in 2024?", "reason": "input"}],
+        },
+        reflection={
+            "sufficient": True,
+            "known_facts": ["2024 revenue was 12.5"],
+            "remaining_gaps": [],
+        },
+    )
+    retrieval = _FakeRetrievalAgent([[_chunk("c-1")], [_chunk("c-2")]], repeat_last=False)
+    agent = _build_agent(llm, retrieval)
+
+    result = await agent.execute(AgentInput(data=_payload()), ExecutionContext())
+
+    report = result.metadata["deep_research"]
+    assert report["stopped_because"] == "evidence_sufficient"
+    assert report["depth_reached"] == 1
+    assert report["known_facts"] == ["2024 revenue was 12.5"]
+
+
+@pytest.mark.asyncio
+async def test_planner_reporting_sufficient_skips_retrieval_entirely():
+    llm = _StubLLMClient(plan_responses=[{"sufficient": True, "sub_questions": []}])
+    retrieval = _FakeRetrievalAgent([[_chunk("c-1")]])
+    agent = _build_agent(llm, retrieval)
+
+    result = await agent.execute(
+        AgentInput(data=_payload(seed_chunks=[_chunk("seed-1")])), ExecutionContext()
+    )
+
+    report = result.metadata["deep_research"]
+    assert report["stopped_because"] == "planner_reported_sufficient"
+    assert report["hops_used"] == 0
+    assert retrieval.queries == []
+
+
+# ---------------------------------------------------------------------------
+# Evidence and synthesis
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_payload_config_overrides_the_agents_default():
+    """Per-request budgets govern the run without touching the shared instance."""
+    llm = _StubLLMClient(
+        default_plan={
+            "sufficient": False,
+            "reasoning": "keep going",
+            "sub_questions": [{"question": "sub question", "reason": "needed"}],
+        },
+    )
+    retrieval = _FakeRetrievalAgent([[_chunk(f"c-{i}")] for i in range(30)], repeat_last=False)
+    agent = _build_agent(llm, retrieval, DeepResearchRuntimeConfig(max_depth=8))
+
+    tight = DeepResearchRuntimeConfig(max_depth=2, max_total_hops=20)
+    result = await agent.execute(AgentInput(data=_payload(config=tight)), ExecutionContext())
+
+    assert result.metadata["deep_research"]["depth_reached"] == 2
+    # The agent's own default is untouched for the next caller.
+    assert agent.config.max_depth == 8
+
+
+@pytest.mark.asyncio
+async def test_seed_chunks_are_reused_instead_of_re_retrieved():
+    llm = _StubLLMClient(plan_responses=[{"sufficient": True, "sub_questions": []}])
+    agent = _build_agent(llm, _FakeRetrievalAgent([]))
+
+    seed = [_chunk("seed-1"), _chunk("seed-2")]
+    result = await agent.execute(AgentInput(data=_payload(seed_chunks=seed)), ExecutionContext())
+
+    assert result.metadata["deep_research"]["evidence_chunks"] == 2
+
+
+@pytest.mark.asyncio
+async def test_evidence_pool_is_capped():
+    llm = _StubLLMClient(plan_responses=[{"sufficient": True, "sub_questions": []}])
+    config = DeepResearchRuntimeConfig(max_evidence_chunks=3)
+    agent = _build_agent(llm, _FakeRetrievalAgent([]), config)
+
+    seed = [_chunk(f"seed-{i}") for i in range(10)]
+    result = await agent.execute(AgentInput(data=_payload(seed_chunks=seed)), ExecutionContext())
+
+    assert result.metadata["deep_research"]["evidence_chunks"] == 3
+
+
+@pytest.mark.asyncio
+async def test_synthesis_result_matches_the_normal_generation_shape():
+    """Downstream response builders must need no special-casing."""
+    llm = _StubLLMClient(
+        plan_responses=[{"sufficient": True, "sub_questions": []}],
+        synthesis={
+            "answer": "Revenue grew by 3.5.",
+            "confidence": "high",
+            "missing_information": False,
+            "derivation": "12.5 - 9.0 = 3.5",
+            "source_chunks": ["c-1"],
+        },
+    )
+    agent = _build_agent(llm, _FakeRetrievalAgent([]))
+
+    result = await agent.execute(
+        AgentInput(data=_payload(seed_chunks=[_chunk("c-1")])), ExecutionContext()
+    )
+
+    generation = result.data
+    assert isinstance(generation, GenerationResult)
+    assert generation.text == "Revenue grew by 3.5."
+    meta = generation.metadata
+    assert meta["confidence"] == "high"
+    assert meta["missing_information"] is False
+    assert meta["derivation"] == "12.5 - 9.0 = 3.5"
+    assert meta["strategy"] == "deep_research"
+    assert isinstance(meta["citations"], list)
+    assert generation.citations == ["c-1"]
+
+
+@pytest.mark.asyncio
+async def test_no_evidence_produces_a_grounded_refusal():
+    llm = _StubLLMClient(plan_responses=[{"sufficient": True, "sub_questions": []}])
+    agent = _build_agent(llm, _FakeRetrievalAgent([]))
+
+    result = await agent.execute(AgentInput(data=_payload()), ExecutionContext())
+
+    assert result.success
+    assert result.data.metadata["missing_information"] is True
+    assert result.data.metadata["confidence"] == "low"
+    assert llm.synthesis_calls == 0
+
+
+# ---------------------------------------------------------------------------
+# Degradation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_planning_failure_falls_through_to_synthesis():
+    class _BrokenPlanner(_StubLLMClient):
+        async def complete(self, prompt, system_prompt=None, **kwargs):
+            if "planner" in (system_prompt or ""):
+                raise RuntimeError("llm unavailable")
+            return await super().complete(prompt, system_prompt=system_prompt, **kwargs)
+
+    llm = _BrokenPlanner()
+    agent = _build_agent(llm, _FakeRetrievalAgent([]))
+
+    result = await agent.execute(
+        AgentInput(data=_payload(seed_chunks=[_chunk("c-1")])), ExecutionContext()
+    )
+
+    assert result.success
+    assert result.metadata["deep_research"]["stopped_because"] == (
+        "planner_proposed_no_sub_questions"
+    )
+    assert result.data.text == "derived answer"
+
+
+@pytest.mark.asyncio
+async def test_a_failing_sub_question_does_not_abort_the_run():
+    class _FlakyRetrieval(_FakeRetrievalAgent):
+        async def execute(self, input_data, context):
+            self.queries.append(input_data.data.text)
+            if "boom" in input_data.data.text:
+                raise RuntimeError("retrieval exploded")
+            return AgentResult(
+                success=True, data=RetrievalResult(chunks=[_chunk("c-9")], scores=[1.0])
+            )
+
+    llm = _StubLLMClient(
+        plan_responses=[
+            {
+                "sufficient": False,
+                "sub_questions": [
+                    {"question": "boom question", "reason": "r"},
+                    {"question": "good question", "reason": "r"},
+                ],
+            },
+            {"sufficient": True, "sub_questions": []},
+        ],
+    )
+    agent = _build_agent(llm, _FlakyRetrieval([]))
+
+    result = await agent.execute(AgentInput(data=_payload()), ExecutionContext())
+
+    assert result.success
+    hops = result.metadata["deep_research"]["sub_questions"]
+    assert len(hops) == 2
+    assert hops[0]["error"] is not None
+    assert hops[1]["error"] is None
+
+
+@pytest.mark.asyncio
+async def test_rejects_a_payload_without_a_query():
+    agent = _build_agent(_StubLLMClient(), _FakeRetrievalAgent([]))
+    result = await agent._execute_internal(
+        AgentInput(data={"query": "a string"}), ExecutionContext(), None
+    )
+    assert not result.success
+    assert "Query" in (result.error or "")
+
+
+# ---------------------------------------------------------------------------
+# UI streaming
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_every_hop_is_streamed_to_the_step_listener():
+    events: list[dict[str, Any]] = []
+
+    async def listener(event: dict[str, Any]) -> None:
+        events.append(event)
+
+    llm = _StubLLMClient(
+        plan_responses=[
+            {
+                "sufficient": False,
+                "sub_questions": [
+                    {"question": "what was revenue in 2024?", "reason": "first input"},
+                    {"question": "what was revenue in 2023?", "reason": "second input"},
+                ],
+            },
+            {"sufficient": True, "sub_questions": []},
+        ],
+    )
+    retrieval = _FakeRetrievalAgent(
+        [[_chunk("c-1")], [_chunk("c-2")], [_chunk("c-3")]], repeat_last=False
+    )
+    agent = _build_agent(llm, retrieval)
+
+    context = ExecutionContext()
+    context.metadata["step_listener"] = listener
+    await agent.execute(AgentInput(data=_payload()), context)
+
+    starts = [e for e in events if e["type"] == "step_start"]
+    completes = [e for e in events if e["type"] == "step_complete"]
+
+    # Two hops plus the synthesis step, each with a start and a completion.
+    assert len(starts) == 3
+    assert len(completes) == 3
+    assert all(e["agent_name"] == "DeepResearchAgent" for e in events)
+
+    hop_starts = [e for e in starts if e.get("depth") == 1]
+    assert len(hop_starts) == 2
+    assert hop_starts[0]["label"] == "Hop 1 · what was revenue in 2024?"
+    assert hop_starts[0]["detail"] == "first input"
+    # Sibling hops must have distinct ids so the UI keeps them on separate rows.
+    assert len({e["step_id"] for e in hop_starts}) == 2
+
+    synthesis = [e for e in starts if e["step_id"] == "deep-synthesis"]
+    assert len(synthesis) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_broken_listener_never_breaks_the_run():
+    async def listener(event: dict[str, Any]) -> None:
+        raise RuntimeError("listener exploded")
+
+    llm = _StubLLMClient(plan_responses=[{"sufficient": True, "sub_questions": []}])
+    agent = _build_agent(llm, _FakeRetrievalAgent([]))
+
+    context = ExecutionContext()
+    context.metadata["step_listener"] = listener
+    result = await agent.execute(AgentInput(data=_payload(seed_chunks=[_chunk("c-1")])), context)
+
+    assert result.success
+
+
+@pytest.mark.asyncio
+async def test_sub_queries_inherit_corpus_scoping_from_the_original_query():
+    llm = _StubLLMClient(
+        plan_responses=[
+            {"sufficient": False, "sub_questions": [{"question": "sub q", "reason": "r"}]},
+            {"sufficient": True, "sub_questions": []},
+        ],
+    )
+
+    captured: list[Query] = []
+
+    class _CapturingRetrieval(_FakeRetrievalAgent):
+        async def execute(self, input_data, context):
+            captured.append(input_data.data)
+            return await super().execute(input_data, context)
+
+    retrieval = _CapturingRetrieval([[_chunk("c-1")], [_chunk("c-2")]], repeat_last=False)
+    agent = _build_agent(llm, retrieval)
+
+    original = Query(
+        id="q-1",
+        text="original",
+        metadata={"corpus_id": "corpus-7", "metadata_filters": {"document_id": "doc-9"}},
+    )
+    await agent.execute(AgentInput(data=_payload(query=original)), ExecutionContext())
+
+    assert captured
+    assert captured[0].metadata["corpus_id"] == "corpus-7"
+    assert captured[0].metadata["metadata_filters"] == {"document_id": "doc-9"}
+    assert captured[0].text == "sub q"
+    assert captured[0].id != original.id
