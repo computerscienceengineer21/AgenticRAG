@@ -23,16 +23,29 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import structlog
+
 from packages.core.context import ExecutionContext
 from packages.core.strategies.base import Strategy
-from packages.ingestion.utils.glyph_repair import repair_pdf_pages
+from packages.ingestion.utils.glyph_repair import (
+    repair_pdf_page_texts,
+    repair_pdf_pages,
+)
 from packages.ingestion.utils.locators import build_page_boundaries
+from packages.ingestion.utils.table_extract import extract_pdf_tables
+from packages.ingestion.utils.table_format import (
+    html_table_to_markdown,
+    table_to_markdown,
+    wrap_table_block,
+)
 from packages.ingestion.utils.html_extraction import extract_html_to_markdown
 from packages.ingestion.utils.text_preservation import (
     detect_encoding_and_read,
     preserve_parsed_text,
 )
 from packages.shared.types import Document
+
+logger = structlog.get_logger(__name__)
 
 
 def _as_path(input_data: Any) -> str:
@@ -70,11 +83,37 @@ def _to_document(
     )
 
 
+def _render_elements(elements: Any) -> Tuple[str, int]:
+    """Serialise unstructured elements, keeping table structure where offered.
+
+    ``str(element)`` on a Table collapses the grid into a run of cell text, which
+    detaches every value from its column heading. ``unstructured`` already carries
+    the structure on ``metadata.text_as_html``, so use it when present.
+
+    Returns ``(text, table_count)``.
+    """
+    parts: List[str] = []
+    table_count = 0
+    for el in elements:
+        html = getattr(getattr(el, "metadata", None), "text_as_html", None)
+        if html:
+            markdown = html_table_to_markdown(html)
+            if markdown:
+                parts.append(wrap_table_block(markdown))
+                table_count += 1
+                continue
+        text = str(el)
+        if text.strip():
+            parts.append(text)
+    return "\n\n".join(parts), table_count
+
+
 def _partition_unstructured(path: str, strategy: str = "auto", **extra: Any) -> str:
     from unstructured.partition.auto import partition
 
     elements = partition(filename=path, strategy=strategy, **extra)
-    return "\n\n".join(str(el) for el in elements if str(el).strip())
+    text, _table_count = _render_elements(elements)
+    return text
 
 
 def _partition_docx(path: str, **extra: Any) -> Tuple[str, Dict[str, Any]]:
@@ -82,8 +121,12 @@ def _partition_docx(path: str, **extra: Any) -> Tuple[str, Dict[str, Any]]:
     from unstructured.partition.docx import partition_docx
 
     elements = partition_docx(filename=path, **extra)
-    text = "\n\n".join(str(el) for el in elements if str(el).strip())
-    return text, {"library": "unstructured", "partition": "docx"}
+    text, table_count = _render_elements(elements)
+    meta: Dict[str, Any] = {"library": "unstructured", "partition": "docx"}
+    if table_count:
+        meta["table_count"] = table_count
+        meta["table_detector"] = "unstructured_text_as_html"
+    return text, meta
 
 
 def _unstructured_pdf_extras_missing(exc: BaseException) -> bool:
@@ -183,6 +226,57 @@ def _pdf_pages_and_boundaries(path: str) -> Tuple[str, List[Dict[str, int]], int
     except Exception:
         pass
     return _pypdf_pages_and_boundaries(path)
+
+
+def _pdf_text_with_tables(
+    path: str,
+) -> Tuple[List[str], int, Any, int, Optional[str]]:
+    """Extract a PDF as prose plus markdown tables, with no content duplicated.
+
+    Tables are detected first so their page regions can be excluded from the prose
+    stream. Without that exclusion every table would be indexed twice: once as a
+    proper markdown grid and once as the flattened cell soup that made table
+    answers wrong to begin with — and retrieval would be free to serve the bad
+    copy.
+
+    Structure comes from geometry detection; every character comes from PyMuPDF,
+    so cell text keeps the same symbol fidelity as the prose.
+
+    Returns ``(pages_text, num_pages, repair_stats, table_count, detector)``.
+    """
+    tables: List[Any] = []
+    detector: Optional[str] = None
+    try:
+        tables, table_stats = extract_pdf_tables(path)
+        detector = table_stats.detector_used
+    except Exception as exc:
+        # A detection failure must never cost us the prose.
+        logger.warning("table_extraction_failed", path=path, error=str(exc))
+        tables = []
+
+    exclude: Dict[int, List[Tuple[float, float, float, float]]] = {}
+    for table in tables:
+        if table.bbox is not None:
+            exclude.setdefault(table.page_number - 1, []).append(table.bbox)
+
+    pages_text, num_pages, repair_stats = repair_pdf_page_texts(
+        path, exclude_rects=exclude or None
+    )
+
+    pages = list(pages_text)
+    emitted = 0
+    for table in tables:
+        block = wrap_table_block(table_to_markdown(table.rows, caption=table.caption))
+        if not block:
+            continue
+        index = table.page_number - 1
+        if 0 <= index < len(pages):
+            pages[index] = (
+                f"{pages[index]}\n\n{block}" if pages[index].strip() else block
+            )
+            emitted += 1
+
+    return pages, num_pages, repair_stats, emitted, detector
 
 
 def _pdfplumber_tables_and_text(path: str) -> Tuple[str, str, List[Dict[str, int]]]:
@@ -338,8 +432,20 @@ class PyMuPDFParser(ParserStrategy):
         path = _as_path(input_data)
 
         def _load() -> List[Document]:
+            table_count = 0
+            table_detector: Optional[str] = None
             try:
-                text, page_boundaries, num_pages, stats = repair_pdf_pages(path)
+                (
+                    pages_text,
+                    num_pages,
+                    stats,
+                    table_count,
+                    table_detector,
+                ) = _pdf_text_with_tables(path)
+                # Boundaries are computed after the tables are spliced in, so a
+                # table chunk cites its own page rather than the end of the document.
+                text, page_boundaries = build_page_boundaries(pages_text)
+                text = text.strip()
                 library = "pymupdf"
             except Exception:
                 text, page_boundaries, num_pages = _pypdf_pages_and_boundaries(path)
@@ -353,11 +459,16 @@ class PyMuPDFParser(ParserStrategy):
             if stats is not None and stats.applied:
                 extra_metadata["glyph_repair_chars"] = stats.chars_remapped
                 extra_metadata["glyph_repair_fonts"] = stats.fonts_repaired
+            if table_count:
+                extra_metadata["table_count"] = table_count
+                extra_metadata["table_detector"] = table_detector
             return [
                 _to_document(
                     source=path,
                     text=text,
                     parser_strategy=self.name,
+                    output_format="text_and_tables" if table_count else "text",
+                    chunking_hint="tables" if table_count else "general",
                     extra_metadata=extra_metadata,
                 )
             ]
@@ -782,15 +893,28 @@ class PandasParser(ParserStrategy):
                     ]
             else:
                 df = pd.read_csv(path)
-            csv = df.to_csv(index=False)
+            # Markdown rather than raw CSV: it is what the chunker splits on and
+            # what survives verbatim into the LLM context block, so a spreadsheet
+            # reads the same as a table lifted out of a PDF.
+            rows = [[str(c) for c in df.columns]]
+            rows.extend([["" if v is None else str(v) for v in row] for row in df.itertuples(index=False)])
+            text = wrap_table_block(
+                table_to_markdown(rows, caption=Path(path).stem)
+            ) or df.to_csv(index=False)
             return [
                 _to_document(
                     source=path,
-                    text=csv,
+                    text=text,
                     parser_strategy=self.name,
-                    output_format="dataframe",
+                    output_format="text_and_tables",
                     chunking_hint="tables",
-                    extra_metadata={"library": "pandas"},
+                    extra_metadata={
+                        "library": "pandas",
+                        "table_count": 1,
+                        "table_detector": "pandas",
+                        "table_rows": int(df.shape[0]),
+                        "table_columns": [str(c) for c in df.columns],
+                    },
                 )
             ]
 

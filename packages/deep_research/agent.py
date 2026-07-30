@@ -554,7 +554,10 @@ class DeepResearchAgent(BaseAgent):
             )
             assert isinstance(synthesis, DeepSynthesis)
             result = self._build_generation_result(synthesis, evidence)
-            report.derivation = synthesis.derivation
+            # The derivation quotes its inputs, so it echoes chunk ids just as the
+            # answer does. Without the same finalisation the working is rendered as
+            # raw UUIDs, which no reader can check against the source.
+            report.derivation = self._finalize_derivation(synthesis.derivation, evidence)
         except Exception as exc:
             error = str(exc)
             self.logger.error("deep_research_synthesis_failed", error=error)
@@ -584,6 +587,21 @@ class DeepResearchAgent(BaseAgent):
     # Helpers
     # ------------------------------------------------------------------
 
+    def _finalize_derivation(
+        self,
+        derivation: str | None,
+        evidence: list[Chunk],
+    ) -> str | None:
+        """Rewrite chunk ids in the derivation into checkable source locators.
+
+        The derivation is shown to the user as the working behind a derived value, so
+        it is held to the same standard as the answer: every reference names a
+        document and a page or line rather than an opaque id.
+        """
+        if not derivation:
+            return derivation
+        return self._fmt._finalize_answer_text(derivation, chunks=evidence)
+
     def _build_generation_result(
         self,
         synthesis: DeepSynthesis,
@@ -592,6 +610,7 @@ class DeepResearchAgent(BaseAgent):
         """Shape the deep answer exactly like the normal generation path."""
         source_chunk_ids = self._fmt._resolve_source_chunk_ids(synthesis.source_chunks, evidence)
         answer_text = self._fmt._finalize_answer_text(synthesis.answer, chunks=evidence)
+        derivation = self._finalize_derivation(synthesis.derivation, evidence)
         return GenerationResult(
             text=answer_text,
             citations=source_chunk_ids,
@@ -603,7 +622,7 @@ class DeepResearchAgent(BaseAgent):
                 "num_chunks": len(evidence),
                 "confidence": synthesis.confidence,
                 "missing_information": synthesis.missing_information,
-                "derivation": synthesis.derivation,
+                "derivation": derivation,
                 "citations": self._fmt._build_citations(evidence, source_chunk_ids),
             },
         )

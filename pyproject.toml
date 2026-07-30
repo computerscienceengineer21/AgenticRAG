@@ -33,6 +33,12 @@ dependencies = [
     "tiktoken>=0.5.2",
     "numpy>=1.26.3",
     "pandas>=2.2.0",
+    # In-process SQL over table artifacts. Chosen over generated pandas/Python
+    # because a declarative query can be validated before execution — see
+    # packages/table_query/sql_guard.py.
+    "duckdb>=1.1.0",
+    # Spreadsheet reading for pandas_parser (.xlsx); pandas needs this engine.
+    "openpyxl>=3.1.0",
     "redis>=5.0.1",
     "celery>=5.3.6",
     "httpx>=0.26.0",

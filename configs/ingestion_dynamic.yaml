@@ -1,29 +1,53 @@
 defaults:
   parsers: ["unstructured", "tika_parser"]
-  chunkers: ["fixed", "hierarchical"]
+  chunkers: ["composite", "fixed", "hierarchical"]
   fallback_chain: ["unstructured_hi_res", "pytesseract", "tika_parser"]
 
 extensions:
   pdf:
     parsers: ["pymupdf", "unstructured_fast", "pdfplumber", "unstructured_hi_res"]
-    chunkers: ["fixed", "hierarchical", "semantic"]
+    chunkers: ["composite", "table_aware", "fixed", "hierarchical", "semantic"]
     table_mode: "adaptive"
     multimodal_mode: "layout_aware"
   docx:
     parsers: ["unstructured", "tika_parser"]
-    chunkers: ["hierarchical", "fixed"]
+    chunkers: ["composite", "table_aware", "hierarchical", "fixed"]
   md:
     parsers: ["marker_txt", "text_parser"]
-    chunkers: ["fixed", "semantic"]
+    chunkers: ["composite", "structure_aware", "fixed", "semantic"]
   markdown:
     parsers: ["marker_txt", "text_parser"]
-    chunkers: ["fixed", "semantic"]
+    chunkers: ["composite", "structure_aware", "fixed", "semantic"]
+  # Spreadsheets are grids end to end, so pandas_parser reads them directly.
+  # Without these entries they fell to `defaults.parsers`, which never reaches
+  # pandas_parser and needs openpyxl for xlsx anyway.
+  csv:
+    parsers: ["pandas_parser", "text_parser"]
+    chunkers: ["composite", "table_aware", "fixed"]
+    table_mode: "high_precision"
+  xlsx:
+    parsers: ["pandas_parser", "tika_parser"]
+    chunkers: ["composite", "table_aware", "fixed"]
+    table_mode: "high_precision"
+  xls:
+    parsers: ["pandas_parser", "tika_parser"]
+    chunkers: ["composite", "table_aware", "fixed"]
+    table_mode: "high_precision"
+  txt:
+    parsers: ["text_parser", "tika_parser"]
+    chunkers: ["composite", "fixed", "semantic"]
+  json:
+    parsers: ["json_parser", "text_parser"]
+    chunkers: ["fixed", "composite"]
+  xml:
+    parsers: ["json_parser", "tika_parser"]
+    chunkers: ["fixed", "composite"]
   html:
     parsers: ["html_parser", "unstructured", "tika_parser"]
-    chunkers: ["html_aware", "structure_aware", "late_chunking"]
+    chunkers: ["html_aware", "composite", "structure_aware", "late_chunking"]
   htm:
     parsers: ["html_parser", "unstructured", "tika_parser"]
-    chunkers: ["html_aware", "structure_aware", "late_chunking"]
+    chunkers: ["html_aware", "composite", "structure_aware", "late_chunking"]
 
 categories:
   academic_paper:
@@ -34,8 +58,8 @@ categories:
     parsers: ["unstructured_hi_res", "unstructured"]
     chunkers: ["hierarchical", "fixed"]
   financial_report:
-    parsers: ["pdfplumber", "pymupdf", "unstructured_hi_res", "unstructured"]
-    chunkers: ["structure_aware", "hierarchical", "fixed"]
+    parsers: ["pymupdf", "pdfplumber", "unstructured_hi_res", "unstructured"]
+    chunkers: ["composite", "table_aware", "structure_aware", "hierarchical", "fixed"]
     table_mode: "high_precision"
   technical_documentation:
     parsers: ["unstructured", "marker_txt"]
@@ -44,8 +68,23 @@ categories:
     parsers: ["marker_txt", "text_parser"]
     chunkers: ["fixed", "semantic"]
   structured_tables:
-    parsers: ["pdfplumber", "unstructured"]
-    chunkers: ["structure_aware", "fixed"]
+    parsers: ["pymupdf", "pdfplumber", "unstructured"]
+    chunkers: ["composite", "table_aware", "structure_aware", "fixed"]
+  # Emitted by the classifier but previously absent, so these fell through to
+  # `defaults`. narrative_text is the default classification for any document that
+  # matches no keyword rule, i.e. the most common case of all.
+  narrative_text:
+    # No `parsers`: category rules outrank extension rules, so listing parsers here
+    # would send a .txt file to the PDF parser. Shape decides the chunker; the file
+    # extension decides the parser.
+    chunkers: ["composite", "semantic", "fixed"]
+  faq:
+    chunkers: ["composite", "structure_aware", "fixed"]
+  manuals:
+    chunkers: ["composite", "hierarchical", "structure_aware"]
+  forms:
+    parsers: ["pymupdf", "unstructured_hi_res"]
+    chunkers: ["composite", "table_aware", "fixed"]
   scanned_document:
     parsers: ["pytesseract", "unstructured_hi_res", "sarvam_vision"]
     chunkers: ["fixed", "hierarchical"]

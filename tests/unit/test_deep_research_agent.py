@@ -581,3 +581,57 @@ async def test_sub_queries_inherit_corpus_scoping_from_the_original_query():
     assert captured[0].metadata["metadata_filters"] == {"document_id": "doc-9"}
     assert captured[0].text == "sub q"
     assert captured[0].id != original.id
+
+
+# ---------------------------------------------------------------------------
+# Derivation citations
+# ---------------------------------------------------------------------------
+
+
+def test_derivation_chunk_ids_are_rewritten_as_source_locators():
+    """The derivation is shown to the user, so it is held to the answer's standard.
+
+    It was previously passed through raw, so the working rendered as a row of
+    opaque UUIDs that no reader could check against the source.
+    """
+    from packages.deep_research.agent import DeepResearchAgent
+    from packages.retrieval.query_transform.schemas import LLMProviderConfig
+    from packages.shared.types import Chunk
+
+    agent = DeepResearchAgent.__new__(DeepResearchAgent)
+    agent._llm_config = LLMProviderConfig(provider="ollama", model="test")
+    from packages.generation.strategies.generation import StructuredGeneration
+
+    agent._fmt = StructuredGeneration(config={"model": "test"})
+
+    evidence = [
+        Chunk(
+            id="86b322f9-2e16-4395-bfd8-0bab3097ab46",
+            content="CSR Committee membership.",
+            document_id="doc-1",
+            chunk_index=0,
+            metadata={
+                "filename": "icici-bank-ar-2025-boards-report.pdf",
+                "page_start": 13,
+                "page_end": 13,
+            },
+        )
+    ]
+
+    derivation = (
+        "Pradeep Kumar Sinha: Chairperson of CSR Committee "
+        "[86b322f9-2e16-4395-bfd8-0bab3097ab46]. Total = 1."
+    )
+    rewritten = agent._finalize_derivation(derivation, evidence)
+
+    assert "86b322f9" not in rewritten
+    assert "icici-bank-ar-2025-boards-report.pdf p. 13" in rewritten
+
+
+def test_an_absent_derivation_stays_absent():
+    from packages.deep_research.agent import DeepResearchAgent
+    from packages.generation.strategies.generation import StructuredGeneration
+
+    agent = DeepResearchAgent.__new__(DeepResearchAgent)
+    agent._fmt = StructuredGeneration(config={"model": "test"})
+    assert agent._finalize_derivation(None, []) is None

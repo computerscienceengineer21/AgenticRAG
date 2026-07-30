@@ -39,6 +39,7 @@ from packages.retrieval.query_transform.decision_tree_executor import (
     QueryTransformDecisionTreeExecutor,
 )
 from packages.retrieval.reranking_decision_tree import RerankingDecisionTreeExecutor
+from packages.shared.config import get_settings
 from packages.shared.types import AgentInput, AgentResult, Document, Query
 
 logger = structlog.get_logger(__name__)
@@ -51,6 +52,57 @@ llm = Ollama(
     base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
     temperature=0.0,
 )
+
+# Classifier confidence above which its category is treated as settled. Below it the
+# document is ambiguous and worth an LLM opinion.
+_CONCLUSIVE_CONFIDENCE = 0.75
+
+# Structure thresholds. Deliberately low: the cost of routing a plain document through
+# the composite chunker is nil (it degrades to the prose handler), while the cost of
+# missing a table is a shredded grid.
+_TABLE_SIGNAL = 0.05
+_CODE_SIGNAL = 0.05
+_HEADING_SIGNAL = 0.01
+
+# Semantic prose splitting embeds the whole document at ingest, so it is gated on size
+# as well as on the text looking like dense unstructured prose.
+_SEMANTIC_MAX_BYTES = 2_000_000
+
+
+def _chunker_from_signals(features, cls, chunker_chain):
+    """Choose a chunker from measured document signals.
+
+    Returns ``(chunker, reason)``, or ``(None, reason)`` when the signals are not
+    conclusive and a judgement call is warranted.
+    """
+    if "composite" in chunker_chain:
+        structure = []
+        if features.table_density > _TABLE_SIGNAL:
+            structure.append("tables")
+        if features.code_block_density > _CODE_SIGNAL:
+            structure.append("code")
+        if features.heading_density > _HEADING_SIGNAL:
+            structure.append("headings")
+        if structure:
+            return "composite", "structure:" + "+".join(structure)
+
+    if cls.confidence >= _CONCLUSIVE_CONFIDENCE and chunker_chain:
+        return chunker_chain[0], f"category:{cls.category}"
+
+    return None, "ambiguous"
+
+
+def _prose_handler_from_signals(features) -> str:
+    """Pick the prose splitter: semantic for dense unstructured text, else sentences."""
+    if (
+        features.heading_density < _HEADING_SIGNAL
+        and features.table_density < _TABLE_SIGNAL
+        and features.file_size_bytes <= _SEMANTIC_MAX_BYTES
+        and features.char_density_hint >= 40
+    ):
+        return "semantic"
+    return "sentence"
+
 
 QUERY_SIGNAL_PROMPT = """
 You are a query analysis component for an agentic RAG system.
@@ -473,6 +525,20 @@ class PlannerAgent(BaseAgent):
             )
             current_step = rerank_step
 
+        # Step 3b: Optional table query. Added unconditionally because the plan is
+        # built before retrieval runs, so there is no way to know yet whether a
+        # queryable table is relevant. The agent self-disables when none of the
+        # retrieved chunks describes one, which costs a single no-op call on a
+        # prose question and avoids a second planning pass.
+        if get_settings().table.query_enabled:
+            table_step = plan.add_step(
+                agent_name="TableQueryAgent",
+                input_data={"query": query.text},
+                dependencies=[current_step.step_id],
+                parameters={},
+            )
+            current_step = table_step
+
         # Step 4: Generation
         plan.add_step(
             agent_name="GenerationAgent",
@@ -653,13 +719,22 @@ class PlannerAgent(BaseAgent):
             selected_parser = "pymupdf"
             if "pymupdf" not in parser_chain:
                 parser_chain = ["pymupdf"] + parser_chain
-        if cls.category == "financial_report" and "structure_aware" in chunker_chain:
-            selected_chunker = "structure_aware"
+        # Decide the chunker from measured signals where they are conclusive. A
+        # document with detectable tables, code or headings does not need an
+        # opinion, and skipping the call keeps ingestion reproducible.
+        signal_chunker, chunker_reason = _chunker_from_signals(
+            features, cls, chunker_chain
+        )
+        if signal_chunker:
+            selected_chunker = signal_chunker
 
         # Optional hybrid evaluation loop:
         # LLM performs final document classification using heuristic signals,
         # and can also propose parser/chunker; planner validates against candidates.
-        if evaluation_mode == "hybrid":
+        # The LLM is consulted only when the signals did not decide. Running it on
+        # every document costs a per-document round trip and makes the same file
+        # chunk differently between runs.
+        if evaluation_mode == "hybrid" and signal_chunker is None:
             try:
                 llm_tool = self.tool_registry.get_tool("llm_select_ingestion_strategies")
                 llm_decision = llm_tool.run(
@@ -700,11 +775,26 @@ class PlannerAgent(BaseAgent):
         # Broken-font repair is deterministic and must not be overridden by the LLM.
         if signals.get("has_broken_fonts"):
             selected_parser = "pymupdf"
+        # Same rule for the chunker: a measured signal beats a suggestion. Without
+        # this the LLM could replace a structure-driven choice with a plain splitter
+        # and quietly shred the tables it was chosen to protect.
+        if signal_chunker and selected_chunker != signal_chunker:
+            self.logger.info(
+                "chunker_llm_proposal_overridden_by_signals",
+                proposed=selected_chunker,
+                selected=signal_chunker,
+                reason=chunker_reason,
+            )
+            selected_chunker = signal_chunker
 
         self.logger.info(
             "ingestion_execution_plan_created",
             source_path=str(source_path),
             evaluation_mode=evaluation_mode,
+            # Why this chunker, and whether an LLM was involved at all — so a past
+            # ingestion decision can be explained without re-running it.
+            chunker_reason=chunker_reason,
+            chunker_decided_by="signals" if signal_chunker else "llm_or_default",
             document_category=cls.category,
             classification_confidence=cls.confidence,
             parser_chain=parser_chain,
@@ -755,12 +845,25 @@ class PlannerAgent(BaseAgent):
             parameters={"strategy": selected_parser},
         )
 
-        # Step 2: Chunking
+        # Step 2: Chunking.
+        # No chunk_size is forced here: hardcoding one overrode the tuned defaults of
+        # late_chunking, structure_aware and html_aware (1024) with 512, and was
+        # ignored outright by semantic and hierarchical. Each strategy keeps its own
+        # default unless a caller overrides it.
+        chunk_parameters: Dict[str, Any] = {
+            "strategy": selected_chunker,
+            "prose_handler": _prose_handler_from_signals(features),
+        }
+        # Remaining candidates, so a failing strategy can fall back instead of
+        # taking the whole ingestion down with it.
+        chunk_parameters["fallback_chunkers"] = [
+            c for c in chunker_chain if c != selected_chunker
+        ]
         chunk_step = plan.add_step(
             agent_name="ChunkingAgent",
             input_data={},
             dependencies=[parse_step.step_id],
-            parameters={"strategy": selected_chunker, "chunk_size": 512},
+            parameters=chunk_parameters,
         )
         
         # Step 3: Persist chunk text to Elasticsearch (BM25; config from .env only)

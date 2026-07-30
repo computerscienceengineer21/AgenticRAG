@@ -1,7 +1,7 @@
 """Chunking strategy implementations using LlamaIndex."""
 
 from abc import abstractmethod
-from typing import Dict, List, Any
+from typing import Any, Dict, List, Optional
 import os
 import structlog
 
@@ -27,9 +27,50 @@ from packages.ingestion.utils.locators import (
     slim_metadata_for_llama,
     slim_metadata_for_storage,
 )
+from packages.ingestion.utils.segments import (
+    KIND_CODE,
+    KIND_TABLE,
+    Segment,
+    TableSegment,
+    segment_inventory,
+    split_segments,
+    split_table_segments,
+)
+from packages.ingestion.utils.table_format import split_markdown_table
 from packages.shared.types import Chunk, Document
 
 logger = structlog.get_logger(__name__)
+
+
+def _default_table_max_chars() -> int:
+    """Chunk budget for tables, from settings.
+
+    Separate from the prose budget because the planner pins that at 512 chars,
+    which splits all but the smallest grids.
+    """
+    try:
+        from packages.shared.config import get_settings
+
+        return int(get_settings().table.chunk_max_chars)
+    except Exception:  # settings must never break chunking
+        return 4000
+
+
+def _shift_node_offsets(node: TextNode, offset: int) -> None:
+    """Re-base a node's char offsets onto the original document.
+
+    Splitters only see the segment handed to them, so their offsets are relative.
+    Left unshifted, page and line locators resolve against the wrong position and
+    every citation from a table-bearing document points somewhere else.
+    """
+    if offset <= 0:
+        return
+    start = getattr(node, "start_char_idx", None)
+    end = getattr(node, "end_char_idx", None)
+    if start is not None:
+        node.start_char_idx = start + offset
+    if end is not None:
+        node.end_char_idx = end + offset
 
 
 def _to_llama_document(doc: Document) -> LlamaDocument:
@@ -618,3 +659,439 @@ class HtmlAwareChunking(ChunkingStrategy):
 
         logger.info("html_aware_chunking_completed", num_chunks=len(chunks))
         return chunks
+
+
+class TableAwareChunking(ChunkingStrategy):
+    """Chunking that refuses to cut a table in half.
+
+    Every other strategy here splits on prose boundaries — sentences, paragraphs,
+    headings — none of which exist inside a grid. A table split by character count
+    loses its header row partway through, and the orphaned fragment is a block of
+    numbers with nothing naming the columns. That fragment is still retrievable and
+    still cited, which is how a table produces a confidently wrong answer.
+
+    So tables are cut out of the text first and treated as indivisible. Only when a
+    table exceeds the budget on its own is it split, and then by row, with the
+    caption and header repeated on every part.
+
+    Suitable for:
+    - Documents mixing prose and tables (financial reports, policy and fee schedules)
+    - Spreadsheets
+    """
+
+    def __init__(self, config: Dict[str, Any]) -> None:
+        """Initialize table-aware chunking."""
+        super().__init__(name="table_aware", config=config)
+        self.chunk_size: int = int(config.get("chunk_size", 512))
+        self.overlap: int = int(config.get("overlap", 50))
+        # Tables get their own, larger budget: the prose size is tuned for
+        # sentences and would split all but the smallest grids.
+        self.table_max_chars: int = int(
+            config.get("table_max_chars", _default_table_max_chars())
+        )
+        self.splitter = SentenceSplitter(
+            chunk_size=self.chunk_size,
+            chunk_overlap=self.overlap,
+            paragraph_separator="\n\n",
+            secondary_chunking_regex="[^,.;。？！]+[,.;。？！]?",
+        )
+        logger.info(
+            "table_aware_chunking_initialized",
+            chunk_size=self.chunk_size,
+            table_max_chars=self.table_max_chars,
+        )
+
+    async def execute(
+        self,
+        input_data: List[Document],
+        context: ExecutionContext,
+    ) -> List[Chunk]:
+        """Chunk documents, keeping every table whole where possible."""
+        chunks: List[Chunk] = []
+        tables_seen = 0
+
+        for doc in input_data:
+            chunk_index = 0
+            for segment in split_table_segments(doc.content or ""):
+                if segment.is_table:
+                    tables_seen += 1
+                    for chunk in self._chunk_table(doc, segment, chunk_index):
+                        chunks.append(chunk)
+                        chunk_index += 1
+                else:
+                    for chunk in self._chunk_prose(doc, segment, chunk_index):
+                        chunks.append(chunk)
+                        chunk_index += 1
+
+        logger.info(
+            "table_aware_chunking_completed",
+            num_chunks=len(chunks),
+            tables=tables_seen,
+        )
+        return chunks
+
+    def _chunk_prose(
+        self, doc: Document, segment: "TableSegment", start_index: int
+    ) -> List[Chunk]:
+        if not segment.text.strip():
+            return []
+        nodes = self.splitter.get_nodes_from_documents(
+            [LlamaDocument(text=segment.text, metadata={}, id_=doc.id)]
+        )
+        out: List[Chunk] = []
+        for offset, node in enumerate(nodes):
+            # Re-base offsets onto the original document so page/line locators
+            # still resolve — the splitter only saw this segment.
+            _shift_node_offsets(node, segment.start)
+            out.append(
+                _make_chunk(
+                    doc,
+                    node,
+                    start_index + offset,
+                    {
+                        "chunk_type": "prose",
+                        "chunk_strategy": self.name,
+                        "content_type": "text",
+                    },
+                )
+            )
+        return out
+
+    def _chunk_table(
+        self, doc: Document, segment: "TableSegment", start_index: int
+    ) -> List[Chunk]:
+        return chunk_table_segment(
+            doc,
+            segment,
+            start_index,
+            strategy_name=self.name,
+            table_max_chars=self.table_max_chars,
+        )
+
+
+def chunk_table_segment(
+    doc: Document,
+    segment: "Segment",
+    start_index: int,
+    *,
+    strategy_name: str,
+    table_max_chars: int,
+) -> List[Chunk]:
+    """Chunk one table segment: atomic when it fits, row-split with a repeated
+    header when it does not, plus a queryable artifact when it is large.
+
+    Shared by every strategy that handles tables so they cannot drift apart.
+    """
+    parts = split_markdown_table(segment.text, table_max_chars)
+    table_id = f"{doc.id}-t{start_index}"
+    out: List[Chunk] = []
+    schema_chunk = _maybe_queryable(
+        doc, segment, table_id, start_index, strategy_name=strategy_name
+    )
+    for offset, part in enumerate(parts):
+        node = TextNode(text=part.text)
+        # A split table's parts no longer map to contiguous source ranges, so
+        # anchor every part at the table's start rather than inventing offsets.
+        node.start_char_idx = segment.start
+        node.end_char_idx = min(segment.end, segment.start + len(part.text))
+        metadata: Dict[str, Any] = {
+            "chunk_type": "table",
+            "chunk_strategy": strategy_name,
+            "content_type": "table",
+            "segment_kind": KIND_TABLE,
+            "table_id": table_id,
+            "table_columns": part.columns,
+        }
+        if part.caption:
+            metadata["table_caption"] = part.caption
+        if len(parts) > 1:
+            metadata["table_part"] = f"{offset + 1}/{len(parts)}"
+        out.append(_make_chunk(doc, node, start_index + offset, metadata))
+    if schema_chunk is not None:
+        out.append(schema_chunk)
+    return out
+
+def _maybe_queryable(
+    doc: Document,
+    segment: "Segment",
+    table_id: str,
+    start_index: int,
+    *,
+    strategy_name: str,
+) -> Optional[Chunk]:
+        """Store a large table as a queryable artifact and describe it for retrieval.
+
+        Only worthwhile above a cell threshold: a small table is answerable straight
+        from its markdown chunk, and a SQL round-trip would be slower and no more
+        accurate. Above it, the rows go to Parquet and what gets embedded is a
+        description of the schema — a grid of numbers has almost no lexical signal
+        to match a question against, whereas "interest rates by tenure, columns
+        tenure/rate" has plenty.
+
+        Returns the schema chunk, or None when the table is small or storage failed.
+        """
+        try:
+            from packages.shared.config import get_settings
+
+            table_settings = get_settings().table
+            if not table_settings.query_enabled:
+                return None
+            min_cells = int(table_settings.query_min_cells)
+        except Exception:
+            return None
+
+        try:
+            from packages.table_query.artifacts import (
+                parse_markdown_grid,
+                schema_description,
+                write_artifact,
+            )
+            from packages.table_query.catalog import SCHEMA_CONTENT_TYPE
+
+            caption, header, rows = parse_markdown_grid(segment.text)
+            if not header or not rows:
+                return None
+            if len(header) * (len(rows) + 1) < min_cells:
+                return None
+
+            page = None
+            node = TextNode(text=segment.text)
+            node.start_char_idx = segment.start
+            node.end_char_idx = segment.end
+            probe = _make_chunk(doc, node, start_index, {})
+            page = probe.metadata.get("page_start")
+
+            artifact = write_artifact(
+                document_id=doc.id,
+                table_id=table_id,
+                header=header,
+                rows=rows,
+                caption=caption,
+                page=page,
+            )
+            if artifact is None:
+                return None
+
+            schema_node = TextNode(text=schema_description(artifact))
+            schema_node.start_char_idx = segment.start
+            schema_node.end_char_idx = segment.end
+            return _make_chunk(
+                doc,
+                schema_node,
+                start_index,
+                {
+                    "chunk_type": "table_schema",
+                    "chunk_strategy": strategy_name,
+                    "content_type": SCHEMA_CONTENT_TYPE,
+                    "table_id": table_id,
+                    "table_columns": artifact.columns,
+                    "table_artifact_path": artifact.path,
+                    **({"table_caption": caption} if caption else {}),
+                },
+            )
+        except Exception as exc:
+            logger.warning(
+                "table_artifact_step_failed", table_id=table_id, error=str(exc)
+            )
+            return None
+
+
+class CompositeChunking(ChunkingStrategy):
+    """Route each region of a document to the handler that suits it.
+
+    Every other strategy here applies one policy to a whole file, which is a
+    compromise whenever the file is not homogeneous: a bank report is fifty tables
+    interleaved with forty pages of prose, and sentence splitting shreds the tables
+    while table-safe splitting flattens the prose. The routing decision belongs at the
+    segment level, not the document level.
+
+    Segments are detected most-confident-first (parser-emitted table markers, then
+    fenced code, then headings, then prose) and each kind gets its own handler:
+
+    - table   — atomic; row-split with the header repeated when oversized
+    - code    — atomic; split on blank lines only when it exceeds the budget
+    - section — heading kept with its body, split within by sentence
+    - prose   — sentence, or semantic when the text is dense and unstructured
+
+    Suitable for:
+    - Mixed documents (reports, manuals, runbooks) — the common case
+    - Any document, since a homogeneous one degrades to a single prose handler
+    """
+
+    def __init__(self, config: Dict[str, Any]) -> None:
+        """Initialize composite chunking."""
+        super().__init__(name="composite", config=config)
+        self.chunk_size: int = int(config.get("chunk_size", 512))
+        self.overlap: int = int(config.get("overlap", 50))
+        self.table_max_chars: int = int(
+            config.get("table_max_chars", _default_table_max_chars())
+        )
+        self.code_max_chars: int = int(config.get("code_max_chars", self.table_max_chars))
+        # "sentence" | "semantic". Chosen by the planner from measured signals; the
+        # strategy honours it but never fails because of it (see _prose_nodes).
+        self.prose_handler: str = str(config.get("prose_handler", "sentence")).lower()
+
+        self.splitter = SentenceSplitter(
+            chunk_size=self.chunk_size,
+            chunk_overlap=self.overlap,
+            paragraph_separator="\n\n",
+            secondary_chunking_regex="[^,.;。？！]+[,.;。？！]?",
+        )
+        self._semantic_splitter = None
+
+        logger.info(
+            "composite_chunking_initialized",
+            chunk_size=self.chunk_size,
+            table_max_chars=self.table_max_chars,
+            prose_handler=self.prose_handler,
+        )
+
+    async def execute(
+        self,
+        input_data: List[Document],
+        context: ExecutionContext,
+    ) -> List[Chunk]:
+        """Chunk documents by routing each segment to its handler."""
+        chunks: List[Chunk] = []
+
+        for doc in input_data:
+            segments = split_segments(doc.content or "")
+            inventory = segment_inventory(segments)
+            logger.info(
+                "composite_chunking_segmented",
+                document_id=doc.id,
+                counts=inventory["counts"],
+                shares=inventory["shares"],
+            )
+
+            index = 0
+            for segment in segments:
+                produced = self._chunk_segment(doc, segment, index)
+                chunks.extend(produced)
+                index += len(produced)
+
+        logger.info("composite_chunking_completed", num_chunks=len(chunks))
+        return chunks
+
+    def _chunk_segment(
+        self, doc: Document, segment: Segment, start_index: int
+    ) -> List[Chunk]:
+        if segment.kind == KIND_TABLE:
+            return self._chunk_table(doc, segment, start_index)
+        if segment.kind == KIND_CODE:
+            return self._chunk_atomic(doc, segment, start_index, content_type="code")
+        return self._chunk_text(doc, segment, start_index)
+
+    def _chunk_atomic(
+        self,
+        doc: Document,
+        segment: Segment,
+        start_index: int,
+        *,
+        content_type: str,
+    ) -> List[Chunk]:
+        """Keep a segment whole, splitting on blank lines only if it is oversized.
+
+        A code block split mid-statement is unreadable and unrunnable, so the split
+        point is always a blank line — never a sentence or character boundary.
+        """
+        text = segment.text
+        if len(text) <= self.code_max_chars:
+            parts = [text]
+        else:
+            parts = []
+            current: List[str] = []
+            size = 0
+            for block in text.split("\n\n"):
+                if current and size + len(block) > self.code_max_chars:
+                    parts.append("\n\n".join(current))
+                    current, size = [], 0
+                current.append(block)
+                size += len(block) + 2
+            if current:
+                parts.append("\n\n".join(current))
+
+        out: List[Chunk] = []
+        for offset, part in enumerate(parts):
+            node = TextNode(text=part)
+            node.start_char_idx = segment.start
+            node.end_char_idx = min(segment.end, segment.start + len(part))
+            metadata: Dict[str, Any] = {
+                "chunk_type": content_type,
+                "chunk_strategy": self.name,
+                "content_type": content_type,
+                "segment_kind": segment.kind,
+            }
+            if len(parts) > 1:
+                metadata["segment_part"] = f"{offset + 1}/{len(parts)}"
+            out.append(_make_chunk(doc, node, start_index + offset, metadata))
+        return out
+
+    def _prose_nodes(self, text: str, doc_id: str) -> List[TextNode]:
+        """Split prose, preferring the configured handler but never failing on it.
+
+        Semantic splitting embeds the text at ingest, so it depends on the embedding
+        service being up. That is not a good enough reason to fail an ingestion, so a
+        failure degrades to sentence splitting.
+        """
+        llama_doc = LlamaDocument(text=text, metadata={}, id_=doc_id)
+        if self.prose_handler == "semantic":
+            try:
+                if self._semantic_splitter is None:
+                    self._semantic_splitter = SemanticSplitterNodeParser(
+                        buffer_size=1,
+                        embed_model=OllamaEmbedding(
+                            model_name=os.getenv(
+                                "OLLAMA_EMBEDDING_MODEL", "nomic-embed-text:latest"
+                            ),
+                            base_url=os.getenv(
+                                "OLLAMA_BASE_URL", "http://localhost:11434"
+                            ),
+                        ),
+                        breakpoint_percentile_threshold=95,
+                    )
+                return self._semantic_splitter.get_nodes_from_documents([llama_doc])
+            except Exception as exc:
+                logger.warning(
+                    "semantic_prose_handler_unavailable_using_sentences", error=str(exc)
+                )
+        return self.splitter.get_nodes_from_documents([llama_doc])
+
+    def _chunk_text(
+        self, doc: Document, segment: Segment, start_index: int
+    ) -> List[Chunk]:
+        """Chunk prose or a headed section."""
+        if not segment.text.strip():
+            return []
+
+        nodes = self._prose_nodes(segment.text, doc.id)
+        out: List[Chunk] = []
+        for offset, node in enumerate(nodes):
+            # Handlers only see their segment, so offsets are relative until shifted.
+            _shift_node_offsets(node, segment.start)
+            out.append(
+                _make_chunk(
+                    doc,
+                    node,
+                    start_index + offset,
+                    {
+                        "chunk_type": segment.kind,
+                        "chunk_strategy": self.name,
+                        "content_type": "text",
+                        "segment_kind": segment.kind,
+                    },
+                )
+            )
+        return out
+
+    def _chunk_table(
+        self, doc: Document, segment: Segment, start_index: int
+    ) -> List[Chunk]:
+        """Reuse the shared table path, which already keeps grids intact."""
+        return chunk_table_segment(
+            doc,
+            segment,
+            start_index,
+            strategy_name=self.name,
+            table_max_chars=self.table_max_chars,
+        )

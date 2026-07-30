@@ -22,6 +22,7 @@ import structlog
 import yaml
 
 from packages.ingestion.utils.locators import build_page_boundaries
+from packages.ingestion.utils.span_join import join_spans
 
 logger = structlog.get_logger(__name__)
 
@@ -139,42 +140,34 @@ def repair_pdf_pages(
     path: str,
     *,
     rules: Optional[List[BrokenFontRule]] = None,
+    subscript_heuristic: Optional[bool] = None,
 ) -> Tuple[str, List[Dict[str, int]], int, RepairStats]:
     """Extract PDF text with PyMuPDF, repairing glyphs from known broken fonts.
 
     Returns ``(full_text, page_boundaries, num_pages, stats)``. Text is rebuilt from
     the structured ``dict`` output so the embedded font of each span is known and the
     remap stays scoped to broken-font characters only.
+
+    Args:
+        path: PDF path.
+        rules: Broken-font remap rules; loaded from config when omitted.
+        subscript_heuristic: Infer subscripts from size and baseline. Defaults to
+            the ``TABLE_SUBSCRIPT_HEURISTIC_ENABLED`` setting. Superscripts are
+            always honoured — PyMuPDF flags those, so no guessing is involved.
     """
     import fitz
 
-    active_rules = rules if rules is not None else load_rules()
-    stats = RepairStats()
+    if subscript_heuristic is None:
+        try:
+            from packages.shared.config import get_settings
 
-    doc = fitz.open(path)
-    try:
-        pages_text: List[str] = []
-        for page in doc:
-            data = page.get_text("dict")
-            line_strings: List[str] = []
-            for block in data.get("blocks", []):
-                if block.get("type", 0) != 0:
-                    continue
-                for line in block.get("lines", []):
-                    span_parts: List[str] = []
-                    for span in line.get("spans", []):
-                        span_text = span.get("text", "")
-                        font_name = span.get("font", "")
-                        remap = match_broken_font(font_name, active_rules)
-                        if remap:
-                            span_text, remapped = _repair_span_text(span_text, remap)
-                            stats.record(font_name, remapped)
-                        span_parts.append(span_text)
-                    line_strings.append("".join(span_parts))
-            pages_text.append("\n".join(line_strings))
-        num_pages = doc.page_count
-    finally:
-        doc.close()
+            subscript_heuristic = get_settings().table.subscript_heuristic_enabled
+        except Exception:  # settings must never break extraction
+            subscript_heuristic = True
+
+    pages_text, num_pages, stats = repair_pdf_page_texts(
+        path, rules=rules, subscript_heuristic=subscript_heuristic
+    )
 
     full_text, page_boundaries = build_page_boundaries(pages_text)
     if stats.applied:
@@ -185,6 +178,99 @@ def repair_pdf_pages(
             fonts_repaired=stats.fonts_repaired,
         )
     return full_text.strip(), page_boundaries, num_pages, stats
+
+
+def _line_is_inside(line: Dict[str, Any], rects: List[Tuple[float, float, float, float]]) -> bool:
+    """Whether a line's midpoint falls within any of the given rectangles."""
+    bbox = line.get("bbox")
+    if not (isinstance(bbox, (tuple, list)) and len(bbox) >= 4):
+        return False
+    cx = (float(bbox[0]) + float(bbox[2])) / 2.0
+    cy = (float(bbox[1]) + float(bbox[3])) / 2.0
+    for x0, y0, x1, y1 in rects:
+        if x0 <= cx <= x1 and y0 <= cy <= y1:
+            return True
+    return False
+
+
+def repair_pdf_page_texts(
+    path: str,
+    *,
+    rules: Optional[List[BrokenFontRule]] = None,
+    subscript_heuristic: Optional[bool] = None,
+    exclude_rects: Optional[Dict[int, List[Tuple[float, float, float, float]]]] = None,
+) -> Tuple[List[str], int, RepairStats]:
+    """Same extraction as :func:`repair_pdf_pages`, but per page.
+
+    Exposed separately so a caller can interleave other per-page content — table
+    markdown, for one — *before* page boundaries are computed. Appending content
+    after the fact would place it outside every boundary, and its chunks would
+    then cite the last page of the document instead of their own.
+
+    Args:
+        path: PDF path.
+        rules: Broken-font remap rules; loaded from config when omitted.
+        subscript_heuristic: See :func:`repair_pdf_pages`.
+        exclude_rects: Page index (0-based) to rectangles whose text should be
+            skipped. Used to drop a table's region from the prose stream once the
+            table is being emitted as markdown, so the same cells are not indexed
+            twice — once structured and once as the flattened text that produced
+            wrong answers in the first place.
+
+    Returns:
+        ``(pages_text, num_pages, stats)``.
+    """
+    import fitz
+
+    if subscript_heuristic is None:
+        try:
+            from packages.shared.config import get_settings
+
+            subscript_heuristic = get_settings().table.subscript_heuristic_enabled
+        except Exception:  # settings must never break extraction
+            subscript_heuristic = True
+
+    active_rules = rules if rules is not None else load_rules()
+    stats = RepairStats()
+
+    doc = fitz.open(path)
+    try:
+        pages_text: List[str] = []
+        for page_index, page in enumerate(doc):
+            skip_rects = (exclude_rects or {}).get(page_index) or []
+            data = page.get_text("dict")
+            line_strings: List[str] = []
+            for block in data.get("blocks", []):
+                if block.get("type", 0) != 0:
+                    continue
+                for line in block.get("lines", []):
+                    if skip_rects and _line_is_inside(line, skip_rects):
+                        continue
+                    spans = list(line.get("spans", []))
+                    span_parts: List[str] = []
+                    for span in spans:
+                        span_text = span.get("text", "")
+                        font_name = span.get("font", "")
+                        remap = match_broken_font(font_name, active_rules)
+                        if remap:
+                            span_text, remapped = _repair_span_text(span_text, remap)
+                            stats.record(font_name, remapped)
+                        span_parts.append(span_text)
+                    # Joined via span metadata rather than plain concatenation so a
+                    # raised exponent stays an exponent: "10" + "20" is 10²⁰, not 1020.
+                    line_strings.append(
+                        join_spans(
+                            spans,
+                            texts=span_parts,
+                            subscript_heuristic=subscript_heuristic,
+                        )
+                    )
+            pages_text.append("\n".join(line_strings))
+        num_pages = doc.page_count
+    finally:
+        doc.close()
+
+    return pages_text, num_pages, stats
 
 
 def detect_broken_fonts(path: str, *, rules: Optional[List[BrokenFontRule]] = None) -> List[str]:

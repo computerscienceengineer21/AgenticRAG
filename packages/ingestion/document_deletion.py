@@ -31,6 +31,28 @@ class DocumentDeletionError(Exception):
     """Raised when deletion fails against all configured backends."""
 
 
+def _delete_table_artifacts(document_id: str) -> bool:
+    """Remove the document's queryable table artifacts from disk.
+
+    Returns True when a directory was removed.
+    """
+    import shutil
+
+    from packages.table_query.artifacts import artifact_dir
+
+    target = artifact_dir() / document_id
+    # Refuse to touch anything outside the configured artifact root.
+    root = artifact_dir().resolve()
+    resolved = target.resolve()
+    if not str(resolved).startswith(str(root)) or resolved == root:
+        return False
+    if not resolved.is_dir():
+        return False
+    shutil.rmtree(resolved)
+    logger.info("table_artifacts_deleted", document_id=document_id, path=str(resolved))
+    return True
+
+
 def delete_document(document_id: str) -> DocumentDeletionResult:
     """
     Remove all chunks for ``document_id`` from Qdrant and Elasticsearch.
@@ -67,6 +89,16 @@ def delete_document(document_id: str) -> DocumentDeletionResult:
             "elasticsearch_document_delete_failed",
             document_id=normalized_id,
             error=elasticsearch_error,
+        )
+
+    # Table artifacts live on disk outside both stores, so deleting the chunks
+    # would otherwise leave a queryable Parquet file for a document that no longer
+    # exists. Best-effort: a stale file must not fail the deletion.
+    try:
+        _delete_table_artifacts(normalized_id)
+    except Exception as exc:
+        logger.warning(
+            "table_artifacts_delete_failed", document_id=normalized_id, error=str(exc)
         )
 
     if qdrant_error and elasticsearch_error:

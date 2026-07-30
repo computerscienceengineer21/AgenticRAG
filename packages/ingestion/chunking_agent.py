@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
+import structlog
 from opentelemetry import trace
 from packages.core.agents.base import BaseAgent
 from packages.core.agents.capability import AgentCapability
@@ -16,6 +17,8 @@ from packages.core.registry import StrategyRegistry, ToolRegistry
 from packages.observability.attributes import SpanAttributes
 from packages.observability.decorators import trace_agent, trace_ingestion
 from packages.shared.types import AgentInput, AgentResult, Chunk, Document
+
+logger = structlog.get_logger(__name__)
 
 
 def _chunks_for_indexing(chunks: List[Chunk]) -> List[Chunk]:
@@ -103,19 +106,47 @@ class ChunkingAgent(BaseAgent):
             self._set_span_attr(SpanAttributes.PLAN_STEP_NAME, str(input_data.metadata.get("step_id", "")))
             self._set_span_attr(SpanAttributes.PLAN_STEP_AGENT, str(input_data.metadata.get("step_agent", "")))
 
-        try:
-            strategy_class = self.strategy_registry.get_strategy("chunking", strategy_name)
-            strategy = strategy_class(config=input_data.parameters)
-            chunks: List[Chunk] = await strategy.execute(documents, context)
-            chunks = _chunks_for_indexing(chunks)
-        except KeyError:
+        # Try the selected strategy, then the remaining candidates. A chunker can
+        # fail for reasons that have nothing to do with the document — semantic
+        # chunking needs the embedding service — and losing an entire ingestion to
+        # that is worse than chunking it a slightly different way.
+        fallbacks = [
+            name
+            for name in (input_data.parameters.get("fallback_chunkers") or [])
+            if isinstance(name, str) and name != strategy_name
+        ]
+        attempts = [strategy_name, *fallbacks]
+        errors: List[str] = []
+        chunks: Optional[List[Chunk]] = None
+        used_strategy = strategy_name
+
+        for candidate in attempts:
+            try:
+                strategy_class = self.strategy_registry.get_strategy("chunking", candidate)
+                strategy = strategy_class(config=input_data.parameters)
+                produced: List[Chunk] = await strategy.execute(documents, context)
+                chunks = _chunks_for_indexing(produced)
+                used_strategy = candidate
+                if candidate != strategy_name:
+                    logger.warning(
+                        "chunking_strategy_fell_back",
+                        requested=strategy_name,
+                        used=candidate,
+                        errors=errors,
+                    )
+                break
+            except KeyError:
+                errors.append(f"{candidate}: not found")
+            except Exception as exc:  # strategy-specific execution errors
+                errors.append(f"{candidate}: {exc}")
+
+        if chunks is None:
             return AgentResult(
                 success=False,
                 data=None,
-                error=f"Chunking strategy '{strategy_name}' not found",
+                error=f"All chunking strategies failed ({'; '.join(errors)})",
             )
-        except Exception as e:  # pragma: no cover - strategy-specific execution errors
-            return AgentResult(success=False, data=None, error=str(e))
+        strategy_name = used_strategy
 
         for chunk in chunks:
             chunk.metadata.setdefault("chunker_executor", "ChunkingAgent")

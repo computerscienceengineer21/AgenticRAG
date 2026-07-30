@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
 
+from packages.ingestion.utils.table_format import table_to_markdown, wrap_table_block
 from packages.ingestion.utils.text_preservation import detect_encoding_and_read, preserve_parsed_text
 
 _REMOVAL_TAGS = frozenset(
@@ -191,6 +192,36 @@ def _normalize_inline_text(text: str) -> str:
     return text.strip()
 
 
+def _render_html_table(tag: Any) -> Optional[str]:
+    """Render a ``<table>`` as a markdown grid, or None if it is not a data grid.
+
+    Nested tables and single-cell tables are usually page layout rather than data,
+    and rendering those as grids would invent structure. Only a table with at least
+    two rows and two columns is treated as data.
+    """
+    if tag.find("table") is not None:  # outer element of a nested layout
+        return None
+
+    rows: List[List[str]] = []
+    for tr in tag.find_all("tr"):
+        cells = tr.find_all(["th", "td"])
+        if not cells:
+            continue
+        rows.append([_normalize_inline_text(c.get_text(" ", strip=True)) for c in cells])
+
+    if len(rows) < 2 or max((len(r) for r in rows), default=0) < 2:
+        return None
+
+    caption_el = tag.find("caption")
+    caption = (
+        _normalize_inline_text(caption_el.get_text(" ", strip=True))
+        if caption_el is not None
+        else None
+    )
+    markdown = table_to_markdown(rows, caption=caption)
+    return wrap_table_block(markdown) if markdown else None
+
+
 def _element_to_markdown(
     tag: Any,
     *,
@@ -226,6 +257,24 @@ def _element_to_markdown(
             lines.append("")
         return
 
+    if name == "table":
+        # Must be handled before the container pass-through below: recursing into
+        # a table sends each <tr> to the generic branch, which emits the whole row
+        # as space-joined text and detaches every value from its column heading.
+        markdown = _render_html_table(tag)
+        if markdown:
+            lines.append(markdown)
+            lines.append("")
+            return
+        # Not a real data grid (a layout table, or a single cell) — fall through
+        # and treat it as an ordinary container.
+        for child in list(tag.children):
+            if getattr(child, "name", None):
+                _element_to_markdown(
+                    child, heading_path=heading_path, lines=lines, base_url=base_url
+                )
+        return
+
     if name in {"p", "li", "td", "th", "dd", "dt", "blockquote", "figcaption"}:
         text = _normalize_inline_text(tag.get_text(" ", strip=True))
         if text:
@@ -234,7 +283,22 @@ def _element_to_markdown(
             lines.append("")
         return
 
-    if name in {"ul", "ol", "table", "section", "article", "div", "span", "main", "body"}:
+    # `details`/`summary` are accordion wrappers. Without them here, the catch-all
+    # below flattens the whole subtree with get_text() and never recurses — which
+    # is how tables inside collapsible FAQ sections lost their structure.
+    if name in {
+        "ul",
+        "ol",
+        "section",
+        "article",
+        "div",
+        "span",
+        "main",
+        "body",
+        "details",
+        "summary",
+        "figure",
+    }:
         for child in list(tag.children):
             if getattr(child, "name", None):
                 _element_to_markdown(child, heading_path=heading_path, lines=lines, base_url=base_url)

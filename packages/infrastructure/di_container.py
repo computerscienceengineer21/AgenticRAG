@@ -46,6 +46,7 @@ from packages.orchestration.planner import PlannerAgent
 from packages.orchestration.runtime_state import InMemoryStateStore, RuntimeStateStore
 from packages.orchestration.trace_manager import InMemoryTraceManager, TraceManager
 from packages.deep_research.agent import DeepResearchAgent
+from packages.table_query.agent import TableQueryAgent
 from packages.deep_research.config import DeepResearchRuntimeConfig
 from packages.retrieval.query_transform.agent import QueryTransformAgent
 from packages.retrieval.query_transform.factory import QueryTransformAgentFactory
@@ -442,6 +443,7 @@ class OrchestrationModule(Module):
         generation_agent: GenerationAgent,
         evaluation_agent: EvaluationAgent,
         deep_research_agent: DeepResearchAgent,
+        table_query_agent: TableQueryAgent,
     ) -> GlobalOrchestrator:
         """Provide global orchestrator."""
         orchestrator = GlobalOrchestrator(
@@ -463,6 +465,7 @@ class OrchestrationModule(Module):
         orchestrator.register_agent("GenerationAgent", generation_agent)
         orchestrator.register_agent("EvaluationAgent", evaluation_agent)
         orchestrator.register_agent("DeepResearchAgent", deep_research_agent)
+        orchestrator.register_agent("TableQueryAgent", table_query_agent)
 
         logger.info("global_orchestrator_initialized")
         return orchestrator
@@ -533,6 +536,24 @@ class AgentModule(Module):
     ) -> RetrievalAgent:
         """Provide retrieval agent."""
         return RetrievalAgent(strategy_registry, tool_registry, metrics_collector)
+
+    @provider
+    def provide_table_query_agent(
+        self,
+        qt_config: QueryTransformConfig,
+        tool_registry: ToolRegistry,
+        metrics_collector: MetricsCollector,
+    ) -> TableQueryAgent:
+        """Provide the table query agent.
+
+        Shares the query-transform LLM provider config so switching providers
+        stays a single knob.
+        """
+        return TableQueryAgent(
+            llm_config=qt_config.llm,
+            tool_registry=tool_registry,
+            metrics_collector=metrics_collector,
+        )
 
     @provider
     def provide_deep_research_agent(

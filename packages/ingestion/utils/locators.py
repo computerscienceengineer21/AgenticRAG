@@ -40,6 +40,21 @@ INDEX_STORAGE_METADATA_KEYS = frozenset(
         "canonical_url",
         "source_url",
         "links",
+        # Table identity. This whitelist is the effective storage schema, so a
+        # field absent here is dropped before indexing however carefully it was
+        # attached upstream — which is what silently swallowed the pre-existing
+        # `likely_table` flag.
+        "content_type",
+        "table_id",
+        "table_caption",
+        "table_columns",
+        "table_part",
+        "table_artifact_path",
+        "table_sql",
+        # Which kind of region a chunk came from, so a retrieved chunk can be traced
+        # back to the handler that produced it.
+        "segment_kind",
+        "segment_part",
     }
 )
 

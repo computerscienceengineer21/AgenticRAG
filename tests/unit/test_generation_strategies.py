@@ -468,3 +468,67 @@ def test_chunk_id_substitution_preserves_markdown_links():
 
     assert "[chunk-1](https://example.com/chunk-1)" in cleaned
     assert cleaned.endswith("per [annual-report.pdf].")
+
+
+# ---------------------------------------------------------------------------
+# Source locators in place of chunk ids
+# ---------------------------------------------------------------------------
+
+
+def _chunk_with(**metadata):
+    from packages.shared.types import Chunk
+
+    return Chunk(
+        id="chunk-1",
+        content="Some evidence text.",
+        document_id="doc-1",
+        chunk_index=0,
+        metadata=metadata,
+    )
+
+
+def test_a_pdf_chunk_cites_its_page():
+    strategy = StandardGeneration(config={"model": "test-model"})
+    label = strategy._chunk_locator_label(
+        _chunk_with(filename="annual-report.pdf", page_start=13, page_end=13)
+    )
+    assert label == "annual-report.pdf p. 13"
+
+
+def test_a_page_range_is_rendered_as_a_range():
+    strategy = StandardGeneration(config={"model": "test-model"})
+    label = strategy._chunk_locator_label(
+        _chunk_with(filename="annual-report.pdf", page_start=14, page_end=15)
+    )
+    assert label == "annual-report.pdf p. 14-15"
+
+
+def test_a_word_document_cites_lines_because_it_has_no_pages():
+    strategy = StandardGeneration(config={"model": "test-model"})
+    label = strategy._chunk_locator_label(
+        _chunk_with(filename="faqs.docx", line_start=120, line_end=134)
+    )
+    assert label == "faqs.docx l. 120-134"
+
+
+def test_an_unpaginated_source_falls_back_to_lines():
+    strategy = StandardGeneration(config={"model": "test-model"})
+    label = strategy._chunk_locator_label(
+        _chunk_with(filename="cards.html", line_start=42, line_end=42)
+    )
+    assert label == "cards.html l. 42"
+
+
+def test_a_chunk_without_locators_degrades_to_the_document_name():
+    """No locator survived ingestion; the citation must not get worse than before."""
+    strategy = StandardGeneration(config={"model": "test-model"})
+    assert strategy._chunk_locator_label(_chunk_with(filename="unknown.pdf")) == "unknown.pdf"
+
+
+def test_chunk_ids_in_answer_text_become_page_citations():
+    strategy = StandardGeneration(config={"model": "test-model"})
+    cleaned = strategy._finalize_answer_text(
+        "Profit rose [chunk-1].",
+        chunks=[_chunk_with(filename="annual-report.pdf", page_start=13, page_end=13)],
+    )
+    assert cleaned == "Profit rose [annual-report.pdf p. 13]."

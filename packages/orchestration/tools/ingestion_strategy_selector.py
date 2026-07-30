@@ -14,6 +14,47 @@ import structlog
 
 logger = structlog.get_logger(__name__)
 
+# What each chunker actually does, so the model chooses on behaviour rather than on
+# what the name sounds like. Keep in sync with
+# packages/ingestion/strategies/chunking.py.
+STRATEGY_DESCRIPTIONS = {
+    "composite": (
+        "Splits the document into typed regions (tables, code blocks, headed "
+        "sections, prose) and chunks each on its own terms: tables stay whole with "
+        "their header row, code blocks are never cut mid-statement, sections keep "
+        "their heading. Best default for any document that mixes content types."
+    ),
+    "table_aware": (
+        "Keeps tables intact and repeats the header row when one must be split; "
+        "prose is sentence-split. Use for table-dominated documents."
+    ),
+    "html_aware": (
+        "Splits on HTML/markdown heading sections, preserving heading paths and "
+        "links. Use for web pages."
+    ),
+    "structure_aware": (
+        "Splits on markdown headings only. Falls back to sentence splitting when the "
+        "document has no heading structure."
+    ),
+    "hierarchical": (
+        "Builds parent/child chunks at multiple sizes for multi-level retrieval; "
+        "only the leaves are indexed. Use for long documents with deep structure."
+    ),
+    "semantic": (
+        "Splits where the topic shifts, using embeddings. Highest quality for dense "
+        "unstructured prose, but embeds the whole document at ingest, so it is slow "
+        "and depends on the embedding service."
+    ),
+    "late_chunking": (
+        "Sentence splitting at a larger size on section breaks. Use for long flowing "
+        "prose where wider context matters more than precision."
+    ),
+    "fixed": (
+        "Plain sentence splitting at a fixed size. The safe default when no "
+        "structure is detectable."
+    ),
+}
+
 
 class LLMSelectIngestionStrategiesTool:
     name = "llm_select_ingestion_strategies"
@@ -75,6 +116,13 @@ class LLMSelectIngestionStrategiesTool:
             "signals": signals,
             "parser_candidates": parser_candidates,
             "chunker_candidates": chunker_candidates,
+            # Without these the model was choosing between bare names like
+            # "late_chunking" with nothing to tell it what any of them do.
+            "chunker_descriptions": {
+                name: STRATEGY_DESCRIPTIONS[name]
+                for name in chunker_candidates
+                if name in STRATEGY_DESCRIPTIONS
+            },
             "constraints": {
                 "parser_strategy_must_be_one_of": parser_candidates,
                 "chunking_strategy_must_be_one_of": chunker_candidates,

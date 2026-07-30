@@ -918,6 +918,17 @@ class GlobalOrchestrator:
                 created_at=base_query.created_at,
             )
 
+        if step.agent_name == "TableQueryAgent":
+            upstream_result = dependency_results[-1]
+            base_input["context"] = (
+                upstream_result.chunks
+                if hasattr(upstream_result, "chunks")
+                else upstream_result
+            )
+            if workflow_context.query and not base_input.get("query"):
+                base_input["query"] = workflow_context.query.text
+            return base_input
+
         if step.agent_name == "GenerationAgent":
             upstream_result = dependency_results[-1]
             if hasattr(upstream_result, "chunks"):

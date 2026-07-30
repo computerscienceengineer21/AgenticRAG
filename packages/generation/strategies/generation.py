@@ -215,6 +215,48 @@ class GenerationStrategy(Strategy[dict[str, Any], GenerationResult]):
                     return name
         return str(chunk.document_id or "").strip() or "the source document"
 
+    @staticmethod
+    def _as_int(value: Any) -> Optional[int]:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    @classmethod
+    def _chunk_locator_label(cls, chunk: Chunk) -> str:
+        """Render a chunk as a citation a reader can actually check.
+
+        A chunk id identifies a passage to the system and tells the reader nothing.
+        Every chunk already carries locator metadata — page range for paginated
+        formats, line range for Word documents, which have no pages — and that is
+        what lets someone open the source and verify the claim.
+
+        Degrades to the document name alone when no locator survived ingestion, so
+        the reference is never worse than it was.
+        """
+        name = cls._document_display_name(chunk)
+        meta = chunk.metadata or {}
+        filename = meta.get("filename") or meta.get("source")
+        source = meta.get("source")
+
+        if is_word_document(
+            str(filename) if filename else None,
+            str(source) if source else None,
+        ):
+            start, end, unit = meta.get("line_start"), meta.get("line_end"), "l."
+        else:
+            start, end, unit = meta.get("page_start"), meta.get("page_end"), "p."
+            if start is None:
+                # Unpaginated source (HTML, plain text): lines are the best locator.
+                start, end, unit = meta.get("line_start"), meta.get("line_end"), "l."
+
+        start_i, end_i = cls._as_int(start), cls._as_int(end)
+        if start_i is None:
+            return name
+        if end_i is not None and end_i != start_i:
+            return f"{name} {unit} {start_i}-{end_i}"
+        return f"{name} {unit} {start_i}"
+
     @classmethod
     def _substitute_chunk_ids(cls, segment: str, names: Dict[str, str]) -> str:
         """Rewrite chunk-id references in a link-free segment of answer text."""
@@ -250,17 +292,18 @@ class GenerationStrategy(Strategy[dict[str, Any], GenerationResult]):
         text: str,
         chunks: Optional[List[Chunk]],
     ) -> str:
-        """Swap chunk ids the model echoed into the answer for document names.
+        """Swap chunk ids the model echoed into the answer for source locators.
 
         The context block labels each passage with its chunk id, so the model
-        can reference one in prose. Readers need the document name instead, and
-        rewriting here keeps the prompts — and therefore accuracy — untouched.
+        can reference one in prose. Readers need a citation they can open and
+        check — document name plus page or line — and rewriting here keeps the
+        prompts, and therefore accuracy, untouched.
         """
         if not text or not _BARE_CHUNK_ID_RE.search(text):
             return text
 
         names = {
-            chunk.id.lower(): self._document_display_name(chunk)
+            chunk.id.lower(): self._chunk_locator_label(chunk)
             for chunk in (chunks or [])
             if chunk.id
         }

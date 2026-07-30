@@ -100,6 +100,34 @@ class DeepResearchSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="DEEP_RAG_")
 
 
+class TableSettings(BaseSettings):
+    """Table extraction, chunking and query configuration.
+
+    Covers the three stages a table passes through: recovering its structure at
+    parse time, keeping it intact through chunking, and — for tables too large to
+    answer from context — querying it with SQL.
+    """
+
+    # Extraction. Superscripts are read from PyMuPDF's span flag and always
+    # honoured; subscripts have no flag and are inferred from size plus baseline,
+    # so they are opt-out in case a corpus trips the heuristic.
+    subscript_heuristic_enabled: bool = Field(default=True)
+    pdfplumber_geometry_fallback: bool = Field(default=True)
+
+    # Chunking. Tables are exempt from the prose chunk size so a small table is
+    # never split; above this they split by row with the header repeated.
+    chunk_max_chars: int = Field(default=4000)
+
+    # Query engine.
+    query_enabled: bool = Field(default=True)
+    query_min_cells: int = Field(default=200)
+    artifact_dir: str = Field(default="./data/tables")
+    sql_row_limit: int = Field(default=200)
+    sql_timeout_s: float = Field(default=10.0)
+
+    model_config = SettingsConfigDict(env_prefix="TABLE_")
+
+
 class PluginSettings(BaseSettings):
     """Plugin system configuration."""
 
@@ -168,6 +196,7 @@ class Settings(BaseSettings):
     llm: LLMSettings = Field(default_factory=LLMSettings)
     observability: ObservabilitySettings = Field(default_factory=ObservabilitySettings)
     deep_research: DeepResearchSettings = Field(default_factory=DeepResearchSettings)
+    table: TableSettings = Field(default_factory=TableSettings)
     plugin: PluginSettings = Field(default_factory=PluginSettings)
     api: APISettings = Field(default_factory=APISettings)
 

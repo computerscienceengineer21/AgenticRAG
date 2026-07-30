@@ -88,3 +88,6 @@ graphify-out/
 
 # Cursor rules
 *.mdc
+
+# Table artifacts written at ingest (queryable Parquet per document)
+data/tables/
