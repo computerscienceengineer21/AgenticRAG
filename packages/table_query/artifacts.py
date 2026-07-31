@@ -54,6 +54,11 @@ class TableArtifact:
     caption: Optional[str] = None
     page: Optional[int] = None
     sample_rows: List[List[str]] = field(default_factory=list)
+    # Source-header names judged worth embedding, and those judged identifiers or
+    # bookkeeping. Both remain queryable; only the embedded text differs.
+    informative_columns: List[str] = field(default_factory=list)
+    noise_columns: List[str] = field(default_factory=list)
+    primary_key_column: Optional[str] = None
 
 
 def parse_markdown_grid(text: str) -> Tuple[Optional[str], List[str], List[List[str]]]:
@@ -116,6 +121,54 @@ def _to_number(value: str) -> Optional[float]:
         return float(text)
     except ValueError:
         return None
+
+
+# Columns that carry no meaning a person would search for. They stay in the Parquet
+# and in the SQL prompt — only the embedded description omits them, because on a wide
+# table they crowd out the words that decide whether the table is retrieved at all.
+_NOISE_NAME_RE = re.compile(
+    r"(^|_)(id|uuid|guid|hash|checksum|version|rev|etag|token|seq|sequence)$"
+    r"|^(id|uuid|guid|hash|checksum)(_|$)"
+    r"|(created|updated|modified|inserted|deleted)_?(at|on|time|ts)$"
+    r"|_?timestamp$",
+    re.IGNORECASE,
+)
+
+
+def is_noise_column(name: str, values: Sequence[str]) -> bool:
+    """Whether a column is an identifier or bookkeeping field rather than content.
+
+    Judged conservatively: dropping a column a user might ask about is worse than
+    keeping a noisy one, so shape-based detection requires values to be *both*
+    near-unique and opaque (no spaces, not short codes people quote).
+    """
+    if _NOISE_NAME_RE.search(name or ""):
+        return True
+
+    present = [v for v in values if (v or "").strip()]
+    if len(present) < 8:
+        return False
+    unique_ratio = len(set(present)) / len(present)
+    if unique_ratio < 0.98:
+        return False
+    # Opaque means long, spaceless and mostly hex/alphanumeric — a UUID or digest,
+    # not "BR0042", which a user would plausibly quote.
+    opaque = sum(1 for v in present if len(v) >= 16 and " " not in v)
+    return opaque / len(present) > 0.9
+
+
+def classify_columns(
+    header: Sequence[str], rows: Sequence[Sequence[str]]
+) -> Tuple[List[str], List[str]]:
+    """Split source columns into ``(informative, noise)``, preserving order."""
+    informative: List[str] = []
+    noise: List[str] = []
+    for index, name in enumerate(header):
+        values = [
+            (row[index] if index < len(row) else "") or "" for row in rows
+        ]
+        (noise if is_noise_column(name, values) else informative).append(name)
+    return informative, noise
 
 
 def _safe_column_name(name: str, used: set[str], index: int) -> str:
@@ -210,9 +263,21 @@ def write_artifact(
         return None
 
     dtypes = {str(c): str(frame[c].dtype) for c in frame.columns}
+    informative, noise = classify_columns(header, rows)
+
+    # Sample rows are part of the embedded text, so they are pruned to the same
+    # columns as the description. Showing full rows would put the UUIDs straight
+    # back into the embedding that pruning exists to clean up.
+    noise_slugs = {_slug(c) for c in noise}
+    sample_columns = [
+        c
+        for c in frame.columns
+        if _slug(str(c)[: -len("_raw")] if str(c).endswith("_raw") else str(c))
+        not in noise_slugs
+    ] or list(frame.columns)
     sample = [
         [("" if v is None else str(v)) for v in row]
-        for row in frame.head(3).itertuples(index=False)
+        for row in frame.head(3)[sample_columns].itertuples(index=False)
     ]
     return TableArtifact(
         table_id=table_id,
@@ -224,16 +289,46 @@ def write_artifact(
         caption=caption,
         page=page,
         sample_rows=sample,
+        informative_columns=informative,
+        noise_columns=noise,
+        primary_key_column=infer_primary_key(header, rows),
     )
 
 
-def schema_description(artifact: TableArtifact) -> str:
-    """Human-readable description of a table, for embedding and for the prompt.
+def infer_primary_key(
+    header: Sequence[str], rows: Sequence[Sequence[str]]
+) -> Optional[str]:
+    """Name the column that identifies a row, when one is obvious.
 
-    This is what retrieval matches on. It names the table, its columns and their
-    types, and shows a few rows, so a question like "what is the rate for 1 year"
-    can find the table without any row ever having been embedded.
+    The leftmost column whose values are unique, present and not purely numeric —
+    ``branch_code`` rather than a running count. Returns None when no column
+    qualifies, in which case callers fall back to the row index.
     """
+    for index, name in enumerate(header):
+        values = [
+            ((row[index] if index < len(row) else "") or "").strip() for row in rows
+        ]
+        present = [v for v in values if v]
+        if len(present) != len(values) or len(present) < 2:
+            continue
+        if len(set(present)) != len(present):
+            continue
+        if all(_to_number(v) is not None for v in present):
+            continue
+        return name
+    return None
+
+
+def schema_description(artifact: TableArtifact) -> str:
+    """Human-readable description of a table, for embedding.
+
+    This is what retrieval matches on, so identifier and bookkeeping columns are
+    summarised rather than listed: on a wide table, a wall of UUIDs and timestamps
+    dilutes the words that decide whether this table is the right one. Those columns
+    stay in the Parquet and are still named in the SQL prompt, which renders from the
+    full column list rather than from this text.
+    """
+    noise = {_slug(c) for c in artifact.noise_columns}
     lines: List[str] = []
     title = artifact.caption or "Table"
     lines.append(f"Queryable table: {title}")
@@ -241,14 +336,78 @@ def schema_description(artifact: TableArtifact) -> str:
         lines.append(f"Source page: {artifact.page}")
     lines.append(f"Rows: {artifact.row_count}")
     lines.append("Columns:")
+
+    hidden = 0
     for column in artifact.columns:
+        base = column[: -len("_raw")] if column.endswith("_raw") else column
+        if _slug(base) in noise:
+            hidden += 1
+            continue
         dtype = artifact.dtypes.get(column, "text")
-        note = ""
-        if column.endswith("_raw"):
-            note = "  (original text of the numeric column above)"
+        note = "  (original text of the numeric column above)" if column.endswith("_raw") else ""
         lines.append(f"  - {column} ({dtype}){note}")
+
+    if hidden:
+        lines.append(
+            f"  (plus {hidden} identifier/timestamp column(s), queryable but not listed)"
+        )
     if artifact.sample_rows:
         lines.append("Sample rows:")
         for row in artifact.sample_rows:
             lines.append("  " + " | ".join(row))
     return "\n".join(lines)
+
+
+def _slug(name: str) -> str:
+    """Normalise a source header the way `_safe_column_name` does, for comparison."""
+    return re.sub(r"[^0-9a-zA-Z_]+", "_", (name or "").strip().lower()).strip("_")
+
+
+def render_rows(
+    artifact: TableArtifact,
+    header: Sequence[str],
+    rows: Sequence[Sequence[str]],
+    *,
+    max_rows: int,
+) -> List[Dict[str, Any]]:
+    """Render each row as a retrievable text chunk plus its identity.
+
+    Templated rather than model-written: a sentence per row from an LLM would mean
+    thousands of calls to ingest one spreadsheet. Values come from the *source* text,
+    so a coerced column reads ``Rs 250`` rather than ``250.0``.
+
+    Returns a list of ``{"content", "row_id", "primary_key", "row_index"}``, capped at
+    ``max_rows`` — one vector per row does not scale to a 50,000-row sheet.
+    """
+    noise = {_slug(c) for c in artifact.noise_columns}
+    keep = [(i, name) for i, name in enumerate(header) if _slug(name) not in noise]
+    if not keep:
+        keep = list(enumerate(header))
+
+    key_index: Optional[int] = None
+    if artifact.primary_key_column:
+        for i, name in enumerate(header):
+            if name == artifact.primary_key_column:
+                key_index = i
+                break
+
+    title = artifact.caption or "Table"
+    out: List[Dict[str, Any]] = []
+    for row_index, row in enumerate(rows[:max_rows]):
+        def cell(i: int) -> str:
+            return ((row[i] if i < len(row) else "") or "").strip()
+
+        pairs = [f"{name}: {cell(i)}" for i, name in keep if cell(i)]
+        if not pairs:
+            continue
+        primary_key = cell(key_index) if key_index is not None else ""
+        label = primary_key or f"row {row_index + 1}"
+        out.append(
+            {
+                "content": f"{title} — {label}\n" + "; ".join(pairs),
+                "row_id": f"{artifact.table_id}-r{row_index}",
+                "primary_key": primary_key or None,
+                "row_index": row_index,
+            }
+        )
+    return out

@@ -410,3 +410,152 @@ def test_the_prompt_tells_the_model_about_the_raw_companion_columns(fees_artifac
     prompt = llm.prompts[0]
     assert RELATION_NAME in prompt
     assert "_raw" in prompt
+
+
+# ---------------------------------------------------------------------------
+# Column pruning, row identity, row chunks
+# ---------------------------------------------------------------------------
+
+_WIDE_HEADER = ["branch_code", "city", "monthly_fee", "record_uuid", "updated_at", "row_hash"]
+
+
+def _wide_rows(n: int = 40):
+    return [
+        [
+            f"BR{i:04d}",
+            ["Mumbai", "Delhi", "Pune"][i % 3],
+            f"Rs {[150, 300, 600][i % 3]}",
+            f"{i:08x}-aaaa-bbbb-cccc-{i:012x}",
+            "2025-01-01T00:00:00Z",
+            f"{i * 7919:016x}",
+        ]
+        for i in range(n)
+    ]
+
+
+def test_identifier_and_timestamp_columns_are_classified_as_noise():
+    from packages.table_query.artifacts import classify_columns
+
+    informative, noise = classify_columns(_WIDE_HEADER, _wide_rows())
+    assert informative == ["branch_code", "city", "monthly_fee"]
+    assert set(noise) == {"record_uuid", "updated_at", "row_hash"}
+
+
+def test_a_short_quotable_code_is_not_mistaken_for_noise():
+    """`BR0042` is unique but a user would plausibly quote it."""
+    from packages.table_query.artifacts import is_noise_column
+
+    assert not is_noise_column("branch_code", [f"BR{i:04d}" for i in range(40)])
+
+
+def test_pruned_columns_stay_out_of_the_embedded_text(tmp_path):
+    from packages.table_query.artifacts import schema_description, write_artifact
+
+    artifact = write_artifact(
+        document_id="d", table_id="d-t0", header=_WIDE_HEADER, rows=_wide_rows(),
+        caption="Branch fees", root=tmp_path,
+    )
+    description = schema_description(artifact)
+    assert "record_uuid" not in description
+    # Sample rows are embedded too, so they must be pruned as well.
+    assert "aaaa-bbbb" not in description
+    assert "identifier/timestamp column" in description
+
+
+def test_pruned_columns_are_still_named_to_the_sql_prompt(tmp_path):
+    """Pruning the embedding must not make the model think the column is gone."""
+    from packages.table_query.artifacts import schema_description, write_artifact
+    from packages.table_query.catalog import CatalogEntry
+
+    artifact = write_artifact(
+        document_id="d", table_id="d-t0", header=_WIDE_HEADER, rows=_wide_rows(),
+        root=tmp_path,
+    )
+    entry = CatalogEntry(
+        table_id="t", document_id="d", artifact_path=artifact.path,
+        schema_text=schema_description(artifact), columns=artifact.columns,
+    )
+    assert "record_uuid" in entry.prompt_schema()
+
+
+def test_primary_key_is_the_leftmost_unique_non_numeric_column():
+    from packages.table_query.artifacts import infer_primary_key
+
+    assert infer_primary_key(_WIDE_HEADER, _wide_rows()) == "branch_code"
+
+
+def test_no_primary_key_when_no_column_qualifies():
+    from packages.table_query.artifacts import infer_primary_key
+
+    assert infer_primary_key(["city"], [["Mumbai"], ["Mumbai"]]) is None
+
+
+def test_row_chunks_show_original_text_not_the_coerced_number(tmp_path):
+    """`Rs 600` must not render as `600.0`; the units are the point."""
+    from packages.table_query.artifacts import render_rows, write_artifact
+
+    artifact = write_artifact(
+        document_id="d", table_id="d-t0", header=_WIDE_HEADER, rows=_wide_rows(),
+        caption="Branch fees", root=tmp_path,
+    )
+    rendered = render_rows(artifact, _WIDE_HEADER, _wide_rows(), max_rows=100)
+    first = rendered[0]["content"]
+    assert "Rs 150" in first
+    assert "150.0" not in first
+    assert "record_uuid" not in first
+    assert rendered[0]["primary_key"] == "BR0000"
+    assert rendered[0]["row_id"] == "d-t0-r0"
+
+
+def test_row_rendering_respects_the_cap(tmp_path):
+    """One vector per row does not scale; beyond the cap SQL is the only path."""
+    from packages.table_query.artifacts import render_rows, write_artifact
+
+    rows = _wide_rows(500)
+    artifact = write_artifact(
+        document_id="d", table_id="d-t0", header=_WIDE_HEADER, rows=rows, root=tmp_path
+    )
+    assert len(render_rows(artifact, _WIDE_HEADER, rows, max_rows=10)) == 10
+
+
+def test_row_identity_survives_the_storage_whitelist():
+    """Without this the row chunks are anonymous once indexed."""
+    from packages.ingestion.utils.locators import slim_metadata_for_storage
+
+    kept = slim_metadata_for_storage(
+        {"row_id": "t-r0", "primary_key": "BR0000", "table_row_index": 0, "bogus": 1}
+    )
+    assert kept["row_id"] == "t-r0"
+    assert kept["primary_key"] == "BR0000"
+    assert kept["table_row_index"] == 0
+    assert "bogus" not in kept
+
+
+def test_one_table_cannot_crowd_out_every_other_chunk(fees_artifact: str):
+    """The context budget fills in order and stops, so an uncapped table evicts
+    everything else retrieved for the rest of the question."""
+    agent, _llm = _agent("SELECT AVG(fee) AS avg_fee FROM tbl")
+    schema = _schema_chunk(fees_artifact)
+    rows = [
+        Chunk(
+            id=f"row-{i}", content=f"row {i}", document_id="doc-1", chunk_index=i,
+            metadata={"content_type": "table_row", "table_id": "t1"},
+        )
+        for i in range(12)
+    ]
+    other = Chunk(
+        id="prose", content="unrelated prose", document_id="doc-2", chunk_index=0,
+        metadata={"content_type": "text"},
+    )
+    result = _run(agent, {"query": "average fee", "context": [schema] + rows + [other]})
+
+    retrieved_from_t1 = [
+        c
+        for c in result.data
+        if (c.metadata or {}).get("table_id") == "t1"
+        and (c.metadata or {}).get("content_type") != "table_query_result"
+    ]
+    assert len(retrieved_from_t1) <= 5
+    # The computed answer stays first, and unrelated evidence survives.
+    assert result.data[0].metadata["content_type"] == "table_query_result"
+    assert any(c.id == "prose" for c in result.data)

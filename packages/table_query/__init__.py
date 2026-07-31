@@ -15,6 +15,10 @@ provenance is auditable.
 from packages.table_query.agent import TableQueryAgent
 from packages.table_query.artifacts import (
     TableArtifact,
+    classify_columns,
+    infer_primary_key,
+    is_noise_column,
+    render_rows,
     schema_description,
     write_artifact,
 )
@@ -39,6 +43,10 @@ __all__ = [
     "SqlNotAllowed",
     "TableArtifact",
     "TableQueryAgent",
+    "classify_columns",
+    "infer_primary_key",
+    "is_noise_column",
+    "render_rows",
     "find_queryable_tables",
     "result_to_markdown",
     "run_table_query",

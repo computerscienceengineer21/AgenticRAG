@@ -51,6 +51,11 @@ INDEX_STORAGE_METADATA_KEYS = frozenset(
         "table_part",
         "table_artifact_path",
         "table_sql",
+        # Row identity, so a retrieved row can be cited and the full record
+        # reconstructed from the artifact.
+        "row_id",
+        "primary_key",
+        "table_row_index",
         # Which kind of region a chunk came from, so a retrieved chunk can be traced
         # back to the handler that produced it.
         "segment_kind",

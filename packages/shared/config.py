@@ -121,6 +121,16 @@ class TableSettings(BaseSettings):
     # Query engine.
     query_enabled: bool = Field(default=True)
     query_min_cells: int = Field(default=200)
+
+    # Row-level indexing. Makes a direct lookup ("what does branch BR0042 charge?")
+    # answerable by retrieval instead of by generating SQL. Capped because one row
+    # per vector does not scale: a 50k-row sheet must not add 50k vectors.
+    row_index_enabled: bool = Field(default=True)
+    row_index_max_rows: int = Field(default=2000)
+    # How many chunks from a single table may reach the generation context. The
+    # context block fills a character budget in order and then stops, so an
+    # uncapped table can evict every other piece of evidence.
+    row_context_max_chunks: int = Field(default=5)
     artifact_dir: str = Field(default="./data/tables")
     sql_row_limit: int = Field(default=200)
     sql_timeout_s: float = Field(default=10.0)

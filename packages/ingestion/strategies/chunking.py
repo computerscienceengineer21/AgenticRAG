@@ -785,7 +785,7 @@ def chunk_table_segment(
     parts = split_markdown_table(segment.text, table_max_chars)
     table_id = f"{doc.id}-t{start_index}"
     out: List[Chunk] = []
-    schema_chunk = _maybe_queryable(
+    queryable_chunks = _maybe_queryable(
         doc, segment, table_id, start_index, strategy_name=strategy_name
     )
     for offset, part in enumerate(parts):
@@ -807,8 +807,7 @@ def chunk_table_segment(
         if len(parts) > 1:
             metadata["table_part"] = f"{offset + 1}/{len(parts)}"
         out.append(_make_chunk(doc, node, start_index + offset, metadata))
-    if schema_chunk is not None:
-        out.append(schema_chunk)
+    out.extend(queryable_chunks)
     return out
 
 def _maybe_queryable(
@@ -818,7 +817,7 @@ def _maybe_queryable(
     start_index: int,
     *,
     strategy_name: str,
-) -> Optional[Chunk]:
+) -> List[Chunk]:
         """Store a large table as a queryable artifact and describe it for retrieval.
 
         Only worthwhile above a cell threshold: a small table is answerable straight
@@ -835,10 +834,10 @@ def _maybe_queryable(
 
             table_settings = get_settings().table
             if not table_settings.query_enabled:
-                return None
+                return []
             min_cells = int(table_settings.query_min_cells)
         except Exception:
-            return None
+            return []
 
         try:
             from packages.table_query.artifacts import (
@@ -850,9 +849,9 @@ def _maybe_queryable(
 
             caption, header, rows = parse_markdown_grid(segment.text)
             if not header or not rows:
-                return None
+                return []
             if len(header) * (len(rows) + 1) < min_cells:
-                return None
+                return []
 
             page = None
             node = TextNode(text=segment.text)
@@ -870,30 +869,101 @@ def _maybe_queryable(
                 page=page,
             )
             if artifact is None:
-                return None
+                return []
 
             schema_node = TextNode(text=schema_description(artifact))
             schema_node.start_char_idx = segment.start
             schema_node.end_char_idx = segment.end
-            return _make_chunk(
-                doc,
-                schema_node,
-                start_index,
-                {
-                    "chunk_type": "table_schema",
-                    "chunk_strategy": strategy_name,
-                    "content_type": SCHEMA_CONTENT_TYPE,
-                    "table_id": table_id,
-                    "table_columns": artifact.columns,
-                    "table_artifact_path": artifact.path,
-                    **({"table_caption": caption} if caption else {}),
-                },
+            out = [
+                _make_chunk(
+                    doc,
+                    schema_node,
+                    start_index,
+                    {
+                        "chunk_type": "table_schema",
+                        "chunk_strategy": strategy_name,
+                        "content_type": SCHEMA_CONTENT_TYPE,
+                        "table_id": table_id,
+                        "table_columns": artifact.columns,
+                        "table_artifact_path": artifact.path,
+                        **({"table_caption": caption} if caption else {}),
+                    },
+                )
+            ]
+            out.extend(
+                _row_chunks(
+                    doc,
+                    segment,
+                    artifact,
+                    header,
+                    rows,
+                    start_index,
+                    strategy_name=strategy_name,
+                    settings=table_settings,
+                )
             )
+            return out
         except Exception as exc:
             logger.warning(
                 "table_artifact_step_failed", table_id=table_id, error=str(exc)
             )
-            return None
+            return []
+
+
+def _row_chunks(
+    doc: Document,
+    segment: "Segment",
+    artifact: Any,
+    header: List[str],
+    rows: List[List[str]],
+    start_index: int,
+    *,
+    strategy_name: str,
+    settings: Any,
+) -> List[Chunk]:
+    """Emit one retrievable chunk per row, so a direct lookup needs no SQL.
+
+    The schema chunk makes a table findable; it cannot answer "what does branch
+    BR0042 charge?" without generating a query. A row chunk answers that by
+    retrieval. Bounded by ``row_index_max_rows`` because one vector per row does not
+    scale — beyond the cap the table stays answerable through SQL alone.
+    """
+    if not getattr(settings, "row_index_enabled", True):
+        return []
+
+    from packages.table_query.artifacts import render_rows
+
+    max_rows = int(getattr(settings, "row_index_max_rows", 2000))
+    rendered = render_rows(artifact, header, rows, max_rows=max_rows)
+    if len(rows) > max_rows:
+        logger.info(
+            "table_row_index_truncated",
+            table_id=artifact.table_id,
+            rows=len(rows),
+            indexed=len(rendered),
+        )
+
+    out: List[Chunk] = []
+    for offset, row in enumerate(rendered, start=1):
+        node = TextNode(text=row["content"])
+        # Rows are not contiguous spans of the source, so anchor them at the table.
+        node.start_char_idx = segment.start
+        node.end_char_idx = segment.end
+        metadata: Dict[str, Any] = {
+            "chunk_type": "table_row",
+            "chunk_strategy": strategy_name,
+            "content_type": "table_row",
+            "table_id": artifact.table_id,
+            "table_artifact_path": artifact.path,
+            "row_id": row["row_id"],
+            "table_row_index": row["row_index"],
+        }
+        if row["primary_key"]:
+            metadata["primary_key"] = row["primary_key"]
+        if artifact.caption:
+            metadata["table_caption"] = artifact.caption
+        out.append(_make_chunk(doc, node, start_index + offset, metadata))
+    return out
 
 
 class CompositeChunking(ChunkingStrategy):

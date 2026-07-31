@@ -183,11 +183,49 @@ class TableQueryAgent(BaseAgent):
         # single table chunk may be 4000 on its own. Appended, the computed answer
         # was silently truncated away and the model reported having no data.
         evidence = self._result_chunk(entry, result)
+        kept = self._cap_per_table(chunks)
+        report["chunks_capped"] = len(chunks) - len(kept)
         return AgentResult(
             success=True,
-            data=[evidence] + list(chunks),
+            data=[evidence] + kept,
             metadata={"table_query": report},
         )
+
+    @staticmethod
+    def _cap_per_table(chunks: List[Any]) -> List[Any]:
+        """Limit how many chunks from one table reach the generation context.
+
+        Row-level indexing makes it easy for a single wide table to fill the
+        retrieved set. Because ``_build_context_block`` consumes a character budget
+        in rank order and then stops, an uncapped table evicts every other piece of
+        evidence — the question about the table gets answered, and any other part of
+        the question silently loses its sources.
+
+        Rank order is preserved, so the highest-scoring rows survive.
+        """
+        try:
+            from packages.shared.config import get_settings
+
+            limit = int(get_settings().table.row_context_max_chunks)
+        except Exception:
+            limit = 5
+        if limit <= 0:
+            return list(chunks)
+
+        seen: Dict[str, int] = {}
+        kept: List[Any] = []
+        for chunk in chunks:
+            meta = getattr(chunk, "metadata", None) or {}
+            table_id = meta.get("table_id")
+            if not table_id:
+                kept.append(chunk)
+                continue
+            count = seen.get(str(table_id), 0)
+            if count >= limit:
+                continue
+            seen[str(table_id)] = count + 1
+            kept.append(chunk)
+        return kept
 
     # ------------------------------------------------------------------
     # Internals
@@ -220,7 +258,7 @@ class TableQueryAgent(BaseAgent):
 
     async def _generate_sql(self, question: str, entry: CatalogEntry) -> Optional[str]:
         """Ask the model for one SQL statement over the table's schema."""
-        prompt = build_sql_prompt(question, entry.schema_text)
+        prompt = build_sql_prompt(question, entry.prompt_schema())
         try:
             response = await self.llm.complete(
                 prompt,
