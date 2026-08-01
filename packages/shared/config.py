@@ -120,7 +120,12 @@ class TableSettings(BaseSettings):
 
     # Query engine.
     query_enabled: bool = Field(default=True)
-    query_min_cells: int = Field(default=200)
+    # Cells a table needs before it is stored as a queryable artifact. Set low
+    # deliberately: at 200 an ordinary report table (a 10x4 financial summary is 40
+    # cells) never qualified, so the arithmetic engine existed but never ran on the
+    # documents it was built for. 24 admits those while still excluding the 2-3 cell
+    # fragments that page-split detection produces.
+    query_min_cells: int = Field(default=24)
 
     # Row-level indexing. Makes a direct lookup ("what does branch BR0042 charge?")
     # answerable by retrieval instead of by generating SQL. Capped because one row

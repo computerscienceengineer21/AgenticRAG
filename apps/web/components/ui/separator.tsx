@@ -11,7 +11,8 @@ export function Separator({
     <div
       className={cn(
         orientation === "horizontal" ? "h-px w-full" : "h-full w-px",
-        "bg-white/10",
+        // `bg-white/10` was invisible against a light background.
+        "bg-border",
         className,
       )}
     />

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -86,13 +87,15 @@ def parse_markdown_grid(text: str) -> Tuple[Optional[str], List[str], List[List[
 
 
 def _looks_numeric(values: Sequence[str]) -> bool:
-    """Whether every non-empty value is a number once symbols are stripped."""
+    """Whether every non-empty value is a single parseable quantity."""
+    from packages.numeric.quantity import parse_quantity
+
     seen = 0
     for value in values:
         text = (value or "").strip()
         if not text:
             continue
-        if not _NUMERIC_RE.match(_numeric_core(text)):
+        if parse_quantity(text) is None:
             return False
         seen += 1
     return seen > 0
@@ -113,14 +116,22 @@ def _coercion_loses_information(values: Sequence[str]) -> bool:
     return False
 
 
-def _to_number(value: str) -> Optional[float]:
-    text = _numeric_core(value)
-    if not _NUMERIC_RE.match(text):
+def _to_number(value: str, *, unit: str = "") -> Optional[Decimal]:
+    """Coerce a written amount to an exact number.
+
+    Delegates to ``packages.numeric`` so the table path and the derivation path agree
+    about what "₹2.5 lakh" or "(1,234)" means, and returns :class:`~decimal.Decimal`
+    rather than float — money summed in binary floating point is wrong in the last
+    place, which breaks any comparison against a stated total.
+    """
+    from packages.numeric.quantity import parse_quantity
+
+    quantity = parse_quantity(value, default_unit=unit)
+    if quantity is None:
         return None
-    try:
-        return float(text)
-    except ValueError:
-        return None
+    # Percentages are not money and must not be scaled or summed as such, but they
+    # are still legitimately numeric for sorting and comparison.
+    return quantity.base_value()
 
 
 # Columns that carry no meaning a person would search for. They stay in the Parquet
@@ -185,7 +196,39 @@ def _safe_column_name(name: str, used: set[str], index: int) -> str:
     return candidate
 
 
-def build_frame(header: Sequence[str], rows: Sequence[Sequence[str]]) -> Any:
+def column_units(
+    header: Sequence[str], caption: Optional[str] = None
+) -> Dict[str, str]:
+    """Scale implied by each column's header, falling back to the table caption.
+
+    A bank report writes the scale once — "₹ in billion" in a header or caption — and
+    every cell beneath it is implicitly at that scale. Without this the cell 972.55 is
+    read as 972.55, and adding it to a figure from a table in crore is wrong by orders
+    of magnitude while looking entirely reasonable.
+    """
+    from packages.numeric.quantity import detect_header_unit
+
+    per_column = {name: detect_header_unit(name or "") or "" for name in header}
+
+    # The scale is usually declared once in the stub header — the top-left cell that
+    # labels the rows, as in "₹ in billion, except percentages" — or in the caption.
+    # It describes the whole table, so it applies to the numeric columns rather than
+    # to the column it happens to be written in.
+    table_unit = detect_header_unit(caption or "") or ""
+    if not table_unit:
+        declared = [u for u in per_column.values() if u]
+        if len(set(declared)) == 1:
+            table_unit = declared[0]
+
+    return {name: (unit or table_unit) for name, unit in per_column.items()}
+
+
+def build_frame(
+    header: Sequence[str],
+    rows: Sequence[Sequence[str]],
+    *,
+    caption: Optional[str] = None,
+) -> Any:
     """Build a typed DataFrame, keeping the original text of coerced columns.
 
     A column whose values are all numeric once currency symbols and separators are
@@ -197,6 +240,7 @@ def build_frame(header: Sequence[str], rows: Sequence[Sequence[str]]) -> Any:
 
     used: set[str] = set()
     names = [_safe_column_name(h, used, i) for i, h in enumerate(header)]
+    units = column_units(header, caption)
     width = len(names)
 
     columns: Dict[str, List[Any]] = {}
@@ -206,7 +250,8 @@ def build_frame(header: Sequence[str], rows: Sequence[Sequence[str]]) -> Any:
             for row in rows
         ]
         if _looks_numeric(raw):
-            columns[name] = [_to_number(v) for v in raw]
+            unit = units.get(header[index], "")
+            columns[name] = [_to_number(v, unit=unit) for v in raw]
             # Only keep the original text when coercion actually dropped
             # something; a clean integer column would just be schema noise.
             if _coercion_loses_information(raw):
@@ -250,7 +295,7 @@ def write_artifact(
     target_dir = base / str(document_id)
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
-        frame = build_frame(header, rows)
+        frame = build_frame(header, rows, caption=caption)
         path = target_dir / f"{table_id}.parquet"
         frame.to_parquet(path, index=False)
     except Exception as exc:
@@ -262,7 +307,17 @@ def write_artifact(
         )
         return None
 
-    dtypes = {str(c): str(frame[c].dtype) for c in frame.columns}
+    # pandas reports a Decimal column as "object", which tells the SQL prompt nothing
+    # about whether it can be summed. Report the useful type instead.
+    def _describe_dtype(column: Any) -> str:
+        series = frame[column]
+        if str(series.dtype) == "object":
+            first = next((v for v in series if v is not None), None)
+            if isinstance(first, Decimal):
+                return "decimal"
+        return str(series.dtype)
+
+    dtypes = {str(c): _describe_dtype(c) for c in frame.columns}
     informative, noise = classify_columns(header, rows)
 
     # Sample rows are part of the embedded text, so they are pruned to the same

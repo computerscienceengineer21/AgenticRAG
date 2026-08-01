@@ -635,3 +635,107 @@ def test_an_absent_derivation_stays_absent():
     agent = DeepResearchAgent.__new__(DeepResearchAgent)
     agent._fmt = StructuredGeneration(config={"model": "test"})
     assert agent._finalize_derivation(None, []) is None
+
+
+# ---------------------------------------------------------------------------
+# Structured derivations — the model states the plan, Python computes
+# ---------------------------------------------------------------------------
+
+
+def _synthesis_agent():
+    from packages.deep_research.agent import DeepResearchAgent
+    from packages.generation.strategies.generation import StructuredGeneration
+    import structlog
+
+    agent = DeepResearchAgent.__new__(DeepResearchAgent)
+    agent._fmt = StructuredGeneration(config={"model": "test"})
+    agent.logger = structlog.get_logger("test")
+    return agent
+
+
+def _computation(operation: str, *values, **kw):
+    from packages.deep_research.schemas import Computation, Operand
+
+    return Computation(
+        operation=operation,
+        explanation=kw.get("explanation", ""),
+        operands=[
+            Operand(value=v, unit=kw.get("unit"), currency=kw.get("currency"),
+                    source_chunk_id=f"c-{i}")
+            for i, v in enumerate(values, start=1)
+        ],
+    )
+
+
+def test_the_total_is_computed_not_taken_from_the_model():
+    """The reported failure: right figures extracted, wrong sum stated."""
+    from packages.deep_research.schemas import DeepSynthesis
+
+    agent = _synthesis_agent()
+    synthesis = DeepSynthesis(
+        answer="see working",
+        computation=_computation("total", "₹1,50,000", "₹2,75,000", "₹98,500"),
+    )
+    text, report = agent._compute_derivation(synthesis)
+
+    assert report["computed"] is True
+    assert report["result"] == "₹5,23,500"
+    # Every operand keeps its citation in the working shown to the user.
+    assert "[c-1]" in text and "[c-2]" in text and "[c-3]" in text
+
+
+def test_units_declared_on_operands_are_applied():
+    from packages.deep_research.schemas import DeepSynthesis
+
+    agent = _synthesis_agent()
+    synthesis = DeepSynthesis(
+        computation=_computation("total", "1,077.68", "423.72", unit="billion", currency="INR")
+    )
+    _text, report = agent._compute_derivation(synthesis)
+    assert report["result"] == "₹1,501.4 billion"
+
+
+def test_an_incompatible_combination_is_refused_not_computed():
+    from packages.deep_research.schemas import DeepSynthesis
+
+    agent = _synthesis_agent()
+    synthesis = DeepSynthesis(computation=_computation("add", "₹5 crore", "12.5%"))
+    _text, report = agent._compute_derivation(synthesis)
+    assert report["computed"] is False
+    assert "cannot combine" in report["error"]
+
+
+def test_an_unreadable_operand_stops_the_computation():
+    """A total missing one input is worse than admitting it could not be computed."""
+    from packages.deep_research.schemas import DeepSynthesis
+
+    agent = _synthesis_agent()
+    synthesis = DeepSynthesis(
+        derivation="the model's own prose",
+        computation=_computation("total", "₹5 crore", "Rs 2/1000"),
+    )
+    text, report = agent._compute_derivation(synthesis)
+    assert report["computed"] is False
+    assert "could not read" in report["error"]
+    # Falls back to the prose rather than losing the answer.
+    assert text == "the model's own prose"
+
+
+def test_an_answer_needing_no_computation_is_untouched():
+    from packages.deep_research.schemas import DeepSynthesis
+
+    agent = _synthesis_agent()
+    text, report = agent._compute_derivation(DeepSynthesis(derivation="plain prose"))
+    assert text == "plain prose"
+    assert report["computed"] is False
+
+
+def test_the_synthesis_prompt_still_forbids_outside_knowledge():
+    """Prompt-integrity invariants must survive the rewrite."""
+    from packages.deep_research import prompts
+
+    lowered = prompts.DEEP_SYNTHESIS_PROMPT.lower()
+    assert "derive" in lowered
+    assert "do not use outside knowledge" in lowered
+    # And it must now tell the model not to do the arithmetic itself.
+    assert "do not do the arithmetic yourself" in lowered

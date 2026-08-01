@@ -48,6 +48,8 @@ from packages.deep_research.schemas import (
     SubQuestion,
 )
 from packages.generation.strategies.generation import StructuredGeneration
+from packages.numeric.evaluate import evaluate
+from packages.numeric.quantity import parse_quantity
 from packages.observability.decorators import trace_agent
 from packages.retrieval.query_transform.llm.base import BaseLLMClient
 from packages.retrieval.query_transform.llm.factory import LLMClientFactory
@@ -557,7 +559,8 @@ class DeepResearchAgent(BaseAgent):
             # The derivation quotes its inputs, so it echoes chunk ids just as the
             # answer does. Without the same finalisation the working is rendered as
             # raw UUIDs, which no reader can check against the source.
-            report.derivation = self._finalize_derivation(synthesis.derivation, evidence)
+            computed, _ = self._compute_derivation(synthesis)
+            report.derivation = self._finalize_derivation(computed, evidence)
         except Exception as exc:
             error = str(exc)
             self.logger.error("deep_research_synthesis_failed", error=error)
@@ -587,6 +590,69 @@ class DeepResearchAgent(BaseAgent):
     # Helpers
     # ------------------------------------------------------------------
 
+    def _compute_derivation(
+        self, synthesis: DeepSynthesis
+    ) -> tuple[str | None, dict[str, Any]]:
+        """Perform the computation the model proposed, and report what happened.
+
+        The model states which figures to combine and how; the arithmetic is done
+        here. That is the whole point of the split — models read documents well and
+        add badly, so the answer's numbers come from Python.
+
+        Returns ``(derivation_text, report)``. ``derivation_text`` falls back to the
+        model's own prose when no computation was proposed, so an answer never fails
+        merely because the working could not be structured.
+        """
+        report: dict[str, Any] = {"computed": False}
+        computation = getattr(synthesis, "computation", None)
+        if computation is None or not computation.operands:
+            return synthesis.derivation, report
+
+        quantities = []
+        unparsed: list[str] = []
+        for operand in computation.operands:
+            quantity = parse_quantity(
+                operand.value,
+                default_unit=(operand.unit or ""),
+                default_currency=operand.currency,
+            )
+            if quantity is None:
+                unparsed.append(operand.value)
+            else:
+                quantities.append(quantity)
+
+        if unparsed:
+            # Refuse rather than compute on a partial set: a total missing one input
+            # is worse than an admission that it could not be computed.
+            report.update(error=f"could not read {', '.join(repr(u) for u in unparsed)}")
+            self.logger.warning("derivation_operand_unparsed", values=unparsed)
+            return synthesis.derivation, report
+
+        evaluation = evaluate(computation.operation, quantities)
+        report.update(
+            operation=evaluation.operation,
+            inputs=evaluation.inputs,
+            computed=evaluation.ok,
+        )
+        if not evaluation.ok:
+            report["error"] = evaluation.error
+            self.logger.warning(
+                "derivation_not_computable",
+                operation=computation.operation,
+                error=evaluation.error,
+            )
+            return synthesis.derivation, report
+
+        report["result"] = evaluation.rendered()
+        lines = []
+        if computation.explanation:
+            lines.append(computation.explanation.strip())
+        for operand in computation.operands:
+            cite = f" [{operand.source_chunk_id}]" if operand.source_chunk_id else ""
+            lines.append(f"- {operand.value}{cite}")
+        lines.append(f"= {evaluation.rendered()}  ({evaluation.working})")
+        return "\n".join(lines), report
+
     def _finalize_derivation(
         self,
         derivation: str | None,
@@ -610,7 +676,9 @@ class DeepResearchAgent(BaseAgent):
         """Shape the deep answer exactly like the normal generation path."""
         source_chunk_ids = self._fmt._resolve_source_chunk_ids(synthesis.source_chunks, evidence)
         answer_text = self._fmt._finalize_answer_text(synthesis.answer, chunks=evidence)
-        derivation = self._finalize_derivation(synthesis.derivation, evidence)
+        # Compute first, then resolve chunk ids to page citations in the result.
+        computed, computation_report = self._compute_derivation(synthesis)
+        derivation = self._finalize_derivation(computed, evidence)
         return GenerationResult(
             text=answer_text,
             citations=source_chunk_ids,
@@ -623,6 +691,7 @@ class DeepResearchAgent(BaseAgent):
                 "confidence": synthesis.confidence,
                 "missing_information": synthesis.missing_information,
                 "derivation": derivation,
+                "computation": computation_report,
                 "citations": self._fmt._build_citations(evidence, source_chunk_ids),
             },
         )

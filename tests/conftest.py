@@ -1,5 +1,7 @@
 """Pytest configuration and fixtures."""
 
+import os
+
 import pytest
 from typing import AsyncGenerator
 
@@ -10,6 +12,30 @@ from packages.orchestration.decision_engine import DecisionEngine
 from packages.orchestration.feedback_manager import FeedbackManager
 from packages.orchestration.runtime_state import InMemoryStateStore
 from packages.orchestration.trace_manager import InMemoryTraceManager
+from packages.shared.config import get_settings
+
+
+@pytest.fixture(scope="session", autouse=True)
+def isolate_table_artifacts(tmp_path_factory):
+    """Keep table artifacts written during tests out of the working tree.
+
+    Chunking a table-bearing fixture writes a Parquet file per qualifying table. With
+    the artifact threshold low enough for ordinary report tables, a full run otherwise
+    leaves dozens of files in ``./data/tables`` and pollutes whatever the developer
+    has ingested locally.
+    """
+    directory = tmp_path_factory.mktemp("table-artifacts")
+    previous = os.environ.get("TABLE_ARTIFACT_DIR")
+    os.environ["TABLE_ARTIFACT_DIR"] = str(directory)
+    get_settings.cache_clear()
+    try:
+        yield directory
+    finally:
+        if previous is None:
+            os.environ.pop("TABLE_ARTIFACT_DIR", None)
+        else:
+            os.environ["TABLE_ARTIFACT_DIR"] = previous
+        get_settings.cache_clear()
 
 
 @pytest.fixture

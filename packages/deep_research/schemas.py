@@ -45,20 +45,63 @@ class DeepReflection(BaseModel):
     remaining_gaps: list[str] = Field(default_factory=list)
 
 
+class Operand(BaseModel):
+    """One quoted input to a computation.
+
+    ``value`` is the figure exactly as the document writes it — ``"1,077.68"``,
+    ``"₹2.5 lakh"`` — because parsing is this system's job, not the model's, and
+    because the quoted form is what a reader checks against the source.
+    """
+
+    value: str = Field(description="The figure exactly as written in the evidence")
+    unit: str | None = Field(
+        default=None,
+        description="Scale stated or implied for this figure: billion, crore, lakh, %",
+    )
+    currency: str | None = Field(default=None, description="INR, USD, … when stated")
+    source_chunk_id: str = Field(default="", description="Chunk the figure was read from")
+    quote: str = Field(default="", description="The sentence or cell it came from")
+
+
+class Computation(BaseModel):
+    """A computation the model proposes but does not perform.
+
+    The model is good at finding the right figures and poor at arithmetic, so it
+    states *which* values to combine and *how*; the result is computed from this by
+    ``packages.numeric``. That keeps the answer's numbers exact and makes a
+    mis-stated total detectable rather than invisible.
+    """
+
+    operation: str = Field(
+        default="",
+        description="add, subtract, total, average, min, max, count, difference, "
+        "multiply, divide, ratio, percent_of, percent_change",
+    )
+    operands: list[Operand] = Field(default_factory=list)
+    explanation: str = Field(
+        default="", description="Plain-language description of what is being computed"
+    )
+
+
 class DeepSynthesis(BaseModel):
     """Final deep answer.
 
     Mirrors the field names ``StructuredGeneration`` already emits so the
-    downstream response builders need no special-casing, plus ``derivation``
-    which records how a computed value was obtained.
+    downstream response builders need no special-casing, plus the derivation
+    fields which record how a computed value was obtained.
     """
 
     answer: str = Field(default="")
     confidence: Confidence = Field(default="low")
     missing_information: bool = Field(default=False)
+    computation: Computation | None = Field(
+        default=None,
+        description="The computation to perform, when the answer is a derived value",
+    )
     derivation: str | None = Field(
         default=None,
-        description="The arithmetic or inference used, when the answer is a derived value",
+        description="Human-readable working. Populated from the computed result when a "
+        "computation is supplied; retained as a free-text fallback otherwise.",
     )
     source_chunks: list[str] = Field(default_factory=list)
 

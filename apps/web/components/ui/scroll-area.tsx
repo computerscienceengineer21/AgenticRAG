@@ -18,7 +18,8 @@ export function ScrollArea({
         orientation="vertical"
         className="flex w-2.5 touch-none select-none p-[1px]"
       >
-        <ScrollAreaPrimitive.Thumb className="relative flex-1 rounded-full bg-white/10" />
+        {/* `bg-white/10` was invisible against a light background. */}
+        <ScrollAreaPrimitive.Thumb className="relative flex-1 rounded-full bg-border" />
       </ScrollAreaPrimitive.Scrollbar>
       <ScrollAreaPrimitive.Corner />
     </ScrollAreaPrimitive.Root>
