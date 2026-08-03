@@ -81,6 +81,21 @@ _RESPONSE_STYLE_INSTRUCTIONS = {
 }
 
 
+# A filtered question answered without its filter is a wrong answer, not a verbose
+# one. Models tend to list everything they found and let the reader sort it out, and
+# the DETAILED style's "add supporting context" pushes further in that direction.
+_ANSWER_SCOPE_INSTRUCTION = (
+    "Answer the question that was asked, and only that:\n"
+    "- When the question sets a condition — \"two or more\", \"after 2020\", "
+    "\"top three\" — include only items that satisfy it. Items that fail the "
+    "condition are not supporting context; including them makes the answer wrong.\n"
+    "- When the question asks which or who over a set, say how many qualify.\n"
+    "- If nothing satisfies the condition, say so plainly and stop there.\n"
+    "- Never say the sources are insufficient and then answer anyway. If you can "
+    "identify even one qualifying item, say what you found and what is still missing."
+)
+
+
 class GenerationStrategy(Strategy[dict[str, Any], GenerationResult]):
     """
     Abstract base class for generation strategies.
@@ -835,6 +850,7 @@ Choose the source that actually matches the question:
 If the available sources do not contain enough information, say so clearly.
 Do not invent facts or use outside knowledge.
 {link_instruction}
+{_ANSWER_SCOPE_INSTRUCTION}
 {_SYMBOL_PRESERVATION_INSTRUCTION}
 
 Retrieved document context:
@@ -978,6 +994,7 @@ Return the answer in a structured format with these fields:
 If the available sources are insufficient, say so in the structured output.
 Do not invent facts or use outside knowledge.
 {link_instruction}
+{_ANSWER_SCOPE_INSTRUCTION}
 {_SYMBOL_PRESERVATION_INSTRUCTION}
 
 Retrieved document context:
@@ -1155,6 +1172,7 @@ Use conversation history when the user asks about earlier turns or the chat itse
 If the available sources do not contain enough information, say so clearly.
 Do not invent facts or use outside knowledge.
 {link_instruction}
+{_ANSWER_SCOPE_INSTRUCTION}
 When answering, cite supporting chunk ids in brackets.
 {_SYMBOL_PRESERVATION_INSTRUCTION}
 When answering from retrieved document context, cite supporting chunk ids in brackets.

@@ -739,3 +739,81 @@ def test_the_synthesis_prompt_still_forbids_outside_knowledge():
     assert "do not use outside knowledge" in lowered
     # And it must now tell the model not to do the arithmetic itself.
     assert "do not do the arithmetic yourself" in lowered
+
+
+# ---------------------------------------------------------------------------
+# The computed figure must reach the answer sentence
+# ---------------------------------------------------------------------------
+
+_OK = {"computed": True, "result": "₹45,00,000"}
+
+
+def test_the_placeholder_is_replaced_with_the_computed_figure():
+    agent = _synthesis_agent()
+    out = agent._apply_computed_result("Sandeep Batra earned <<RESULT>> in FY25.", _OK)
+    assert out == "Sandeep Batra earned ₹45,00,000 in FY25."
+
+
+def test_placeholder_matching_tolerates_spacing_and_case():
+    agent = _synthesis_agent()
+    assert "₹45,00,000" in agent._apply_computed_result("He earned << result >>.", _OK)
+
+
+def test_the_field_name_written_as_a_placeholder_is_repaired():
+    """The reported bug: "the total ... is computation", with the figure nowhere."""
+    agent = _synthesis_agent()
+    out = agent._apply_computed_result(
+        "The total amount earned by Sandeep Batra in 2024-25 is computation.", _OK
+    )
+    assert out == "The total amount earned by Sandeep Batra in 2024-25 is ₹45,00,000."
+    assert "computation" not in out
+
+
+def test_ordinary_prose_containing_the_word_computation_is_not_mangled():
+    agent = _synthesis_agent()
+    out = agent._apply_computed_result(
+        "The computation of interest follows the stated method.", _OK
+    )
+    assert "The computation of interest follows the stated method." in out
+
+
+def test_a_missing_placeholder_still_surfaces_the_figure():
+    """Arbitrary prose cannot be repaired, but the number must not be lost."""
+    agent = _synthesis_agent()
+    out = agent._apply_computed_result("His remuneration is summarised above.", _OK)
+    assert "₹45,00,000" in out
+
+
+def test_an_unsubstituted_placeholder_never_reaches_the_reader():
+    agent = _synthesis_agent()
+    out = agent._apply_computed_result(
+        "He earned <<RESULT>> in FY25.", {"computed": False, "error": "unreadable"}
+    )
+    assert "<<RESULT>>" not in out
+    assert "could not be computed" in out
+
+
+def test_an_answer_with_no_computation_is_left_alone():
+    agent = _synthesis_agent()
+    text = "The report does not state a figure."
+    assert agent._apply_computed_result(text, {"computed": False}) == text
+
+
+def test_the_prompt_asks_for_the_token_the_code_substitutes():
+    """Prompt and code must agree, or the placeholder silently survives to the user."""
+    from packages.deep_research import agent as agent_module
+    from packages.deep_research import prompts
+
+    assert "<<RESULT>>" in prompts.DEEP_SYNTHESIS_PROMPT
+    assert agent_module._RESULT_TOKEN_RE.search("<<RESULT>>")
+
+
+def test_the_prompt_token_survives_format_rendering():
+    """Brace placeholders would be mangled by .format(); this one must not be."""
+    from packages.deep_research.prompts import DEEP_SYNTHESIS_PROMPT
+
+    rendered = DEEP_SYNTHESIS_PROMPT.format(
+        query="q", evidence="e", known_facts="f",
+        style_instruction="s", symbol_instruction="y",
+    )
+    assert "<<RESULT>>" in rendered

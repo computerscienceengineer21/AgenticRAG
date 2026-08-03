@@ -98,12 +98,24 @@ FACTS ESTABLISHED DURING RESEARCH:
 
 How to answer:
 - Every factual input must come from the evidence above. Do not use outside knowledge.
+- Answer the question that was asked, and only that. When the question sets a
+  condition — "two or more", "after 2020", "top three" — include only items that
+  satisfy it, and say how many qualify. Items that fail the condition are not
+  supporting context; including them makes the answer wrong.
+- Never say the evidence is insufficient and then answer anyway. If you can identify
+  even one qualifying item, say what you found and what is still missing.
 - The answer may be a value that is not stated verbatim in any passage, provided you
   derive it from values that are.
 - DO NOT DO THE ARITHMETIC YOURSELF. When the answer requires combining figures, fill
-  in "computation" instead: name the operation, and list each input figure exactly as
-  the evidence writes it, with its unit, its currency, and the chunk id it came from.
-  The system computes the result and writes it into the answer for you.
+  in "computation": name the operation, and list each input figure exactly as the
+  evidence writes it, with its unit, its currency, and the chunk id it came from.
+- Write the answer sentence with the literal token <<RESULT>> exactly where the
+  computed figure belongs, and the system substitutes the real number.
+  Correct:   "Sandeep Batra earned <<RESULT>> in fiscal 2025."
+  Wrong:     "Sandeep Batra earned computation in fiscal 2025."   (never write the
+             word "computation", or any placeholder other than <<RESULT>>)
+  Wrong:     "Sandeep Batra earned 45,00,000 in fiscal 2025."     (never state a
+             figure you worked out yourself)
 - Copy each figure verbatim — "1,077.68", "₹2.5 lakh", "(1,234)". Do not reformat,
   round, or convert between units; state the unit as written and let the system scale it.
 - Available operations: add, subtract, total, average, min, max, count, difference,

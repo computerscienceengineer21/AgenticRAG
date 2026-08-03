@@ -29,10 +29,14 @@ _QUERY = "What is the revenue change?"
 _CONTEXT_BLOCK = "[c-1] Revenue was 12.5"
 _CONVERSATION_BLOCK = "user: hi"
 
+# Updated deliberately: an "answer the question that was asked" rule was added to all
+# three prompts. A filtered question ("who chaired two or more committees") was being
+# answered with every item found, including those that failed the condition — a wrong
+# answer, not a verbose one. See _ANSWER_SCOPE_INSTRUCTION.
 _EXPECTED_PROMPT_HASHES = {
-    "StandardGeneration": "a7fffbe9d569e5f83dbd96c985f09743e93219ea8b26aa1f22d947c42c168571",
-    "StructuredGeneration": "0edae0b138e862b833a09eaf20851af6c4522c32ae6a57d209012f6571267bf6",
-    "CitationGeneration": "1b587868a2bddc7840b0ff4e6443eb0d0d01acaa890f04307d57a020403afc96",
+    "StandardGeneration": "a3addc725c08840b202fb5418d68f92ae97b3ba854df77cd036ef2a6c4786676",
+    "StructuredGeneration": "9cfa3010b91b6fdeff95aaee24e12deaf5720b15788a7fce87325c822139bf23",
+    "CitationGeneration": "a8772dd05dac670c67cb7b906c5bc963edc55a728d4ca4b1141ab78291858029",
 }
 
 _EXPECTED_CONSTANT_HASHES = {
@@ -103,3 +107,29 @@ def test_deep_research_does_not_reuse_the_generation_prompts():
     # and it is exactly what the existing grounded prompts forbid.
     assert "derive" in deep_prompts.DEEP_SYNTHESIS_PROMPT.lower()
     assert "do not use outside knowledge" in deep_prompts.DEEP_SYNTHESIS_PROMPT.lower()
+
+
+def test_every_answering_prompt_scopes_the_answer_to_the_question():
+    """A filtered question answered without its filter is wrong, not verbose.
+
+    "Who chaired two or more committees?" was returning everyone found chairing
+    anything, with the one-committee names presented as supporting context.
+    """
+    from packages.deep_research import prompts as deep_prompts
+
+    # Prompts are hand-wrapped, so compare against whitespace-normalised text rather
+    # than tying the assertion to where the lines happen to break.
+    def flat(text: str) -> str:
+        return " ".join(text.split())
+
+    for name, cls in _STRATEGIES.items():
+        rendered = flat(
+            cls(config={})._build_prompt(_QUERY, _CONTEXT_BLOCK, _CONVERSATION_BLOCK)
+        )
+        assert "only items that satisfy it" in rendered, f"{name} lost the scope rule"
+        assert "insufficient and then answer anyway" in rendered, name
+
+    synthesis = flat(deep_prompts.DEEP_SYNTHESIS_PROMPT)
+    assert "only items that satisfy it" in synthesis
+    assert "how many qualify" in synthesis
+    assert "insufficient and then answer anyway" in synthesis

@@ -74,7 +74,12 @@
   --secondary: rgb(22, 26, 32);
   --secondary-foreground: rgb(225, 228, 232);
   --muted: rgb(20, 22, 28);
-  --muted-foreground: rgb(110, 118, 130);
+  /* Secondary text carries ~120 usages across the UI. At rgb(110,118,130) it scored
+     3.8-4.3:1 against the surfaces it sits on, below the 4.5:1 WCAG AA floor, so most
+     of the interface's supporting copy was genuinely hard to read. This lands at
+     7.3-8.3:1 while staying clearly dimmer than --foreground (15.5:1), so the
+     hierarchy between primary and secondary text is preserved. */
+  --muted-foreground: rgb(160, 168, 180);
   --accent: rgb(30, 18, 8);
   --accent-foreground: rgb(255, 140, 50);
   --destructive: rgb(239, 68, 68);

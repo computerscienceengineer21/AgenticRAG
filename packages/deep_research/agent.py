@@ -16,6 +16,7 @@ it terminates even if the planner keeps asking for more work.
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 import uuid
 from collections.abc import Sequence
@@ -69,6 +70,19 @@ logger = structlog.get_logger(__name__)
 
 # Rendered into prompts when a section has nothing in it yet.
 _NONE_YET = "(nothing yet)"
+
+# Placeholder the synthesis prompt asks the model to leave where a computed figure
+# belongs. Angle brackets rather than braces because the prompt is a .format()
+# template and brace tokens would be mangled during rendering.
+_RESULT_TOKEN_RE = re.compile(r"<<\s*RESULT\s*>>", re.IGNORECASE)
+
+# Models sometimes write the schema field name where the figure belongs, producing
+# "the total ... is computation". Only matched after a copula, so ordinary prose such
+# as "the computation of interest" is left alone.
+_FIELD_NAME_AS_PLACEHOLDER_RE = re.compile(
+    r"\b(is|was|are|were|totals?|equals?|comes to|amounts to)\s+computation\b",
+    re.IGNORECASE,
+)
 
 
 class DeepResearchAgent(BaseAgent):
@@ -590,6 +604,43 @@ class DeepResearchAgent(BaseAgent):
     # Helpers
     # ------------------------------------------------------------------
 
+    def _apply_computed_result(self, answer: str, report: dict[str, Any]) -> str:
+        """Substitute the computed figure into the answer sentence.
+
+        The prompt asks for ``<<RESULT>>`` where the number belongs, because the model
+        must not compute it. Two failure modes are handled explicitly, since both
+        reached users:
+
+        - The placeholder is left unsubstituted, so the answer reads "… is <<RESULT>>".
+        - The model writes a word like "computation" instead of the token, so the
+          answer reads "… is computation" with the real figure nowhere in sight.
+
+        The first is fixed by substituting; the second by appending the figure, since
+        arbitrary prose cannot be reliably repaired but the number must still appear.
+        """
+        text = answer or ""
+        result = report.get("result")
+
+        if report.get("computed") and result:
+            if _RESULT_TOKEN_RE.search(text):
+                return _RESULT_TOKEN_RE.sub(lambda _m: str(result), text)
+            # Observed failure: the model names the schema field instead of using the
+            # token, yielding "the total … is computation". Where a value follows a
+            # copula, that word is standing in for the figure, so substitute it.
+            if _FIELD_NAME_AS_PLACEHOLDER_RE.search(text):
+                self.logger.info("computed_result_replaced_field_name", result=result)
+                return _FIELD_NAME_AS_PLACEHOLDER_RE.sub(
+                    lambda m: f"{m.group(1)} {result}", text
+                )
+            self.logger.info("computed_result_appended_no_placeholder", result=result)
+            body = text.strip().rstrip(".")
+            return f"{body}. Computed total: {result}." if body else str(result)
+
+        # No usable result: a bare token must never surface to the reader.
+        if _RESULT_TOKEN_RE.search(text):
+            return _RESULT_TOKEN_RE.sub("a figure that could not be computed", text)
+        return text
+
     def _compute_derivation(
         self, synthesis: DeepSynthesis
     ) -> tuple[str | None, dict[str, Any]]:
@@ -675,9 +726,12 @@ class DeepResearchAgent(BaseAgent):
     ) -> GenerationResult:
         """Shape the deep answer exactly like the normal generation path."""
         source_chunk_ids = self._fmt._resolve_source_chunk_ids(synthesis.source_chunks, evidence)
-        answer_text = self._fmt._finalize_answer_text(synthesis.answer, chunks=evidence)
-        # Compute first, then resolve chunk ids to page citations in the result.
+        # Compute first: the answer sentence carries a placeholder for the figure.
         computed, computation_report = self._compute_derivation(synthesis)
+        answer_text = self._fmt._finalize_answer_text(
+            self._apply_computed_result(synthesis.answer, computation_report),
+            chunks=evidence,
+        )
         derivation = self._finalize_derivation(computed, evidence)
         return GenerationResult(
             text=answer_text,
