@@ -559,3 +559,300 @@ def test_one_table_cannot_crowd_out_every_other_chunk(fees_artifact: str):
     # The computed answer stays first, and unrelated evidence survives.
     assert result.data[0].metadata["content_type"] == "table_query_result"
     assert any(c.id == "prose" for c in result.data)
+
+
+# ---------------------------------------------------------------------------
+# Execution Inspector detail
+# ---------------------------------------------------------------------------
+
+
+def _run_with_context(agent, payload, context):
+    return asyncio.run(agent._execute_internal(AgentInput(data=payload), context, None))
+
+
+def _debug_context(plan_step_id: str | None = None):
+    context = ExecutionContext()
+    context.metadata["capture_step_details"] = True
+    if plan_step_id:
+        context.metadata["current_step_id"] = plan_step_id
+    return context
+
+
+def test_the_step_detail_carries_the_sql_and_the_rows_it_returned(fees_artifact: str):
+    """The SQL and its result set previously reached only the server log."""
+    from packages.core.step_details import collected_step_details
+
+    agent, _llm = _agent("SELECT AVG(fee) AS avg_fee FROM tbl")
+    context = _debug_context()
+
+    _run_with_context(
+        agent,
+        {"query": "what is the average fee?", "context": [_schema_chunk(fees_artifact)]},
+        context,
+    )
+
+    details = collected_step_details(context)
+    assert [entry["step_id"] for entry in details] == ["table-query"]
+    sections = {section["title"]: section for section in details[0]["sections"]}
+
+    assert "SELECT AVG(fee)" in sections["SQL fired"]["content"]
+    assert sections["SQL fired"]["kind"] == "code"
+    # The prompt is recorded before the call, so it survives a failed generation.
+    assert "SQL prompt" in sections
+    rows = sections["Rows returned"]
+    assert rows["kind"] == "table"
+    assert rows["columns"] == ["avg_fee"]
+    assert rows["row_count"] == 1
+
+
+def test_no_step_detail_is_recorded_without_the_capture_flag(fees_artifact: str):
+    from packages.core.step_details import collected_step_details
+
+    agent, _llm = _agent("SELECT AVG(fee) AS avg_fee FROM tbl")
+    context = ExecutionContext()
+
+    _run_with_context(
+        agent,
+        {"query": "what is the average fee?", "context": [_schema_chunk(fees_artifact)]},
+        context,
+    )
+
+    assert collected_step_details(context) == []
+
+
+def test_the_table_step_reports_its_duration(fees_artifact: str):
+    """Every other emitter sends duration_ms; this one used to omit it, so the
+    timeline row showed no timing at all."""
+    events: List[dict] = []
+
+    async def listener(event: dict) -> None:
+        events.append(event)
+
+    agent, _llm = _agent("SELECT AVG(fee) AS avg_fee FROM tbl")
+    context = ExecutionContext()
+    context.metadata["step_listener"] = listener
+
+    _run_with_context(
+        agent,
+        {"query": "what is the average fee?", "context": [_schema_chunk(fees_artifact)]},
+        context,
+    )
+
+    complete = [event for event in events if event["type"] == "step_complete"]
+    assert len(complete) == 1
+    assert isinstance(complete[0]["duration_ms"], int)
+
+
+def test_the_agent_contributes_to_the_plan_step_row_rather_than_making_its_own(
+    fees_artifact: str,
+):
+    """The orchestrator already emits a row for this agent. Emitting under a
+    private id produced two timeline rows describing the same query."""
+    from packages.core.step_details import collected_step_details
+
+    events: List[dict] = []
+
+    async def listener(event: dict) -> None:
+        events.append(event)
+
+    agent, _llm = _agent("SELECT AVG(fee) AS avg_fee FROM tbl")
+    context = _debug_context(plan_step_id="plan-step-7")
+    context.metadata["step_listener"] = listener
+
+    _run_with_context(
+        agent,
+        {"query": "what is the average fee?", "context": [_schema_chunk(fees_artifact)]},
+        context,
+    )
+
+    # Detail and events alike land on the orchestrator's row, not a second one.
+    details = collected_step_details(context)
+    assert [entry["step_id"] for entry in details] == ["plan-step-7"]
+    assert {event["step_id"] for event in events} == {"plan-step-7"}
+
+    sections = {section["title"]: section for section in details[0]["sections"]}
+    assert "SELECT AVG(fee)" in sections["SQL fired"]["content"]
+    assert sections["Rows returned"]["columns"] == ["avg_fee"]
+    assert sections["Rows returned"]["row_count"] == 1
+
+
+def test_the_agent_does_not_rename_the_row_it_joins(fees_artifact: str):
+    """A second name for the same work is what produced two rows. The agent
+    contributes detail; the orchestrator's label stands."""
+    events: List[dict] = []
+
+    async def listener(event: dict) -> None:
+        events.append(event)
+
+    agent, _llm = _agent("SELECT AVG(fee) AS avg_fee FROM tbl")
+    context = _debug_context(plan_step_id="plan-step-7")
+    context.metadata["step_listener"] = listener
+
+    _run_with_context(
+        agent,
+        {"query": "what is the average fee?", "context": [_schema_chunk(fees_artifact)]},
+        context,
+    )
+
+    assert all("label" not in event for event in events)
+    assert "1 row(s) computed." in {event.get("detail") for event in events}
+
+
+# ---------------------------------------------------------------------------
+# Table profile — the types the model must actually satisfy
+# ---------------------------------------------------------------------------
+
+
+def test_profile_reports_duckdb_types_not_pandas_ones(fees_artifact: str):
+    """The schema chunk says "object"/"str"/"decimal"; DuckDB enforces VARCHAR and
+    DECIMAL. A model given the pandas vocabulary is guessing."""
+    from packages.table_query.engine import profile_table
+
+    profile = profile_table(fees_artifact)
+
+    assert profile.ok
+    types = dict(profile.columns)
+    assert types["city"] == "VARCHAR"
+    assert types["fee"].startswith("DECIMAL") or types["fee"] == "DOUBLE"
+    assert profile.row_count == 4
+
+
+def test_profile_returns_three_sample_rows(fees_artifact: str):
+    from packages.table_query.engine import profile_table
+
+    profile = profile_table(fees_artifact)
+
+    assert len(profile.sample_rows) == 3
+    assert profile.sample_columns[0] == "city"
+    assert profile.sample_rows[0][0] == "Mumbai"
+    # Cells are strings so the payload stays JSON-safe.
+    assert all(isinstance(cell, str) for row in profile.sample_rows for cell in row)
+
+
+def test_a_column_with_a_footnote_marker_stays_varchar(tmp_path: Path):
+    """The real-world failure: one "2*" cell keeps the whole column text, so
+    comparing it to a bare number is a binder error."""
+    from packages.table_query.engine import profile_table
+
+    import pandas as pd
+
+    frame = build_frame(["meetings_held", "meetings_attended"], [["2*", "1"], ["2", "2"]])
+    path = tmp_path / "csr.parquet"
+    frame.to_parquet(path, index=False)
+
+    types = dict(profile_table(str(path)).columns)
+    assert types["meetings_held"] == "VARCHAR"
+    assert types["meetings_attended"] != "VARCHAR"
+
+
+def test_profiling_an_unreadable_table_reports_instead_of_raising():
+    """A broken artifact must degrade to ordinary retrieval, not fail the query."""
+    from packages.table_query.engine import profile_table
+
+    profile = profile_table("/nonexistent/table.parquet")
+
+    assert profile.ok is False
+    assert profile.error
+    assert profile.columns == []
+
+
+# ---------------------------------------------------------------------------
+# SQL prompt
+# ---------------------------------------------------------------------------
+
+
+def test_the_prompt_states_every_column_type_and_shows_the_data(fees_artifact: str):
+    from packages.table_query.engine import profile_table
+    from packages.table_query.prompts import build_sql_prompt
+
+    prompt = build_sql_prompt("average fee?", "Queryable table: Fees", profile_table(fees_artifact))
+
+    assert "city: VARCHAR" in prompt
+    assert "Actual column types in DuckDB" in prompt
+    assert "First 3 row(s) of the table:" in prompt
+    assert "Mumbai" in prompt
+    # The rule that would have prevented the binder error.
+    assert "TRY_CAST" in prompt
+
+
+def test_the_prompt_is_unchanged_when_there_is_no_usable_profile(fees_artifact: str):
+    """A table that could not be profiled must not degrade the prompt."""
+    from packages.table_query.engine import TableProfile
+    from packages.table_query.prompts import build_sql_prompt
+
+    without = build_sql_prompt("average fee?", "Queryable table: Fees")
+    failed = build_sql_prompt(
+        "average fee?", "Queryable table: Fees", TableProfile(error="boom")
+    )
+
+    assert failed == without
+    assert "Actual column types in DuckDB" not in without
+
+
+# ---------------------------------------------------------------------------
+# Inspector detail on the failure path
+# ---------------------------------------------------------------------------
+
+
+def test_a_failed_query_still_shows_sql_types_sample_and_a_results_note(
+    fees_artifact: str,
+):
+    """The reported bug: on failure the detail collapsed to the error string."""
+    from packages.core.step_details import collected_step_details
+
+    # Valid SQL that binds badly — comparing a text column to a number.
+    agent, _llm = _agent("SELECT city FROM tbl WHERE city > 5")
+    context = _debug_context()
+
+    result = _run_with_context(
+        agent, {"query": "which city?", "context": [_schema_chunk(fees_artifact)]}, context
+    )
+    assert result.metadata["table_query"]["error"]
+
+    sections = {
+        section["title"]: section
+        for section in collected_step_details(context)[0]["sections"]
+    }
+    assert "WHERE city > 5" in sections["SQL fired"]["content"]
+    assert ["city", "VARCHAR"] in sections["Column types"]["rows"]
+    assert sections["Sample rows"]["rows"][0][0] == "Mumbai"
+    # The results block explains itself instead of disappearing.
+    assert sections["Rows returned"]["rows"] == []
+    assert "failed" in sections["Rows returned"]["empty_note"]
+    assert sections["Error"]["content"]
+
+
+def test_a_query_that_matched_nothing_says_so(fees_artifact: str):
+    from packages.core.step_details import collected_step_details
+
+    agent, _llm = _agent("SELECT city FROM tbl WHERE city = 'Atlantis'")
+    context = _debug_context()
+
+    _run_with_context(
+        agent, {"query": "any city?", "context": [_schema_chunk(fees_artifact)]}, context
+    )
+
+    sections = {
+        section["title"]: section
+        for section in collected_step_details(context)[0]["sections"]
+    }
+    assert sections["Rows returned"]["empty_note"] == "The query returned no rows."
+
+
+def test_when_the_model_produces_no_sql_the_detail_explains_why(fees_artifact: str):
+    """`unanswerable` used to leave both the SQL and the reason blank."""
+    from packages.core.step_details import collected_step_details
+
+    agent, _llm = _agent("SELECT 'unanswerable' AS note")
+    context = _debug_context()
+
+    _run_with_context(
+        agent, {"query": "what is the weather?", "context": [_schema_chunk(fees_artifact)]}, context
+    )
+
+    sections = {
+        section["title"]: section
+        for section in collected_step_details(context)[0]["sections"]
+    }
+    assert "unanswerable" in sections["Model output (rejected)"]["content"]
+    assert sections["SQL fired"]["content"] == "The model produced no usable SQL."

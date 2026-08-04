@@ -8,6 +8,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 from packages.core.context import ExecutionContext
+from packages.core.step_details import kv_section, record_step_detail, text_section
 from packages.core.strategies.base import Strategy
 from packages.ingestion.utils.locators import is_word_document
 from packages.ingestion.utils.html_extraction import extract_links_from_markdown
@@ -128,6 +129,54 @@ class GenerationStrategy(Strategy[dict[str, Any], GenerationResult]):
         if not query or not isinstance(query, str):
             raise ValueError("Generation input must include a non-empty 'query' string")
         return query
+
+    def _record_generation_step_detail(
+        self,
+        context: ExecutionContext | None,
+        *,
+        query: str,
+        system_prompt: str,
+        prompt: str,
+        context_block: str,
+        chunks: List[Chunk],
+        result: GenerationResult,
+    ) -> None:
+        """Publish the prompt and its inputs to the Execution Inspector.
+
+        The prompt is a local here and reaches nothing else the UI can read — the
+        tracing path only writes it to OpenTelemetry spans, and
+        ``GenerationResult.metadata`` never carried it. ``context_block`` is
+        recorded rather than the chunk list because the block is what the model
+        actually saw after the character budget in
+        :meth:`_build_context_block` truncated the evidence.
+        """
+        metadata = dict(result.metadata or {})
+        record_step_detail(
+            context,
+            agent_name="GenerationAgent",
+            sections=[
+                kv_section(
+                    "Model",
+                    {
+                        "Model": metadata.get("model") or getattr(self, "model", None),
+                        "Strategy": self.name,
+                        "Provider": "ollama",
+                        "Temperature": metadata.get("temperature"),
+                        "Context chunks": len(chunks),
+                        "Context budget": getattr(self, "max_context_chars", None),
+                        "Context characters sent": len(context_block or ""),
+                        "Confidence": metadata.get("confidence"),
+                        "Missing information": metadata.get("missing_information"),
+                        "Citations": len(result.citations or []),
+                    },
+                ),
+                text_section("Question", query),
+                text_section("System prompt", system_prompt),
+                text_section("User prompt", prompt),
+                text_section("Context block sent to the model", context_block),
+                text_section("Answer", result.text),
+            ],
+        )
 
     @staticmethod
     def _normalize_response_style(value: Any) -> str:
@@ -832,6 +881,18 @@ class StandardGeneration(GenerationStrategy):
             },
         )
         self._record_generation_response(result.text)
+        self._record_generation_step_detail(
+            context,
+            query=query,
+            system_prompt=self._build_system_prompt(
+                allow_markdown_links=allow_links,
+                response_style=response_style,
+            ),
+            prompt=prompt,
+            context_block=context_block,
+            chunks=chunks,
+            result=result,
+        )
         return result
 
     def _build_prompt(self, query: str, context_block: str, conversation_block: str) -> str:
@@ -864,6 +925,30 @@ Question:
 
 Answer:"""
 
+    def _build_system_prompt(
+        self,
+        *,
+        allow_markdown_links: bool,
+        response_style: str,
+    ) -> str:
+        """The system message sent alongside the user prompt.
+
+        Split out of :meth:`_generate_with_llm` so ``execute`` can record the exact
+        instruction the model received without duplicating the literal.
+        """
+        formatting_rule = (
+            "You may include markdown links in the form [label](url) when the user asked for links."
+            if allow_markdown_links
+            else "Respond in plain text only. Do not use markdown formatting (no **, *, #, or code fences)."
+        )
+        return (
+            "You are a grounded RAG assistant. "
+            "Answer only from the provided context. "
+            "If the context is insufficient, say so explicitly. "
+            f"{formatting_rule} "
+            f"{self._response_style_instruction(response_style)}"
+        )
+
     async def _generate_with_llm(
         self,
         prompt: str,
@@ -873,17 +958,9 @@ Answer:"""
         response_style: str = "concise",
     ) -> str:
         """Generate a grounded natural-language response with Ollama."""
-        formatting_rule = (
-            "You may include markdown links in the form [label](url) when the user asked for links."
-            if allow_markdown_links
-            else "Respond in plain text only. Do not use markdown formatting (no **, *, #, or code fences)."
-        )
-        system_prompt = (
-            "You are a grounded RAG assistant. "
-            "Answer only from the provided context. "
-            "If the context is insufficient, say so explicitly. "
-            f"{formatting_rule} "
-            f"{self._response_style_instruction(response_style)}"
+        system_prompt = self._build_system_prompt(
+            allow_markdown_links=allow_markdown_links,
+            response_style=response_style,
         )
         response = await self._ollama_chat(prompt, system_prompt=system_prompt, chunks=chunks)
         return self._finalize_answer_text(
@@ -976,6 +1053,18 @@ class StructuredGeneration(GenerationStrategy):
             },
         )
         self._record_generation_response(result.text)
+        self._record_generation_step_detail(
+            context,
+            query=query,
+            system_prompt=self._build_system_prompt(
+                allow_markdown_links=allow_links,
+                response_style=response_style,
+            ),
+            prompt=prompt,
+            context_block=context_block,
+            chunks=chunks,
+            result=result,
+        )
         return result
 
     def _build_prompt(self, query: str, context_block: str, conversation_block: str) -> str:
@@ -1008,21 +1097,19 @@ Question:
 
 Structured Answer:"""
 
-    async def _generate_with_llm(
+    def _build_system_prompt(
         self,
-        prompt: str,
-        chunks: List[Chunk],
         *,
-        allow_markdown_links: bool = False,
-        response_style: str = "concise",
-    ) -> dict[str, Any]:
-        """Generate a JSON structured response with Ollama."""
+        allow_markdown_links: bool,
+        response_style: str,
+    ) -> str:
+        """The JSON-schema system message. See the base strategy for the rationale."""
         link_rule = (
             "The answer field may include markdown links when the user asked for links."
             if allow_markdown_links
             else "The answer field must be plain text only (no **, *, #, code fences, or URLs)."
         )
-        system_prompt = (
+        return (
             "You are a grounded RAG assistant. "
             "Return ONLY valid JSON. "
             "Use the schema: "
@@ -1033,6 +1120,20 @@ Structured Answer:"""
             "Do not wrap the JSON in markdown. "
             f"{link_rule} "
             f"{self._response_style_instruction(response_style)}"
+        )
+
+    async def _generate_with_llm(
+        self,
+        prompt: str,
+        chunks: List[Chunk],
+        *,
+        allow_markdown_links: bool = False,
+        response_style: str = "concise",
+    ) -> dict[str, Any]:
+        """Generate a JSON structured response with Ollama."""
+        system_prompt = self._build_system_prompt(
+            allow_markdown_links=allow_markdown_links,
+            response_style=response_style,
         )
         response = await self._ollama_chat(prompt, system_prompt=system_prompt, chunks=chunks)
         if not response.strip():
@@ -1155,6 +1256,18 @@ class CitationGeneration(GenerationStrategy):
             },
         )
         self._record_generation_response(result.text)
+        self._record_generation_step_detail(
+            context,
+            query=query,
+            system_prompt=self._build_system_prompt(
+                allow_markdown_links=allow_links,
+                response_style=response_style,
+            ),
+            prompt=prompt,
+            context_block=context_block,
+            chunks=chunks,
+            result=result,
+        )
         return result
 
     def _build_prompt(self, query: str, context_block: str, conversation_block: str) -> str:
@@ -1201,6 +1314,25 @@ Answer:"""
 
         return citations
 
+    def _build_system_prompt(
+        self,
+        *,
+        allow_markdown_links: bool,
+        response_style: str,
+    ) -> str:
+        """The citation system message. See the base strategy for the rationale."""
+        formatting_rule = (
+            "You may include markdown links in the form [label](url) when the user asked for links."
+            if allow_markdown_links
+            else "Respond in plain text only. Do not use markdown formatting (no **, *, #, or code fences)."
+        )
+        return (
+            "You are a grounded RAG assistant. "
+            "Answer using only the provided context and include bracketed chunk ids when relevant. "
+            f"{formatting_rule} "
+            f"{self._response_style_instruction(response_style)}"
+        )
+
     async def _generate_with_llm(
         self,
         prompt: str,
@@ -1210,16 +1342,9 @@ Answer:"""
         response_style: str = "concise",
     ) -> str:
         """Generate a citation-focused answer with Ollama."""
-        formatting_rule = (
-            "You may include markdown links in the form [label](url) when the user asked for links."
-            if allow_markdown_links
-            else "Respond in plain text only. Do not use markdown formatting (no **, *, #, or code fences)."
-        )
-        system_prompt = (
-            "You are a grounded RAG assistant. "
-            "Answer using only the provided context and include bracketed chunk ids when relevant. "
-            f"{formatting_rule} "
-            f"{self._response_style_instruction(response_style)}"
+        system_prompt = self._build_system_prompt(
+            allow_markdown_links=allow_markdown_links,
+            response_style=response_style,
         )
         response = await self._ollama_chat(prompt, system_prompt=system_prompt, chunks=chunks)
         return self._finalize_answer_text(

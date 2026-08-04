@@ -29,6 +29,12 @@ from packages.core.agents.capability import AgentCapability
 from packages.core.context import ExecutionContext
 from packages.core.metrics import MetricsCollector
 from packages.core.registry import ToolRegistry
+from packages.core.step_details import (
+    chunks_section,
+    kv_section,
+    record_step_detail,
+    text_section,
+)
 from packages.core.step_events import emit_step_event
 from packages.deep_research.config import DeepResearchRuntimeConfig
 from packages.deep_research.prompts import (
@@ -390,6 +396,7 @@ class DeepResearchAgent(BaseAgent):
         for sub_question, step_id, outcome in zip(sub_questions, step_ids, results, strict=True):
             hop = HopRecord(question=sub_question.question, reason=sub_question.reason, depth=depth)
 
+            hop_chunks: list[Any] = []
             if isinstance(outcome, BaseException):
                 hop.error = str(outcome)
                 self.logger.warning(
@@ -400,9 +407,32 @@ class DeepResearchAgent(BaseAgent):
                 )
             else:
                 chunks, hop.duration_ms = outcome
+                hop_chunks = list(chunks)
                 hop.chunks_found = len(chunks)
                 hop.new_chunks = self._merge_chunks(evidence, chunks, cfg.max_evidence_chunks)
                 new_total += hop.new_chunks
+
+            record_step_detail(
+                context,
+                step_id=step_id,
+                agent_name="DeepResearchAgent",
+                label=f"Hop {depth} · {sub_question.question}",
+                sections=[
+                    kv_section(
+                        "Hop",
+                        {
+                            "Depth": depth,
+                            "Chunks found": hop.chunks_found,
+                            "New chunks": hop.new_chunks,
+                            "Duration": f"{hop.duration_ms} ms" if hop.duration_ms else None,
+                        },
+                    ),
+                    text_section("Sub-question", sub_question.question),
+                    text_section("Why it was asked", sub_question.reason),
+                    text_section("Error", hop.error),
+                    chunks_section("Passages retrieved", hop_chunks),
+                ],
+            )
 
             report.hops_used += 1
             report.sub_questions.append(hop)
@@ -553,12 +583,32 @@ class DeepResearchAgent(BaseAgent):
             )
             return result
 
+        evidence_block = self._fmt._build_context_block(evidence, cfg.max_context_chars)
         prompt = DEEP_SYNTHESIS_PROMPT.format(
             query=query.text,
-            evidence=self._fmt._build_context_block(evidence, cfg.max_context_chars),
+            evidence=evidence_block,
             known_facts=self._bullets(known_facts),
             style_instruction=self._fmt._response_style_instruction(response_style),
             symbol_instruction=render_symbol_instruction(),
+        )
+        record_step_detail(
+            context,
+            step_id=step_id,
+            agent_name="DeepResearchAgent",
+            label="Deep synthesis",
+            sections=[
+                kv_section(
+                    "Synthesis",
+                    {
+                        "Evidence passages": len(evidence),
+                        "Context budget": cfg.max_context_chars,
+                        "Evidence characters sent": len(evidence_block or ""),
+                        "Known facts": len(known_facts or []),
+                    },
+                ),
+                text_section("System prompt", DEEP_SYNTHESIS_SYSTEM_PROMPT),
+                text_section("Synthesis prompt", prompt),
+            ],
         )
 
         error: str | None = None
@@ -575,6 +625,14 @@ class DeepResearchAgent(BaseAgent):
             # raw UUIDs, which no reader can check against the source.
             computed, _ = self._compute_derivation(synthesis)
             report.derivation = self._finalize_derivation(computed, evidence)
+            record_step_detail(
+                context,
+                step_id=step_id,
+                sections=[
+                    text_section("Answer", result.text),
+                    text_section("Derivation", report.derivation),
+                ],
+            )
         except Exception as exc:
             error = str(exc)
             self.logger.error("deep_research_synthesis_failed", error=error)

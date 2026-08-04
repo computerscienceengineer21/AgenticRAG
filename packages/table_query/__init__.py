@@ -30,6 +30,8 @@ from packages.table_query.catalog import (
 from packages.table_query.engine import (
     RELATION_NAME,
     QueryResult,
+    TableProfile,
+    profile_table,
     result_to_markdown,
     run_table_query,
 )
@@ -42,10 +44,12 @@ __all__ = [
     "SCHEMA_CONTENT_TYPE",
     "SqlNotAllowed",
     "TableArtifact",
+    "TableProfile",
     "TableQueryAgent",
     "classify_columns",
     "infer_primary_key",
     "is_noise_column",
+    "profile_table",
     "render_rows",
     "find_queryable_tables",
     "result_to_markdown",

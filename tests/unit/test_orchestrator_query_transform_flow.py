@@ -219,3 +219,135 @@ async def test_execute_plan_attaches_async_evaluation_payload_to_final_result() 
     assert payload["reranked_chunks"][0]["id"] == "chunk-1"
     assert payload["citations"] == ["chunk-1"]
     assert "RAG combines retrieval with generation." in payload["context_used"]
+
+# ---------------------------------------------------------------------------
+# Execution Inspector detail
+# ---------------------------------------------------------------------------
+
+
+def _inspector_plan() -> tuple[ExecutionPlan, GlobalOrchestrator]:
+    orchestrator = _make_orchestrator()
+
+    retrieval_result = RetrievalResult(
+        chunks=[
+            Chunk(
+                id="chunk-1",
+                content="RAG combines retrieval with generation.",
+                document_id="doc-1",
+                chunk_index=0,
+                metadata={"source": "doc-1.pdf", "page_start": 4},
+            )
+        ],
+        scores=[0.92],
+        metadata={"corpus_id": "corpus-1"},
+    )
+    orchestrator.register_agent(
+        "RetrievalAgent", _RecordingAgent(AgentResult(success=True, data=retrieval_result))
+    )
+    orchestrator.register_agent(
+        "TableQueryAgent",
+        _RecordingAgent(
+            AgentResult(
+                success=True,
+                data=retrieval_result.chunks,
+                metadata={
+                    "table_query": {
+                        "ran": True,
+                        "table_id": "t1",
+                        "sql": "SELECT AVG(fee) FROM tbl",
+                        "row_count": 1,
+                        "truncated": False,
+                    }
+                },
+            )
+        ),
+    )
+    orchestrator.register_agent(
+        "GenerationAgent",
+        _RecordingAgent(
+            AgentResult(
+                success=True,
+                data=GenerationResult(text="RAG is retrieval-augmented generation.", citations=["chunk-1"]),
+            )
+        ),
+    )
+
+    plan = ExecutionPlan()
+    retrieval_step = plan.add_step(agent_name="RetrievalAgent", input_data={"query": "What is RAG?"})
+    table_step = plan.add_step(
+        agent_name="TableQueryAgent",
+        input_data={},
+        dependencies=[retrieval_step.step_id],
+    )
+    plan.add_step(
+        agent_name="GenerationAgent",
+        input_data={"query": "What is RAG?"},
+        dependencies=[table_step.step_id],
+    )
+    return plan, orchestrator
+
+
+@pytest.mark.asyncio
+async def test_execute_plan_publishes_step_details_keyed_by_step_id() -> None:
+    """The inspector matches a detail to a timeline row by step_id, and the
+    timeline ids come from these same plan steps."""
+    plan, orchestrator = _inspector_plan()
+    context = ExecutionContext()
+    context.metadata["capture_step_details"] = True
+
+    result = await orchestrator._execute_plan(
+        plan=plan,
+        workflow_context=WorkflowContext(query=Query(id="q1", text="What is RAG?")),
+        context=context,
+    )
+
+    debug = result.metadata["execution_debug"]
+    details = {entry["step_id"]: entry for entry in debug["step_details"]}
+    assert set(details) == {str(step.step_id) for step in plan.steps}
+    # The same keys the timeline builds its rows from.
+    assert set(details) == {entry["step_id"] for entry in debug["execution_history"]}
+
+    retrieval = {s["title"]: s for s in details[str(plan.steps[0].step_id)]["sections"]}
+    assert retrieval["Retrieved chunks"]["chunks"][0]["score"] == 0.92
+    assert "RAG combines retrieval" in retrieval["Retrieved chunks"]["chunks"][0]["content"]
+
+    table = {s["title"]: s for s in details[str(plan.steps[1].step_id)]["sections"]}
+    assert table["SQL"]["content"] == "SELECT AVG(fee) FROM tbl"
+
+
+@pytest.mark.asyncio
+async def test_execute_plan_records_no_step_details_without_the_capture_flag() -> None:
+    plan, orchestrator = _inspector_plan()
+
+    result = await orchestrator._execute_plan(
+        plan=plan,
+        workflow_context=WorkflowContext(query=Query(id="q1", text="What is RAG?")),
+        context=ExecutionContext(),
+    )
+
+    assert result.metadata["execution_debug"]["step_details"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_step_still_gets_a_detail_entry() -> None:
+    """A step that failed is the one a reader most wants to open."""
+    orchestrator = _make_orchestrator()
+    orchestrator.register_agent(
+        "RetrievalAgent", _RecordingAgent(AgentResult(success=False, data=None, error="store offline"))
+    )
+    plan = ExecutionPlan()
+    step = plan.add_step(agent_name="RetrievalAgent", input_data={"query": "q"})
+
+    context = ExecutionContext()
+    context.metadata["capture_step_details"] = True
+    await orchestrator._execute_plan(
+        plan=plan,
+        workflow_context=WorkflowContext(query=Query(id="q1", text="q")),
+        context=context,
+    )
+
+    from packages.core.step_details import collected_step_details
+
+    details = collected_step_details(context)
+    assert [entry["step_id"] for entry in details] == [str(step.step_id)]
+    assert details[0]["sections"][0]["content"] == "store offline"

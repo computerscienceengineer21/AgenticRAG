@@ -133,6 +133,62 @@ class ExecutionDebugChunk(BaseModel):
     links: List[CitationLink] = Field(default_factory=list)
 
 
+class ExecutionDebugStepChunk(BaseModel):
+    """One evidence passage attached to a step detail, with its score."""
+
+    id: str = ""
+    content: str = ""
+    truncated: bool = False
+    score: Optional[float] = None
+    document_id: Optional[str] = None
+    filename: Optional[str] = None
+    page_start: Optional[int] = None
+
+
+class ExecutionDebugStepKeyValue(BaseModel):
+    """One scalar fact about a step."""
+
+    label: str = ""
+    value: str = ""
+
+
+class ExecutionDebugStepSection(BaseModel):
+    """One renderable block inside a step's detail view.
+
+    ``kind`` discriminates how the playground renders it, so a new agent can
+    publish detail without any frontend change. Only the fields relevant to the
+    kind are populated.
+    """
+
+    kind: str = "text"
+    title: str = ""
+    truncated: bool = False
+    # kind == "text" | "code"
+    content: Optional[str] = None
+    language: Optional[str] = None
+    # kind == "kv"
+    items: List[ExecutionDebugStepKeyValue] = Field(default_factory=list)
+    # kind == "table"
+    columns: List[str] = Field(default_factory=list)
+    rows: List[List[str]] = Field(default_factory=list)
+    row_count: Optional[int] = None
+    empty_note: Optional[str] = Field(
+        None, description="Shown instead of the table when it has no rows"
+    )
+    # kind == "chunks"
+    chunks: List[ExecutionDebugStepChunk] = Field(default_factory=list)
+    total: Optional[int] = None
+
+
+class ExecutionDebugStepDetail(BaseModel):
+    """What one pipeline step actually did, keyed to its timeline row."""
+
+    step_id: str
+    agent_name: Optional[str] = None
+    label: Optional[str] = None
+    sections: List[ExecutionDebugStepSection] = Field(default_factory=list)
+
+
 class ExecutionDebugHistoryEntry(BaseModel):
     """Single orchestration step recorded during query execution."""
 
@@ -199,6 +255,10 @@ class ExecutionDebug(BaseModel):
     semantic_queries: List[str] = Field(default_factory=list)
     retrieved_chunks: List[ExecutionDebugChunk] = Field(default_factory=list)
     reranked_chunks: List[ExecutionDebugChunk] = Field(default_factory=list)
+    step_details: List[ExecutionDebugStepDetail] = Field(
+        default_factory=list,
+        description="Per-step inputs, prompts and outputs for the Execution Inspector",
+    )
     retrieval_backend: Optional[str] = None
     generation_model: Optional[str] = None
     generation_strategy: Optional[str] = None
@@ -373,6 +433,76 @@ def _parse_execution_debug(raw_debug: Any) -> Optional[ExecutionDebug]:
             )
         return history
 
+    def _parse_step_details(raw_details: Any) -> List[ExecutionDebugStepDetail]:
+        if not isinstance(raw_details, list):
+            return []
+        details: List[ExecutionDebugStepDetail] = []
+        for item in raw_details:
+            if not isinstance(item, dict) or not item.get("step_id"):
+                continue
+            sections: List[ExecutionDebugStepSection] = []
+            for raw_section in item.get("sections") or []:
+                if not isinstance(raw_section, dict):
+                    continue
+                sections.append(
+                    ExecutionDebugStepSection(
+                        kind=str(raw_section.get("kind") or "text"),
+                        title=str(raw_section.get("title") or ""),
+                        truncated=bool(raw_section.get("truncated")),
+                        content=str(raw_section["content"])
+                        if raw_section.get("content") is not None
+                        else None,
+                        language=str(raw_section["language"])
+                        if raw_section.get("language")
+                        else None,
+                        items=[
+                            ExecutionDebugStepKeyValue(
+                                label=str(entry.get("label") or ""),
+                                value=str(entry.get("value") or ""),
+                            )
+                            for entry in (raw_section.get("items") or [])
+                            if isinstance(entry, dict)
+                        ],
+                        columns=[str(column) for column in (raw_section.get("columns") or [])],
+                        rows=[
+                            [str(cell) for cell in row]
+                            for row in (raw_section.get("rows") or [])
+                            if isinstance(row, (list, tuple))
+                        ],
+                        row_count=_optional_int(raw_section.get("row_count")),
+                        empty_note=str(raw_section["empty_note"])
+                        if raw_section.get("empty_note")
+                        else None,
+                        chunks=[
+                            ExecutionDebugStepChunk(
+                                id=str(chunk.get("id") or ""),
+                                content=str(chunk.get("content") or ""),
+                                truncated=bool(chunk.get("truncated")),
+                                score=float(chunk["score"])
+                                if chunk.get("score") is not None
+                                else None,
+                                document_id=str(chunk["document_id"])
+                                if chunk.get("document_id")
+                                else None,
+                                filename=str(chunk["filename"]) if chunk.get("filename") else None,
+                                page_start=_optional_int(chunk.get("page_start")),
+                            )
+                            for chunk in (raw_section.get("chunks") or [])
+                            if isinstance(chunk, dict)
+                        ],
+                        total=_optional_int(raw_section.get("total")),
+                    )
+                )
+            details.append(
+                ExecutionDebugStepDetail(
+                    step_id=str(item["step_id"]),
+                    agent_name=str(item["agent_name"]) if item.get("agent_name") else None,
+                    label=str(item["label"]) if item.get("label") else None,
+                    sections=sections,
+                )
+            )
+        return details
+
     def _parse_string_list(raw_values: Any) -> List[str]:
         if not isinstance(raw_values, list):
             return []
@@ -456,6 +586,7 @@ def _parse_execution_debug(raw_debug: Any) -> Optional[ExecutionDebug]:
         semantic_queries=_parse_string_list(raw_debug.get("semantic_queries")),
         retrieved_chunks=_parse_chunks(raw_debug.get("retrieved_chunks")),
         reranked_chunks=_parse_chunks(raw_debug.get("reranked_chunks")),
+        step_details=_parse_step_details(raw_debug.get("step_details")),
         retrieval_backend=str(raw_debug["retrieval_backend"])
         if raw_debug.get("retrieval_backend")
         else None,
@@ -659,6 +790,11 @@ def _build_query_and_context(
     context.add_metadata("request_id", getattr(http_request.state, "request_id", ""))
     context.add_metadata("response_id", getattr(http_request.state, "response_id", ""))
     context.add_metadata("corpus_source_kind", "durable_store_only")
+    # Prompts and result sets are only collected when the caller asked for debug
+    # output — they are large and have no place in a production response.
+    context.add_metadata(
+        "capture_step_details", bool(request.parameters.get("include_debug"))
+    )
     if request.corpus_id:
         context.add_metadata("corpus_id", str(request.corpus_id))
     if request.document_id:

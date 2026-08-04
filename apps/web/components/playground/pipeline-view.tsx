@@ -1,9 +1,10 @@
 "use client";
 
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ScanText, Sparkles, Wand2 } from "lucide-react";
 
 import { ExecutionSteps } from "@/components/playground/execution-steps";
+import { StepDetailDialog } from "@/components/playground/step-detail-dialog";
 import { formatLatency } from "@/lib/format";
 import { selectRetrievalChunks } from "@/lib/execution-debug";
 import { buildStepTimingEntries } from "@/lib/pipeline-steps";
@@ -345,6 +346,14 @@ export function PipelineView() {
 
   const steps = useMemo(() => selectedRun?.steps ?? [], [selectedRun]);
 
+  const [openStepIndex, setOpenStepIndex] = useState<number | null>(null);
+
+  // Switching runs would otherwise leave the dialog pointed at an index that
+  // belongs to a different timeline.
+  useEffect(() => {
+    setOpenStepIndex(null);
+  }, [selectedQueryRunId]);
+
   const { chunks: retrievalChunkSource, rerankingRan } = useMemo(
     () => selectRetrievalChunks(debug, steps),
     [debug, steps],
@@ -373,6 +382,7 @@ export function PipelineView() {
         </p>
         <p className="mt-0.5 text-[12px] text-muted-foreground">
           Timeline, runtime metadata, retrieval evidence, and transformed query.
+          Select a step to inspect its inputs and outputs.
         </p>
       </div>
 
@@ -394,7 +404,11 @@ export function PipelineView() {
               <div className="pr-2">
                 {deepResearch ? <DeepResearchPanel deep={deepResearch} /> : null}
                 {steps.length ? (
-                  <ExecutionSteps steps={steps} />
+                  <ExecutionSteps
+                    steps={steps}
+                    onSelectStep={setOpenStepIndex}
+                    selectedIndex={openStepIndex ?? undefined}
+                  />
                 ) : (
                   <EmptyState
                     label="No traces available"
@@ -530,6 +544,16 @@ export function PipelineView() {
           </TabsContent>
         </Tabs>
       </div>
+
+      {openStepIndex != null ? (
+        <StepDetailDialog
+          steps={steps}
+          index={openStepIndex}
+          debug={debug}
+          onIndexChange={setOpenStepIndex}
+          onClose={() => setOpenStepIndex(null)}
+        />
+      ) : null}
     </div>
   );
 }

@@ -15,6 +15,7 @@ can sit unconditionally in the plan and cost a function call on prose questions.
 
 from __future__ import annotations
 
+import time
 import uuid
 from typing import Any, Dict, List, Optional
 
@@ -25,6 +26,14 @@ from packages.core.agents.capability import AgentCapability
 from packages.core.context import ExecutionContext
 from packages.core.metrics import MetricsCollector
 from packages.core.registry import ToolRegistry
+from packages.core.step_details import (
+    code_section,
+    current_step_id,
+    kv_section,
+    record_step_detail,
+    table_section,
+    text_section,
+)
 from packages.core.step_events import emit_step_event
 from packages.observability.decorators import trace_agent
 from packages.retrieval.query_transform.llm.base import BaseLLMClient
@@ -35,6 +44,8 @@ from packages.table_query.catalog import CatalogEntry, find_queryable_tables
 from packages.table_query.engine import (
     QueryResult,
     RELATION_NAME,
+    TableProfile,
+    profile_table,
     result_to_markdown,
     run_table_query,
 )
@@ -43,6 +54,10 @@ from packages.table_query.prompts import build_sql_prompt
 logger = structlog.get_logger(__name__)
 
 _UNANSWERABLE = "unanswerable"
+
+# Shared by the timeline event and the detail payload so a click on this row
+# finds the SQL and the rows it returned.
+_STEP_ID = "table-query"
 
 
 class TableQueryAgent(BaseAgent):
@@ -128,23 +143,32 @@ class TableQueryAgent(BaseAgent):
             )
 
         entry = tables[0]
+        step_id = self._step_id(context)
         await emit_step_event(
             context,
             {
                 "type": "step_start",
                 "agent_name": self.name,
-                "step_id": "table-query",
-                "label": "Table query",
+                "step_id": step_id,
+                # No label: the orchestrator already named this row, and a second
+                # name for the same work is what produced two rows. The detail is
+                # the part worth contributing — it says what is being queried.
                 "detail": f"Querying {entry.caption or 'a table'} with SQL.",
             },
         )
+        started = time.perf_counter()
 
-        sql = await self._generate_sql(question, entry)
+        # Read once, before generation: the model needs the real DuckDB types to
+        # write a valid comparison, and the inspector shows the same profile so a
+        # reader sees exactly what the model was told.
+        profile = profile_table(entry.artifact_path)
+        sql = await self._generate_sql(question, entry, context, profile)
         result = (
             run_table_query(entry.artifact_path, sql)
             if sql
             else QueryResult(error="No SQL was produced.")
         )
+        duration_ms = int((time.perf_counter() - started) * 1000)
 
         report: Dict[str, Any] = {
             "ran": True,
@@ -156,19 +180,51 @@ class TableQueryAgent(BaseAgent):
         if not result.ok:
             report["error"] = result.error
 
+        self._record_detail(
+            context,
+            [
+                # Never allowed to vanish: on the "no SQL was produced" path both
+                # `result.sql` and `sql` are empty, and a step detail that shows
+                # neither the query nor a reason is useless.
+                code_section(
+                    "SQL fired",
+                    result.sql or sql or "The model produced no usable SQL.",
+                ),
+                kv_section(
+                    "Result",
+                    {
+                        "Rows returned": result.row_count,
+                        "Result truncated": result.truncated,
+                        "Duration": f"{duration_ms} ms",
+                    },
+                ),
+                table_section(
+                    "Rows returned",
+                    result.columns,
+                    result.rows,
+                    empty_note=(
+                        "The query returned no rows."
+                        if result.ok
+                        else "The query failed before returning any rows — see Error below."
+                    ),
+                ),
+                text_section("Error", result.error),
+            ],
+        )
+
         await emit_step_event(
             context,
             {
                 "type": "step_complete",
                 "agent_name": self.name,
-                "step_id": "table-query",
-                "label": "Table query",
+                "step_id": step_id,
                 "detail": (
                     f"{result.row_count} row(s) computed."
                     if result.ok
                     else "Falling back to the retrieved text."
                 ),
                 "success": bool(result.ok),
+                "duration_ms": duration_ms,
                 **({"error": result.error} if not result.ok else {}),
             },
         )
@@ -241,6 +297,30 @@ class TableQueryAgent(BaseAgent):
             return True
 
     @staticmethod
+    def _step_id(context: ExecutionContext | None) -> str:
+        """The one timeline row this agent's work belongs to.
+
+        The orchestrator already emits a plan-step row for this agent, so emitting
+        under a private id produced two rows describing the same query. Everything
+        — events and detail alike — goes to the orchestrator's row; the private id
+        is only the fallback for running the agent outside a plan.
+        """
+        return current_step_id(context) or _STEP_ID
+
+    def _record_detail(
+        self,
+        context: ExecutionContext | None,
+        sections: List[Any],
+    ) -> None:
+        """Publish detail to this agent's timeline row."""
+        record_step_detail(
+            context,
+            step_id=self._step_id(context),
+            agent_name=self.name,
+            sections=sections,
+        )
+
+    @staticmethod
     def _chunks_from(payload: Dict[str, Any]) -> List[Any]:
         for key in ("context", "chunks"):
             value = payload.get(key)
@@ -256,9 +336,50 @@ class TableQueryAgent(BaseAgent):
         text = getattr(query, "text", None)
         return text.strip() if isinstance(text, str) else ""
 
-    async def _generate_sql(self, question: str, entry: CatalogEntry) -> Optional[str]:
+    async def _generate_sql(
+        self,
+        question: str,
+        entry: CatalogEntry,
+        context: ExecutionContext | None = None,
+        profile: TableProfile | None = None,
+    ) -> Optional[str]:
         """Ask the model for one SQL statement over the table's schema."""
-        prompt = build_sql_prompt(question, entry.prompt_schema())
+        prompt = build_sql_prompt(question, entry.prompt_schema(), profile)
+        # Recorded before the call so the inspector shows the prompt, the types
+        # and the data even when generation fails and no SQL ever exists.
+        self._record_detail(
+            context,
+            [
+                kv_section(
+                    "Table",
+                    {
+                        "Caption": entry.caption,
+                        "Table id": entry.table_id,
+                        "Document": entry.document_id,
+                        "Page": entry.page,
+                        "Rows": profile.row_count if profile and profile.ok else None,
+                    },
+                ),
+                table_section(
+                    "Column types",
+                    ["Column", "DuckDB type"],
+                    [[name, dtype] for name, dtype in (profile.columns if profile else [])],
+                    empty_note=(
+                        f"The table could not be profiled: {profile.error}"
+                        if profile and profile.error
+                        else "No column types were read from the table."
+                    ),
+                ),
+                table_section(
+                    "Sample rows",
+                    profile.sample_columns if profile else None,
+                    profile.sample_rows if profile else None,
+                    empty_note="No sample rows could be read from the table.",
+                ),
+                code_section("Schema given to the model", entry.prompt_schema(), language="text"),
+                text_section("SQL prompt", prompt),
+            ],
+        )
         try:
             response = await self.llm.complete(
                 prompt,
@@ -269,10 +390,24 @@ class TableQueryAgent(BaseAgent):
             )
         except Exception as exc:
             logger.warning("table_query_sql_generation_failed", error=str(exc))
+            self._record_detail(
+                context, [text_section("SQL generation failed", str(exc))]
+            )
             return None
 
         sql = (getattr(response, "content", "") or "").strip()
         if not sql or _UNANSWERABLE in sql.lower():
+            # The rejected text is the only explanation of why no query ran, so
+            # it is shown rather than silently dropped.
+            self._record_detail(
+                context,
+                [
+                    text_section(
+                        "Model output (rejected)",
+                        sql or "The model returned nothing.",
+                    )
+                ],
+            )
             return None
         return sql
 

@@ -49,6 +49,100 @@ class QueryResult:
         return len(self.rows)
 
 
+@dataclass
+class TableProfile:
+    """What a table actually looks like to DuckDB, read at query time.
+
+    The schema chunk written at ingest describes columns in *pandas* vocabulary
+    (``str``, ``object``, ``decimal``), and omits identifier/timestamp columns from
+    both its dtype listing and its sample rows. SQL is executed by DuckDB, so a
+    model told a column is ``str`` still has to guess whether that means ``VARCHAR``
+    — and comparing a ``VARCHAR`` to a bare number is a binder error, not a wrong
+    answer. This profile is read from the artifact itself and names every column in
+    the vocabulary the query must satisfy.
+    """
+
+    columns: List[tuple[str, str]] = field(default_factory=list)
+    sample_columns: List[str] = field(default_factory=list)
+    sample_rows: List[List[str]] = field(default_factory=list)
+    row_count: int = 0
+    error: Optional[str] = None
+
+    @property
+    def ok(self) -> bool:
+        return self.error is None
+
+
+def _sandboxed_connection(artifact_path: str) -> Any:
+    """Open an in-memory DuckDB with the artifact registered as ``tbl``.
+
+    One-way sandbox: DuckDB will not let ``enable_external_access`` be turned back
+    on for the life of the connection, so the registered frame is the only data
+    reachable from SQL.
+    """
+    import duckdb
+
+    frame = _load_artifact(artifact_path)
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("SET enable_external_access=false")
+        con.register(RELATION_NAME, frame)
+    except Exception:
+        con.close()
+        raise
+    return con
+
+
+def profile_table(artifact_path: str, *, limit: int = 3) -> TableProfile:
+    """Describe a table artifact: DuckDB column types and a few sample rows.
+
+    Used for two things that must agree — the SQL prompt and the Execution
+    Inspector — so a reader sees exactly the evidence the model was given.
+
+    Failures are returned rather than raised, matching :func:`run_table_query`:
+    an unreadable table degrades the feature to ordinary retrieval instead of
+    failing the whole query.
+
+    Args:
+        artifact_path: Parquet (or CSV) file holding the table.
+        limit: How many sample rows to read.
+
+    Returns:
+        A :class:`TableProfile`; check ``ok`` before trusting its contents.
+    """
+    try:
+        con = _sandboxed_connection(artifact_path)
+    except Exception as exc:
+        message = str(exc).splitlines()[0][:300]
+        logger.warning("table_profile_failed", path=artifact_path, error=message)
+        return TableProfile(error=message)
+
+    try:
+        described = con.execute(f"DESCRIBE SELECT * FROM {RELATION_NAME}").fetchall()
+        columns = [(str(row[0]), str(row[1])) for row in described]
+
+        cursor = con.execute(f"SELECT * FROM {RELATION_NAME} LIMIT {int(limit)}")
+        sample_columns = [d[0] for d in (cursor.description or [])]
+        sample_rows = [
+            ["" if cell is None else str(cell) for cell in row] for row in cursor.fetchall()
+        ]
+
+        row_count = int(con.execute(f"SELECT count(*) FROM {RELATION_NAME}").fetchone()[0])
+    except Exception as exc:
+        message = str(exc).splitlines()[0][:300]
+        logger.warning("table_profile_failed", path=artifact_path, error=message)
+        return TableProfile(error=message)
+    finally:
+        con.close()
+
+    return TableProfile(
+        columns=columns,
+        sample_columns=sample_columns,
+        sample_rows=sample_rows,
+        row_count=row_count,
+    )
+
+
 def _load_artifact(path: str) -> Any:
     """Read a table artifact into a DataFrame."""
     import pandas as pd
@@ -99,18 +193,12 @@ def run_table_query(
         return QueryResult(sql=sql, error=str(exc))
 
     try:
-        import duckdb
-
-        frame = _load_artifact(artifact_path)
-        con = duckdb.connect(":memory:")
+        con = _sandboxed_connection(artifact_path)
         # DuckDB has no statement_timeout setting (that is Postgres); the
         # supported way to bound a query is to interrupt the connection.
         watchdog = threading.Timer(max(0.1, float(timeout_s)), con.interrupt)
         watchdog.daemon = True
         try:
-            # One-way sandbox: DuckDB will not let this be turned back on.
-            con.execute("SET enable_external_access=false")
-            con.register(RELATION_NAME, frame)
             logger.info("table_query_executing", sql=validated.sql[:400])
             watchdog.start()
             cursor = con.execute(validated.sql)

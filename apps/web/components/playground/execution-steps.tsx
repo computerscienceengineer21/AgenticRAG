@@ -11,6 +11,9 @@ type ExecutionStepsProps = {
   steps: PipelineStep[];
   compact?: boolean;
   className?: string;
+  /** Opens the step's detail view. Rows stay inert when omitted. */
+  onSelectStep?: (index: number) => void;
+  selectedIndex?: number;
 };
 
 function StepIcon({ status }: { status: PipelineStep["status"] }) {
@@ -48,7 +51,11 @@ export function ExecutionSteps({
   steps,
   compact = false,
   className,
+  onSelectStep,
+  selectedIndex,
 }: ExecutionStepsProps) {
+  const Content = onSelectStep ? "button" : "div";
+
   return (
     <div className={cn("space-y-0", className)}>
       {steps.map((step, index) => {
@@ -86,10 +93,18 @@ export function ExecutionSteps({
               )}
             </div>
 
-            {/* Content */}
-            <div
+            {/* Content — a button when the caller wants the detail view, so the
+                row is reachable by Tab and opens with Enter or Space. */}
+            <Content
+              {...(onSelectStep
+                ? {
+                    type: "button" as const,
+                    onClick: () => onSelectStep(index),
+                    "aria-haspopup": "dialog" as const,
+                  }
+                : {})}
               className={cn(
-                "min-w-0 flex-1 rounded-lg border",
+                "min-w-0 flex-1 rounded-lg border text-left",
                 compact ? "mb-2 px-3 py-2" : "mb-3 px-4 py-3",
                 step.status === "active"
                   ? "border-primary/20 bg-primary/5"
@@ -98,6 +113,9 @@ export function ExecutionSteps({
                     : step.status === "failed"
                       ? "border-destructive/20 bg-destructive/5"
                       : "border-border bg-muted/30",
+                onSelectStep &&
+                  "cursor-pointer transition-colors hover:border-primary/30 hover:bg-primary/5 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary",
+                selectedIndex === index && "border-primary/40 bg-primary/10",
               )}
             >
               <div className="flex items-start justify-between gap-3">
@@ -132,7 +150,7 @@ export function ExecutionSteps({
                   )}
                 </div>
               </div>
-            </div>
+            </Content>
           </div>
         );
       })}

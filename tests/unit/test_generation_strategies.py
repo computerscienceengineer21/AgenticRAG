@@ -532,3 +532,110 @@ def test_chunk_ids_in_answer_text_become_page_citations():
         chunks=[_chunk_with(filename="annual-report.pdf", page_start=13, page_end=13)],
     )
     assert cleaned == "Profit rose [annual-report.pdf p. 13]."
+
+
+# ---------------------------------------------------------------------------
+# Execution Inspector detail
+# ---------------------------------------------------------------------------
+
+
+def _debug_context() -> ExecutionContext:
+    context = ExecutionContext()
+    context.metadata["capture_step_details"] = True
+    context.metadata["current_step_id"] = "generation-step"
+    return context
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("strategy_class", "response_text"), _STRATEGY_CASES)
+async def test_generation_records_its_prompt_for_the_inspector(
+    strategy_class,
+    response_text,
+):
+    """The prompt was a local that reached only OpenTelemetry spans; the
+    playground had no way to see what the model was actually asked."""
+    from packages.core.step_details import collected_step_details
+
+    strategy = strategy_class(config={"model": "test-model"})
+
+    async def fake_chat(prompt, system_prompt=None, chunks=None):
+        return response_text
+
+    strategy._ollama_chat = fake_chat  # type: ignore[method-assign]
+
+    context = _debug_context()
+    chunks = [Chunk(id="c1", content="Vega is a star.", document_id="d1", chunk_index=0)]
+    await strategy.execute(
+        {"query": "what is Vega?", "context": chunks},
+        context,
+    )
+
+    details = collected_step_details(context)
+    assert [entry["step_id"] for entry in details] == ["generation-step"]
+    sections = {section["title"]: section for section in details[0]["sections"]}
+
+    assert sections["Question"]["content"] == "what is Vega?"
+    assert "grounded RAG assistant" in sections["System prompt"]["content"]
+    # The user prompt embeds the context block, so the evidence the model saw is
+    # recoverable from the recording alone.
+    assert "Vega is a star." in sections["User prompt"]["content"]
+    assert "Vega is a star." in sections["Context block sent to the model"]["content"]
+    assert sections["Answer"]["content"] == "answer"
+    assert {"label": "Model", "value": "test-model"} in sections["Model"]["items"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("strategy_class", "response_text"), _STRATEGY_CASES)
+async def test_generation_records_nothing_without_the_capture_flag(
+    strategy_class,
+    response_text,
+):
+    from packages.core.step_details import collected_step_details
+
+    strategy = strategy_class(config={"model": "test-model"})
+
+    async def fake_chat(prompt, system_prompt=None, chunks=None):
+        return response_text
+
+    strategy._ollama_chat = fake_chat  # type: ignore[method-assign]
+
+    context = ExecutionContext()
+    context.metadata["current_step_id"] = "generation-step"
+    await strategy.execute(
+        {"query": "what is Vega?", "context": [Chunk(id="c1", content="x", document_id="d1", chunk_index=0)]},
+        context,
+    )
+
+    assert collected_step_details(context) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("strategy_class", "response_text"), _STRATEGY_CASES)
+async def test_the_recorded_system_prompt_is_the_one_that_was_sent(
+    strategy_class,
+    response_text,
+):
+    """The system prompt is built inside _generate_with_llm; recording it from a
+    shared helper is only trustworthy if both paths produce the same string."""
+    from packages.core.step_details import collected_step_details
+
+    strategy = strategy_class(config={"model": "test-model"})
+    sent: dict[str, object] = {}
+
+    async def fake_chat(prompt, system_prompt=None, chunks=None):
+        sent["system_prompt"] = system_prompt
+        return response_text
+
+    strategy._ollama_chat = fake_chat  # type: ignore[method-assign]
+
+    context = _debug_context()
+    await strategy.execute(
+        {"query": "what is Vega?", "context": [Chunk(id="c1", content="x", document_id="d1", chunk_index=0)]},
+        context,
+    )
+
+    sections = {
+        section["title"]: section
+        for section in collected_step_details(context)[0]["sections"]
+    }
+    assert sections["System prompt"]["content"] == sent["system_prompt"]

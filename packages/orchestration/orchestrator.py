@@ -10,6 +10,17 @@ from uuid import UUID
 from packages.core.agents.base import BaseAgent
 from packages.core.context import ExecutionContext
 from packages.core.metrics import MetricsCollector
+from packages.core.step_details import (
+    capture_enabled as capture_step_details_enabled,
+    chunks_section,
+    code_section,
+    collected_step_details,
+    has_step_detail,
+    kv_section,
+    record_step_detail,
+    set_current_step,
+    text_section,
+)
 from packages.core.step_events import emit_step_event as _emit_step_event
 from packages.deep_research.config import DeepResearchRuntimeConfig
 from packages.observability.attributes import SpanAttributes
@@ -518,6 +529,9 @@ class GlobalOrchestrator:
             }
         )
         execution_debug["execution_history"] = list(workflow_context.execution_history)
+        # Refreshed rather than inherited: the hops and the synthesis recorded
+        # their own detail after the single-pass debug payload was assembled.
+        execution_debug["step_details"] = collected_step_details(context)
 
         return AgentResult(
             success=True,
@@ -684,6 +698,10 @@ class GlobalOrchestrator:
                         },
                     )
                     step_started = time.perf_counter()
+                    # Named so that code deeper in the stack — a generation
+                    # strategy holding the prompt, say — can record detail
+                    # against this row without knowing the plan step id.
+                    set_current_step(context, str(step.step_id))
                     result = await agent.execute(agent_input, context)
                     duration_ms = int((time.perf_counter() - step_started) * 1000)
                     self._capture_evaluation_payload(
@@ -693,6 +711,15 @@ class GlobalOrchestrator:
                         result=result,
                         context=context,
                     )
+                    self._capture_step_detail(
+                        step_id=str(step.step_id),
+                        agent_name=step.agent_name,
+                        step_input_data=step_input_data,
+                        result=result,
+                        duration_ms=duration_ms,
+                        context=context,
+                    )
+                    set_current_step(context, None)
                     results[step.step_id] = result
                     step.status = (
                         ExecutionStatus.COMPLETED if result.success else ExecutionStatus.FAILED
@@ -733,6 +760,18 @@ class GlobalOrchestrator:
                 except Exception as e:
                     self.logger.error("step_execution_failed", step_id=step.step_id, error=str(e))
                     step.status = ExecutionStatus.FAILED
+                    # A crashed step is the one the user most wants to open, so it
+                    # gets a detail entry too — the success path cannot record it.
+                    record_step_detail(
+                        context,
+                        step_id=str(step.step_id),
+                        agent_name=step.agent_name,
+                        sections=[
+                            kv_section("Step", {"Agent": step.agent_name, "Status": "failed"}),
+                            text_section("Error", str(e)),
+                        ],
+                    )
+                    set_current_step(context, None)
                     await _emit_step_event(
                         context,
                         {
@@ -784,11 +823,14 @@ class GlobalOrchestrator:
                     "hyde_used": evaluation_payload.get("hyde_used"),
                     "retrieved_chunks": evaluation_payload.get("retrieved_chunks"),
                     "reranked_chunks": evaluation_payload.get("reranked_chunks"),
+                    "retrieval_scores": evaluation_payload.get("retrieval_scores"),
+                    "rerank_scores": evaluation_payload.get("rerank_scores"),
                     "retrieval_backend": evaluation_payload.get("retrieval_backend"),
                     "generation_model": evaluation_payload.get("generation_model"),
                     "generation_strategy": evaluation_payload.get("generation_strategy"),
                     "generation_provider": evaluation_payload.get("generation_provider"),
                     "execution_history": list(workflow_context.execution_history),
+                    "step_details": collected_step_details(context),
                 }
                 final_result.metadata = {
                     **dict(final_result.metadata or {}),
@@ -1108,6 +1150,187 @@ class GlobalOrchestrator:
             if generation_meta.get("strategy"):
                 evaluation_payload["generation_strategy"] = str(generation_meta["strategy"])
             evaluation_payload["generation_provider"] = "ollama"
+
+    def _capture_step_detail(
+        self,
+        *,
+        step_id: str,
+        agent_name: str,
+        step_input_data: Any,
+        result: AgentResult,
+        duration_ms: int,
+        context: Optional[ExecutionContext] = None,
+    ) -> None:
+        """Record what a plan step actually did, for the Execution Inspector.
+
+        Unlike :meth:`_capture_evaluation_payload` this runs on failures too — a
+        step that failed is the one a user most wants to open. Agents that hold
+        detail only they can see (the generation prompt, the table SQL) record it
+        themselves against the same ``step_id``; the two sets are merged.
+        """
+        if not capture_step_details_enabled(context):
+            return
+
+        # Agent, status and duration are already in the dialog header, so this
+        # only carries what the header cannot show.
+        sections: List[Any] = []
+        if not result.success and result.error:
+            sections.append(text_section("Error", result.error))
+
+        output = result.data
+
+        if agent_name == "QueryTransformAgent":
+            sections.append(
+                kv_section(
+                    "Classification",
+                    {
+                        "Retrieval intent": self._enum_text(
+                            getattr(output, "retrieval_intent", None)
+                        ),
+                        "Retrieval strategy": self._enum_text(
+                            getattr(output, "retrieval_strategy", None)
+                        ),
+                        "Expected answer type": self._enum_text(
+                            getattr(output, "expected_answer_type", None)
+                        ),
+                        "Applied tools": getattr(output, "applied_tools", None),
+                    },
+                )
+            )
+            sections.append(
+                text_section("Input query", getattr(step_input_data, "text", None) or step_input_data)
+            )
+            sections.append(text_section("Normalized query", getattr(output, "normalized_query", None)))
+            for title, field in (
+                ("Rewritten queries", "rewritten_queries"),
+                ("Keyword queries", "keyword_queries"),
+                ("Semantic queries", "semantic_queries"),
+                ("Decomposed queries", "decomposed_queries"),
+            ):
+                values = getattr(output, field, None)
+                if isinstance(values, list) and values:
+                    sections.append(text_section(title, "\n".join(str(item) for item in values)))
+            trace = self._compact_transformation_trace(getattr(output, "transformation_trace", None))
+            if trace:
+                sections.append(
+                    text_section(
+                        "Transformation trace",
+                        "\n".join(
+                            f"{entry.get('tool') or 'tool'} — {entry.get('description') or ''}".strip(" —")
+                            for entry in trace
+                        ),
+                    )
+                )
+            sections.append(
+                text_section("Hypothetical document (HyDE)", getattr(output, "hypothetical_document", None))
+            )
+
+        elif agent_name == "RetrievalAgent" and isinstance(output, RetrievalResult):
+            metadata = dict(output.metadata or {})
+            sections.append(
+                kv_section(
+                    "Retrieval",
+                    {
+                        "Query sent": getattr(step_input_data, "text", None),
+                        "Strategy": self._enum_text(
+                            (getattr(step_input_data, "metadata", {}) or {}).get("retrieval_strategy")
+                        ),
+                        "Backend": self._format_retrieval_backend(context),
+                        "Top k": (getattr(step_input_data, "parameters", {}) or {}).get("top_k"),
+                        "Corpus": metadata.get("corpus_id"),
+                        "Chunks returned": len(output.chunks or []),
+                    },
+                )
+            )
+            sections.append(
+                chunks_section("Retrieved chunks", output.chunks, list(output.scores or []))
+            )
+
+        elif agent_name == "ReRankingAgent" and isinstance(output, RetrievalResult):
+            candidates = getattr(step_input_data, "chunks", None)
+            sections.append(
+                kv_section(
+                    "Reranking",
+                    {
+                        "Candidates in": len(candidates or []) if candidates is not None else None,
+                        "Chunks out": len(output.chunks or []),
+                    },
+                )
+            )
+            sections.append(
+                chunks_section("Reranked chunks", output.chunks, list(output.scores or []))
+            )
+
+        elif agent_name == "TableQueryAgent":
+            report = dict((result.metadata or {}).get("table_query") or {})
+            if not report.get("ran"):
+                sections.append(
+                    kv_section(
+                        "Table query",
+                        {"Ran": False, "Reason": report.get("reason") or "no queryable table"},
+                    )
+                )
+            elif not has_step_detail(context, step_id):
+                # Fallback only. When the agent ran it records the schema, the
+                # prompt, the SQL and the returned rows against this same step;
+                # this summary would merely repeat a subset of that.
+                sections.append(
+                    kv_section(
+                        "Table query",
+                        {
+                            "Table": report.get("table_id"),
+                            "Rows returned": report.get("row_count"),
+                            "Result truncated": report.get("truncated"),
+                        },
+                    )
+                )
+                sections.append(code_section("SQL", report.get("sql")))
+                sections.append(text_section("Error", report.get("error")))
+            else:
+                sections.append(
+                    kv_section("Evidence", {"Chunks capped": report.get("chunks_capped")})
+                )
+
+        elif (
+            agent_name == "GenerationAgent"
+            and isinstance(output, GenerationResult)
+            and not has_step_detail(context, step_id)
+        ):
+            # Only reached when the strategy took an early return (no context, no
+            # conversation) and so never recorded its prompt.
+            generation_meta = dict(output.metadata or {})
+            sections.append(
+                kv_section(
+                    "Generation",
+                    {
+                        "Model": generation_meta.get("model"),
+                        "Strategy": generation_meta.get("strategy"),
+                        "Provider": "ollama",
+                        "Temperature": generation_meta.get("temperature"),
+                        "Context chunks": generation_meta.get("num_chunks"),
+                        "Confidence": generation_meta.get("confidence"),
+                        "Missing information": generation_meta.get("missing_information"),
+                        "Citations": len(output.citations or []),
+                    },
+                )
+            )
+            sections.append(text_section("Answer", output.text))
+
+        record_step_detail(
+            context,
+            step_id=step_id,
+            agent_name=agent_name,
+            sections=sections,
+        )
+
+    @staticmethod
+    def _enum_text(value: Any) -> Optional[str]:
+        """Render an enum-or-string field as the plain value the UI should show."""
+        if value is None:
+            return None
+        if hasattr(value, "value"):
+            return str(value.value)
+        return str(value).split(".")[-1]
 
     @staticmethod
     def _serialize_chunks_for_evaluation(
