@@ -21,6 +21,7 @@ from packages.retrieval.query_transform.tools.decomposition import Decomposition
 from packages.retrieval.query_transform.tools.entity_extraction import EntityExtractionTool
 from packages.retrieval.query_transform.tools.temporal_constraint import TemporalConstraintTool
 from packages.retrieval.query_transform.tools.metadata_inference import MetadataInferenceTool
+from packages.retrieval.query_transform.tools.retrieval_planning import RetrievalPlanningTool
 from packages.retrieval.query_transform.tools.retrieval_strategy import RetrievalStrategyTool
 from packages.retrieval.query_transform.tools.hyde import HyDETool
 from packages.retrieval.query_transform.tools.synonym_expansion import SynonymExpansionTool
@@ -37,6 +38,7 @@ __all__ = [
     "EntityExtractionTool",
     "TemporalConstraintTool",
     "MetadataInferenceTool",
+    "RetrievalPlanningTool",
     "RetrievalStrategyTool",
     "HyDETool",
     "SynonymExpansionTool",

@@ -69,6 +69,38 @@ class AnswerType(str, Enum):
     UNKNOWN = "unknown"
 
 
+class PlanStepKind(str, Enum):
+    """What a single step of a retrieval plan does."""
+
+    RETRIEVE = "retrieve"        # Search the corpus for a sub-question
+    TABLE_QUERY = "table_query"  # Compute over a queryable table with SQL
+    DERIVE = "derive"            # Combine figures already gathered
+
+
+class PlanApproach(str, Enum):
+    """How much machinery a query is judged to need.
+
+    Chosen by the planner from real evidence rather than from the query's wording,
+    and mapped to a hop budget by whoever executes the plan.
+    """
+
+    SINGLE_PASS = "single_pass"  # One retrieval; today's pipeline
+    TABLE_FIRST = "table_first"  # The answer is a computation over a table
+    MULTI_STEP = "multi_step"    # A few dependent lookups
+    DEEP = "deep"                # Full research loop with reflection
+
+
+class PresentationLayout(str, Enum):
+    """The shape an answer should take when prose alone undersells it."""
+
+    PROSE = "prose"
+    KPI_ROW = "kpi_row"
+    COMPARISON = "comparison"
+    TREND = "trend"
+    BREAKDOWN = "breakdown"
+    TIMELINE = "timeline"
+
+
 # ---------------------------------------------------------------------------
 # Supporting value objects
 # ---------------------------------------------------------------------------
@@ -123,6 +155,92 @@ class RetrieverHints(BaseModel):
     preferred_document_types: Annotated[List[str], Field(default_factory=list)]
     preferred_sources: Annotated[List[str], Field(default_factory=list)]
     extra: Annotated[Dict[str, Any], Field(default_factory=dict)]
+
+
+class RetrievalPlanStep(BaseModel):
+    """One executable step of a retrieval plan.
+
+    A step says what to *find*, never what the answer is. ``table_id`` must name a
+    table the planner was actually shown; an invented id is rejected upstream rather
+    than passed to a SQL prompt that would then hallucinate a schema for it.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    id: Annotated[str, Field(description="Short identifier other steps can depend on")]
+    kind: PlanStepKind = PlanStepKind.RETRIEVE
+    question: Annotated[
+        str,
+        Field(description="Self-contained question, answerable from the corpus"),
+    ]
+    reason: Annotated[str, Field(default="", description="Why this step is needed")]
+    depends_on: Annotated[
+        List[str],
+        Field(
+            default_factory=list,
+            description="Step ids whose results this step needs — how multi-degree "
+            "querying is expressed",
+        ),
+    ]
+
+    # Retrieval tuning; None means "use the pipeline default".
+    strategy: Optional[RetrievalStrategy] = None
+    top_k: Optional[int] = Field(default=None, ge=1, le=200)
+    metadata_filters: Dict[str, Any] = Field(default_factory=dict)
+
+    # Table steps only.
+    table_id: Optional[str] = Field(
+        default=None,
+        description="Id of a table from the evidence digest, never invented",
+    )
+    table_intent: Optional[str] = Field(
+        default=None,
+        description="What to compute over the table — not the SQL, and not the result",
+    )
+
+
+class PresentationIntent(BaseModel):
+    """Whether this answer deserves more than a paragraph, decided before retrieval.
+
+    Deciding here rather than after generation is what lets the plan gather the data
+    a visual needs — a trend chart is only possible if something went looking for the
+    series in the first place.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    eligible: bool = False
+    layout: PresentationLayout = PresentationLayout.PROSE
+    requested_blocks: Annotated[
+        List[str],
+        Field(default_factory=list, description="Block kinds worth attempting"),
+    ]
+    rationale: str = ""
+
+
+class RetrievalPlan(BaseModel):
+    """The executable plan a grounded planner produces.
+
+    Defaults describe today's behaviour exactly: one pass, no presentation. A failed
+    or absent planning call therefore degrades to the existing pipeline rather than
+    to something new and untested.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    approach: PlanApproach = PlanApproach.SINGLE_PASS
+    steps: List[RetrievalPlanStep] = Field(default_factory=list)
+    max_hops: int = Field(default=1, ge=1, le=10)
+    stop_conditions: List[str] = Field(default_factory=list)
+    answer_contract: Annotated[
+        str,
+        Field(default="", description="What the finished answer must contain"),
+    ]
+    presentation: PresentationIntent = Field(default_factory=PresentationIntent)
+    reasoning: str = ""
+
+    def table_steps(self) -> List[RetrievalPlanStep]:
+        return [step for step in self.steps if step.kind is PlanStepKind.TABLE_QUERY]
 
 
 # ---------------------------------------------------------------------------
@@ -264,6 +382,15 @@ class QueryTransformOutput(BaseModel):
         RetrieverHints,
         Field(default_factory=RetrieverHints, description="Fine-grained hints for retrievers"),
     ]
+    retrieval_plan: Annotated[
+        Optional[RetrievalPlan],
+        Field(
+            default=None,
+            description="Executable plan produced when the agent could see the corpus. "
+            "None means no grounded planning ran and the caller should retrieve once, "
+            "as it always has.",
+        ),
+    ]
 
     # ---- Quality signals ----------------------------------------------------
     confidence_score: Annotated[
@@ -342,6 +469,7 @@ class QueryTransformState(BaseModel):
     # Retrieval plan
     retrieval_strategy: RetrievalStrategy = RetrievalStrategy.HYBRID
     retriever_hints: RetrieverHints = Field(default_factory=RetrieverHints)
+    retrieval_plan: Optional[RetrievalPlan] = None
 
     # Traceability
     transformations: List[Dict[str, Any]] = Field(default_factory=list)
@@ -497,6 +625,7 @@ class QueryTransformConfig(BaseModel):
     max_keyword_queries: int = Field(default=3, ge=1, le=10)
     max_semantic_queries: int = Field(default=3, ge=1, le=10)
     max_decomposed_queries: int = Field(default=5, ge=1, le=20)
+    max_plan_steps: int = Field(default=6, ge=1, le=12)
 
     # Thresholds
     ambiguity_threshold: float = Field(

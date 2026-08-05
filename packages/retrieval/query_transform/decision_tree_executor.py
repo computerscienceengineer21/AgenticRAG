@@ -52,10 +52,11 @@ class QueryTransformDecisionTreeExecutor:
         self,
         query_transform_decisions: Dict,
         base_config: QueryTransformConfig | None = None,
+        planning_enabled: bool = False,
     ) -> QueryTransformConfig:
         """
         Build QueryTransformConfig from orchestration planner decisions.
-        
+
         Args:
             query_transform_decisions: Decision map from orchestration planner
                 {
@@ -65,7 +66,11 @@ class QueryTransformDecisionTreeExecutor:
                     "type_transformation": "keyword_expansion" | "semantic_rewrite" | ...
                 }
             base_config: Optional base configuration to extend
-            
+            planning_enabled: Append the grounded ``retrieval_planning`` tool, and
+                drop ``decomposition`` — the planner decomposes against real evidence,
+                so running both would pay for two decompositions and then use the
+                blind one nowhere.
+
         Returns:
             QueryTransformConfig with tools configured according to decision tree
         """
@@ -134,7 +139,14 @@ class QueryTransformDecisionTreeExecutor:
             # Avoid duplicate tools
             if any(t.name == tool_name for t in tools):
                 continue
-                
+
+            # The grounded planner decomposes against evidence it can actually see;
+            # the blind decomposition would only produce a second, worse split that
+            # nothing downstream reads.
+            if planning_enabled and tool_name == "decomposition":
+                continue
+
+
             config_extra = {}
             depends_on = ["ambiguity_detection"]
             
@@ -172,6 +184,21 @@ class QueryTransformDecisionTreeExecutor:
                 depends_on=[t.name for t in tools if t.name != "retrieval_strategy"],
             )
         )
+        order += 10
+
+        # Step 5: Grounded planning, after everything else so it reads the best
+        # available working_query. Deliberately declares no dependencies: it is the
+        # most valuable call in the pipeline and must not be skipped because a cheap
+        # upstream classifier failed. It works from the query and the corpus digest.
+        if planning_enabled:
+            tools.append(
+                ToolExecutionConfig(
+                    name="retrieval_planning",
+                    enabled=True,
+                    order=order,
+                    depends_on=[],
+                )
+            )
 
         self.logger.info(
             "tool_config_built",

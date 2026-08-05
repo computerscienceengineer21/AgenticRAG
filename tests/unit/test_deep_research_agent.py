@@ -817,3 +817,475 @@ def test_the_prompt_token_survives_format_rendering():
         style_instruction="s", symbol_instruction="y",
     )
     assert "<<RESULT>>" in rendered
+
+
+# ---------------------------------------------------------------------------
+# Seeded hops — executing a plan the grounded planner already made
+# ---------------------------------------------------------------------------
+
+
+def _seed_plan(approach, steps):
+    from packages.retrieval.query_transform.schemas import RetrievalPlan
+
+    return RetrievalPlan(approach=approach, steps=steps, max_hops=3)
+
+
+def _plan_step(step_id, question, *, kind=None, table_id=None, depends_on=None):
+    from packages.retrieval.query_transform.schemas import PlanStepKind, RetrievalPlanStep
+
+    return RetrievalPlanStep(
+        id=step_id,
+        kind=kind or PlanStepKind.RETRIEVE,
+        question=question,
+        table_id=table_id,
+        depends_on=depends_on or [],
+    )
+
+
+class _FakeTableQueryAgent:
+    """Stands in for TableQueryAgent, returning a computed-result chunk."""
+
+    def __init__(self, result_chunk: Chunk | None = None, fail: bool = False) -> None:
+        self.result_chunk = result_chunk
+        self.fail = fail
+        self.questions: list[str] = []
+        self.table_ids: list[str | None] = []
+
+    async def execute(self, input_data: AgentInput, context: ExecutionContext) -> AgentResult:
+        self.questions.append(input_data.data.get("query"))
+        self.table_ids.append(input_data.data.get("table_id"))
+        if self.fail:
+            raise RuntimeError("duckdb exploded")
+        chunks = list(input_data.data.get("context") or [])
+        if self.result_chunk is not None:
+            chunks = [self.result_chunk] + chunks
+        return AgentResult(success=True, data=chunks)
+
+
+@pytest.mark.asyncio
+async def test_a_seeded_hop_skips_the_planning_call():
+    """The grounded plan is better information than the loop's blind first guess."""
+    from packages.retrieval.query_transform.schemas import PlanApproach
+
+    llm = _StubLLMClient()
+    retrieval = _FakeRetrievalAgent([[_chunk("c1")]])
+    agent = _build_agent(llm, retrieval)
+
+    await agent._execute_internal(
+        AgentInput(
+            data=_payload(
+                seed_plan=_seed_plan(
+                    PlanApproach.MULTI_STEP,
+                    [_plan_step("s1", "FY25 revenue?"), _plan_step("s2", "FY24 revenue?")],
+                )
+            )
+        ),
+        ExecutionContext(),
+        None,
+    )
+
+    assert llm.plan_calls == 0
+    assert retrieval.queries == ["FY25 revenue?", "FY24 revenue?"]
+
+
+@pytest.mark.asyncio
+async def test_dependent_steps_run_in_separate_hops():
+    from packages.retrieval.query_transform.schemas import PlanApproach
+
+    llm = _StubLLMClient()
+    retrieval = _FakeRetrievalAgent([[_chunk("c1")], [_chunk("c2")]], repeat_last=False)
+    agent = _build_agent(llm, retrieval, DeepResearchRuntimeConfig(max_depth=3))
+
+    result = await agent._execute_internal(
+        AgentInput(
+            data=_payload(
+                seed_plan=_seed_plan(
+                    PlanApproach.MULTI_STEP,
+                    [
+                        _plan_step("s1", "which branch charges most?"),
+                        _plan_step("s2", "that branch in FY24?", depends_on=["s1"]),
+                    ],
+                )
+            )
+        ),
+        ExecutionContext(),
+        None,
+    )
+
+    assert retrieval.queries == ["which branch charges most?", "that branch in FY24?"]
+    report = result.metadata["deep_research"]
+    assert report["depth_reached"] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_single_pass_plan_skips_reflection():
+    """One hop has no second hop for a reflection to inform."""
+    from packages.retrieval.query_transform.schemas import PlanApproach
+
+    llm = _StubLLMClient()
+    agent = _build_agent(llm, _FakeRetrievalAgent([[_chunk("c1")]]))
+
+    await agent._execute_internal(
+        AgentInput(
+            data=_payload(
+                seed_plan=_seed_plan(
+                    PlanApproach.SINGLE_PASS, [_plan_step("s1", "what are the fees?")]
+                )
+            )
+        ),
+        ExecutionContext(),
+        None,
+    )
+
+    assert llm.reflect_calls == 0
+    assert llm.plan_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_a_table_step_reaches_the_table_agent():
+    """Retrieval finds text and cannot compute; this is the gap the step closes."""
+    from packages.retrieval.query_transform.schemas import PlanApproach, PlanStepKind
+
+    table_agent = _FakeTableQueryAgent(result_chunk=_chunk("computed", "SUM = 1,077.68"))
+    agent = DeepResearchAgent(
+        retrieval_agent=_FakeRetrievalAgent([[_chunk("c1")]]),
+        reranking_agent=_FakeReRankingAgent(),
+        llm_config=_LLM_CONFIG,
+        config=DeepResearchRuntimeConfig(max_depth=2),
+        llm_client=_StubLLMClient(),
+        table_query_agent=table_agent,
+    )
+
+    result = await agent._execute_internal(
+        AgentInput(
+            data=_payload(
+                seed_plan=_seed_plan(
+                    PlanApproach.TABLE_FIRST,
+                    [
+                        _plan_step(
+                            "s1",
+                            "total fees?",
+                            kind=PlanStepKind.TABLE_QUERY,
+                            table_id="tbl-fees",
+                        )
+                    ],
+                )
+            )
+        ),
+        ExecutionContext(),
+        None,
+    )
+
+    assert table_agent.questions == ["total fees?"]
+    assert result.metadata["deep_research"]["evidence_chunks"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_a_table_step_uses_the_intent_when_one_was_planned():
+    from packages.retrieval.query_transform.schemas import PlanApproach, PlanStepKind
+
+    table_agent = _FakeTableQueryAgent(result_chunk=_chunk("computed"))
+    step = _plan_step("s1", "fees?", kind=PlanStepKind.TABLE_QUERY, table_id="tbl-1")
+    step.table_intent = "sum of fee column for FY25"
+
+    agent = DeepResearchAgent(
+        retrieval_agent=_FakeRetrievalAgent([[]]),
+        reranking_agent=_FakeReRankingAgent(),
+        llm_config=_LLM_CONFIG,
+        config=DeepResearchRuntimeConfig(max_depth=1),
+        llm_client=_StubLLMClient(),
+        table_query_agent=table_agent,
+    )
+
+    await agent._execute_internal(
+        AgentInput(data=_payload(seed_plan=_seed_plan(PlanApproach.TABLE_FIRST, [step]))),
+        ExecutionContext(),
+        None,
+    )
+
+    assert table_agent.questions == ["sum of fee column for FY25"]
+
+
+@pytest.mark.asyncio
+async def test_a_failing_table_step_does_not_fail_the_query():
+    """It degrades to the retrieved text, as the standalone table agent does."""
+    from packages.retrieval.query_transform.schemas import PlanApproach, PlanStepKind
+
+    agent = DeepResearchAgent(
+        retrieval_agent=_FakeRetrievalAgent([[_chunk("c1")]]),
+        reranking_agent=_FakeReRankingAgent(),
+        llm_config=_LLM_CONFIG,
+        config=DeepResearchRuntimeConfig(max_depth=1),
+        llm_client=_StubLLMClient(),
+        table_query_agent=_FakeTableQueryAgent(fail=True),
+    )
+
+    result = await agent._execute_internal(
+        AgentInput(
+            data=_payload(
+                seed_plan=_seed_plan(
+                    PlanApproach.TABLE_FIRST,
+                    [
+                        _plan_step("s1", "context?"),
+                        _plan_step(
+                            "s2", "total?", kind=PlanStepKind.TABLE_QUERY, table_id="t"
+                        ),
+                    ],
+                )
+            )
+        ),
+        ExecutionContext(),
+        None,
+    )
+
+    assert result.success
+    hops = result.metadata["deep_research"]["sub_questions"]
+    assert any(hop["error"] for hop in hops)
+
+
+@pytest.mark.asyncio
+async def test_a_table_step_without_a_table_agent_is_skipped_not_fatal():
+    from packages.retrieval.query_transform.schemas import PlanApproach, PlanStepKind
+
+    agent = _build_agent(
+        _StubLLMClient(),
+        _FakeRetrievalAgent([[_chunk("c1")]]),
+        DeepResearchRuntimeConfig(max_depth=1),
+    )
+
+    result = await agent._execute_internal(
+        AgentInput(
+            data=_payload(
+                seed_plan=_seed_plan(
+                    PlanApproach.TABLE_FIRST,
+                    [_plan_step("s1", "t?", kind=PlanStepKind.TABLE_QUERY, table_id="t")],
+                )
+            )
+        ),
+        ExecutionContext(),
+        None,
+    )
+
+    assert result.success
+
+
+@pytest.mark.asyncio
+async def test_hops_beyond_the_plan_fall_back_to_the_loops_own_planner():
+    """The plan seeds the start; the loop still reasons for itself afterwards."""
+    from packages.retrieval.query_transform.schemas import PlanApproach
+
+    llm = _StubLLMClient(
+        plan_responses=[
+            {
+                "sufficient": False,
+                "reasoning": "need more",
+                "sub_questions": [{"question": "follow-up?", "reason": "gap"}],
+            }
+        ]
+    )
+    retrieval = _FakeRetrievalAgent([[_chunk("c1")], [_chunk("c2")]], repeat_last=False)
+    agent = _build_agent(llm, retrieval, DeepResearchRuntimeConfig(max_depth=3))
+
+    await agent._execute_internal(
+        AgentInput(
+            data=_payload(
+                seed_plan=_seed_plan(PlanApproach.DEEP, [_plan_step("s1", "seeded?")])
+            )
+        ),
+        ExecutionContext(),
+        None,
+    )
+
+    assert retrieval.queries == ["seeded?", "follow-up?"]
+    assert llm.plan_calls >= 1
+
+
+@pytest.mark.asyncio
+async def test_no_seed_plan_leaves_the_loop_exactly_as_it_was():
+    llm = _StubLLMClient(
+        plan_responses=[
+            {
+                "sufficient": False,
+                "reasoning": "r",
+                "sub_questions": [{"question": "unplanned?", "reason": "x"}],
+            }
+        ]
+    )
+    retrieval = _FakeRetrievalAgent([[_chunk("c1")]])
+    agent = _build_agent(llm, retrieval)
+
+    await agent._execute_internal(AgentInput(data=_payload()), ExecutionContext(), None)
+
+    assert llm.plan_calls >= 1
+    assert retrieval.queries == ["unplanned?"]
+
+
+@pytest.mark.asyncio
+async def test_a_bounded_plan_stops_when_its_steps_are_done():
+    """A planner that saw the corpus decided the scope; don't re-open it blindly."""
+    from packages.retrieval.query_transform.schemas import PlanApproach
+
+    llm = _StubLLMClient()
+    retrieval = _FakeRetrievalAgent([[_chunk("c1")], [_chunk("c2")]], repeat_last=False)
+    agent = _build_agent(llm, retrieval, DeepResearchRuntimeConfig(max_depth=3))
+
+    result = await agent._execute_internal(
+        AgentInput(
+            data=_payload(
+                seed_plan=_seed_plan(
+                    PlanApproach.MULTI_STEP,
+                    [
+                        _plan_step("s1", "first?"),
+                        _plan_step("s2", "second?", depends_on=["s1"]),
+                    ],
+                )
+            )
+        ),
+        ExecutionContext(),
+        None,
+    )
+
+    assert llm.plan_calls == 0
+    assert result.metadata["deep_research"]["stopped_because"] in {
+        "seed_plan_completed",
+        "max_depth_reached",
+    }
+
+
+@pytest.mark.asyncio
+async def test_the_planned_table_id_reaches_the_table_agent():
+    """Without it the agent re-derives the top-ranked table and ignores the plan."""
+    from packages.retrieval.query_transform.schemas import PlanApproach, PlanStepKind
+
+    table_agent = _FakeTableQueryAgent(result_chunk=_chunk("computed"))
+    agent = DeepResearchAgent(
+        retrieval_agent=_FakeRetrievalAgent([[]]),
+        reranking_agent=_FakeReRankingAgent(),
+        llm_config=_LLM_CONFIG,
+        config=DeepResearchRuntimeConfig(max_depth=1),
+        llm_client=_StubLLMClient(),
+        table_query_agent=table_agent,
+    )
+
+    await agent._execute_internal(
+        AgentInput(
+            data=_payload(
+                seed_plan=_seed_plan(
+                    PlanApproach.TABLE_FIRST,
+                    [
+                        _plan_step(
+                            "s1",
+                            "committee chairs?",
+                            kind=PlanStepKind.TABLE_QUERY,
+                            table_id="tbl-committees",
+                        )
+                    ],
+                )
+            )
+        ),
+        ExecutionContext(),
+        None,
+    )
+
+    assert table_agent.table_ids == ["tbl-committees"]
+
+
+@pytest.mark.asyncio
+async def test_the_table_catalog_reaches_the_table_agent_but_not_the_evidence():
+    """A planned table retrieval never ranked must still be reachable — without
+    dumping thirty schema descriptions into the generation context."""
+    from packages.retrieval.query_transform.schemas import PlanApproach, PlanStepKind
+
+    catalog = [_chunk(f"cat-{i}", "Queryable table: something") for i in range(3)]
+    computed = _chunk("computed", "SUM = 42")
+
+    class _EchoTableAgent(_FakeTableQueryAgent):
+        async def execute(self, input_data, context):
+            self.questions.append(input_data.data.get("query"))
+            self.table_ids.append(input_data.data.get("table_id"))
+            # Behaves like the real agent: returns everything it was given, with
+            # the computed result prepended.
+            return AgentResult(
+                success=True,
+                data=[computed] + list(input_data.data.get("context") or []),
+            )
+
+    table_agent = _EchoTableAgent()
+    agent = DeepResearchAgent(
+        retrieval_agent=_FakeRetrievalAgent([[]]),
+        reranking_agent=_FakeReRankingAgent(),
+        llm_config=_LLM_CONFIG,
+        config=DeepResearchRuntimeConfig(max_depth=1),
+        llm_client=_StubLLMClient(),
+        table_query_agent=table_agent,
+    )
+
+    result = await agent._execute_internal(
+        AgentInput(
+            data=_payload(
+                table_catalog=catalog,
+                seed_plan=_seed_plan(
+                    PlanApproach.TABLE_FIRST,
+                    [
+                        _plan_step(
+                            "s1", "total?", kind=PlanStepKind.TABLE_QUERY, table_id="t-1"
+                        )
+                    ],
+                ),
+            )
+        ),
+        ExecutionContext(),
+        None,
+    )
+
+    # One computed chunk in evidence, not the three catalog entries.
+    assert result.metadata["deep_research"]["evidence_chunks"] == 1
+
+
+@pytest.mark.asyncio
+async def test_catalogued_tables_are_not_query_candidates():
+    """Every table in `context` gets queried, so folding ~30 catalogued schemas in
+    there would fire ~30 SQL generations. The catalog resolves, it does not
+    enumerate."""
+    from packages.retrieval.query_transform.schemas import PlanApproach, PlanStepKind
+
+    catalog = [_chunk(f"cat-{i}", "Queryable table: something") for i in range(3)]
+    seen: dict[str, list] = {}
+
+    class _RecordingTableAgent(_FakeTableQueryAgent):
+        async def execute(self, input_data, context):
+            seen["context"] = list(input_data.data.get("context") or [])
+            seen["catalog"] = list(input_data.data.get("catalog") or [])
+            return AgentResult(success=True, data=seen["context"])
+
+    table_agent = _RecordingTableAgent()
+    agent = DeepResearchAgent(
+        retrieval_agent=_FakeRetrievalAgent([[_chunk("evidence-1")]]),
+        reranking_agent=_FakeReRankingAgent(),
+        llm_config=_LLM_CONFIG,
+        config=DeepResearchRuntimeConfig(max_depth=1),
+        llm_client=_StubLLMClient(),
+        table_query_agent=table_agent,
+    )
+
+    await agent._execute_internal(
+        AgentInput(
+            data=_payload(
+                table_catalog=catalog,
+                seed_plan=_seed_plan(
+                    PlanApproach.TABLE_FIRST,
+                    [
+                        _plan_step("s1", "context?"),
+                        _plan_step(
+                            "s2", "total?", kind=PlanStepKind.TABLE_QUERY, table_id="t-1"
+                        ),
+                    ],
+                ),
+            )
+        ),
+        ExecutionContext(),
+        None,
+    )
+
+    assert [c.id for c in seen["catalog"]] == ["cat-0", "cat-1", "cat-2"]
+    assert not any(c.id.startswith("cat-") for c in seen["context"])

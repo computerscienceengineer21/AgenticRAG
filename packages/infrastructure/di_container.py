@@ -560,6 +560,7 @@ class AgentModule(Module):
         self,
         retrieval_agent: RetrievalAgent,
         reranking_agent: ReRankingAgent,
+        table_query_agent: TableQueryAgent,
         qt_config: QueryTransformConfig,
         tool_registry: ToolRegistry,
         metrics_collector: MetricsCollector,
@@ -569,6 +570,10 @@ class AgentModule(Module):
         Shares the query-transform LLM provider config so switching providers
         stays a single knob, and reuses the retrieval/reranking agents so every
         hop goes through the same tuned path as the normal pipeline.
+
+        The table agent is injected too, so a hop can compute over a table rather
+        than only search text — the loop's own planning prompt has always been able
+        to ask for a total it had no way to obtain.
         """
         settings = get_settings().deep_research
         return DeepResearchAgent(
@@ -586,6 +591,7 @@ class AgentModule(Module):
             ),
             tool_registry=tool_registry,
             metrics_collector=metrics_collector,
+            table_query_agent=table_query_agent,
         )
 
     @provider

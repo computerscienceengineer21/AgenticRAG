@@ -6,6 +6,7 @@ import structlog
 from packages.core.registry import StrategyRegistry
 from packages.generation.strategies import (
     CitationGeneration,
+    PresentationGeneration,
     StandardGeneration,
     StructuredGeneration,
 )
@@ -102,6 +103,7 @@ def register_all_strategies(registry: StrategyRegistry) -> None:
     registry.register_strategy("generation", "standard", StandardGeneration)
     registry.register_strategy("generation", "structured", StructuredGeneration)
     registry.register_strategy("generation", "citation", CitationGeneration)
+    registry.register_strategy("generation", "presentation", PresentationGeneration)
     # TODO: Register evaluation strategies
 
     logger.info(

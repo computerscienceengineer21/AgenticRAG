@@ -469,9 +469,39 @@ class PlannerAgent(BaseAgent):
                 query_type=strategy.get("query_type"),
             )
 
+        # Step 1a: Optional probe retrieval. A wide, un-reranked pass whose only job
+        # is to tell the transform stage what the corpus actually holds — which
+        # documents bear on the question, and whether any of them is a queryable
+        # table. Without it the transform stage plans from the query text alone and
+        # cannot know a table exists, let alone that it is the answer.
+        #
+        # Tied to the transform step: when the transform is skipped as unnecessary,
+        # nothing downstream would read the digest, so the probe is pure cost.
+        probe_step = None
+        planning_settings = get_settings().planning
+        if not skip_transform and planning_settings.probe_enabled:
+            # The marker lives in input_data, not parameters: a dependency-free
+            # RetrievalAgent step is handed `workflow_context.query` directly and
+            # never reads input_data, so this stays a plan annotation and cannot
+            # leak into the parameters a retrieval strategy receives.
+            probe_step = plan.add_step(
+                agent_name="RetrievalAgent",
+                input_data={"query": query.text, "probe": True},
+                parameters={
+                    "strategy": strategy["retrieval"]["retrieval_type"],
+                    "top_k": planning_settings.probe_top_k,
+                },
+            )
+            plan.metadata["probe_retrieval"] = True
+
         query_transform_step = None
         if not skip_transform:
-            qt_tool_config = self.qt_decision_executor.build_tool_config(qt_decisions)
+            # Grounded planning needs the digest, which only exists when a probe ran.
+            qt_tool_config = self.qt_decision_executor.build_tool_config(
+                qt_decisions,
+                planning_enabled=probe_step is not None
+                and planning_settings.planning_enabled,
+            )
             query_transform_step = plan.add_step(
                 agent_name="QueryTransformAgent",
                 input_data={
@@ -480,6 +510,7 @@ class PlannerAgent(BaseAgent):
                         query.metadata.get("conversation_history", [])
                     ),
                 },
+                dependencies=[probe_step.step_id] if probe_step is not None else [],
                 parameters={
                     "query_type": strategy["query_type"],
                     "is_query_clear": qt_decisions["is_query_clear"],
@@ -1437,6 +1468,7 @@ Caller-provided query type hint:
             "standard": "standard",
             "structured": "structured",
             "citation": "citation",
+            "presentation": "presentation",
         }
         generation_strategy = generation_strategy_aliases.get(raw_generation_strategy, "standard")
 

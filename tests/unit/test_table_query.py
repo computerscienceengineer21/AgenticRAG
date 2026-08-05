@@ -856,3 +856,469 @@ def test_when_the_model_produces_no_sql_the_detail_explains_why(fees_artifact: s
     }
     assert "unanswerable" in sections["Model output (rejected)"]["content"]
     assert sections["SQL fired"]["content"] == "The model produced no usable SQL."
+
+
+# ---------------------------------------------------------------------------
+# Choosing among several tables
+# ---------------------------------------------------------------------------
+
+
+class _ScriptedLLM:
+    """Returns a different SQL string per call, recording every prompt."""
+
+    def __init__(self, *responses: str) -> None:
+        self.responses = list(responses)
+        self.prompts: List[str] = []
+
+    async def complete(self, prompt: str, system_prompt: str | None = None, **kwargs: Any):
+        self.prompts.append(prompt)
+        content = self.responses.pop(0) if self.responses else "SELECT 'unanswerable' AS note"
+        return type("R", (), {"content": content})()
+
+
+def _scripted_agent(*responses: str):
+    from packages.retrieval.query_transform.schemas import LLMProviderConfig
+    from packages.table_query.agent import TableQueryAgent
+
+    llm = _ScriptedLLM(*responses)
+    agent = TableQueryAgent(
+        llm_config=LLMProviderConfig(provider="ollama", model="test"),
+        llm_client=llm,
+    )
+    return agent, llm
+
+
+@pytest.fixture
+def empty_artifact(tmp_path_factory) -> str:
+    """A readable table that no sensible query returns rows from."""
+    import pandas as pd
+
+    path = tmp_path_factory.mktemp("tables") / "empty.parquet"
+    pd.DataFrame({"city": [], "fee": []}).to_parquet(path, index=False)
+    return str(path)
+
+
+def test_an_explicitly_planned_table_wins_over_retrieval_rank(
+    fees_artifact: str, empty_artifact: str
+):
+    """A planner that saw the corpus knows better than the ranking."""
+    agent, _llm = _scripted_agent("SELECT AVG(fee) AS avg_fee FROM tbl")
+    ranked_first = _schema_chunk(empty_artifact, table_id="t-other")
+    planned = _schema_chunk(fees_artifact, table_id="t-fees")
+    planned.id = "c-2"
+
+    result = _run(
+        agent,
+        {
+            "query": "average fee?",
+            "context": [ranked_first, planned],
+            "table_id": "t-fees",
+        },
+    )
+
+    assert result.metadata["table_query"]["table_id"] == "t-fees"
+    assert result.data[0].metadata["content_type"] == "table_query_result"
+
+
+def test_an_unknown_planned_table_falls_back_to_rank_order(fees_artifact: str):
+    """The plan is made before retrieval, so it may name a table this pass missed."""
+    agent, _llm = _scripted_agent("SELECT AVG(fee) AS avg_fee FROM tbl")
+    schema = _schema_chunk(fees_artifact, table_id="t1")
+
+    result = _run(
+        agent,
+        {"query": "average fee?", "context": [schema], "table_id": "t-does-not-exist"},
+    )
+
+    assert result.success
+    assert result.metadata["table_query"]["table_id"] == "t1"
+
+
+def test_a_table_returning_no_rows_is_followed_by_the_next(
+    empty_artifact: str, fees_artifact: str
+):
+    """Stopping at the first table is how the wrong one silently answers."""
+    agent, llm = _scripted_agent(
+        "SELECT city FROM tbl",  # against the empty table: no rows
+        "SELECT AVG(fee) AS avg_fee FROM tbl",  # against the real one
+    )
+    first = _schema_chunk(empty_artifact, table_id="t-empty")
+    second = _schema_chunk(fees_artifact, table_id="t-fees")
+    second.id = "c-2"
+
+    result = _run(agent, {"query": "average fee?", "context": [first, second]})
+
+    assert result.metadata["table_query"]["table_id"] == "t-fees"
+    assert len(llm.prompts) == 2
+    assert len(result.metadata["table_query"]["tables_tried"]) == 2
+
+
+def test_the_number_of_tables_tried_is_capped(monkeypatch, empty_artifact: str):
+    from packages.table_query.agent import TableQueryAgent
+
+    monkeypatch.setattr(TableQueryAgent, "_max_tables", staticmethod(lambda: 2))
+    agent, llm = _scripted_agent(*["SELECT city FROM tbl"] * 5)
+    chunks = []
+    for index in range(5):
+        chunk = _schema_chunk(empty_artifact, table_id=f"t{index}")
+        chunk.id = f"c-{index}"
+        chunks.append(chunk)
+
+    _run(agent, {"query": "anything?", "context": chunks})
+
+    assert len(llm.prompts) == 2
+
+
+def test_every_table_tried_is_reported_for_the_inspector(
+    empty_artifact: str, fees_artifact: str
+):
+    agent, _llm = _scripted_agent(
+        "SELECT city FROM tbl", "SELECT AVG(fee) AS avg_fee FROM tbl"
+    )
+    first = _schema_chunk(empty_artifact, table_id="t-empty")
+    second = _schema_chunk(fees_artifact, table_id="t-fees")
+    second.id = "c-2"
+
+    result = _run(agent, {"query": "average fee?", "context": [first, second]})
+
+    tried = result.metadata["table_query"]["tables_tried"]
+    assert tried[0]["outcome"] == "no rows returned"
+    assert "row(s)" in tried[1]["outcome"]
+
+
+# ---------------------------------------------------------------------------
+# Retrying a failed statement
+# ---------------------------------------------------------------------------
+
+
+def test_a_failed_statement_is_retried_once_with_the_error(fees_artifact: str):
+    """The binder error names the column and type, which is what makes a fix possible."""
+    agent, llm = _scripted_agent(
+        "SELECT no_such_column FROM tbl",
+        "SELECT AVG(fee) AS avg_fee FROM tbl",
+    )
+    schema = _schema_chunk(fees_artifact)
+
+    result = _run(agent, {"query": "average fee?", "context": [schema]})
+
+    assert result.metadata["table_query"]["row_count"] == 1
+    assert len(llm.prompts) == 2
+    # The retry prompt must actually carry the failing statement and the message.
+    assert "no_such_column" in llm.prompts[1]
+    assert "The previous SQL failed" in llm.prompts[1]
+
+
+def test_a_second_failure_leaves_the_retrieved_text_untouched(fees_artifact: str):
+    agent, llm = _scripted_agent(
+        "SELECT bad FROM tbl", "SELECT also_bad FROM tbl"
+    )
+    schema = _schema_chunk(fees_artifact)
+
+    result = _run(agent, {"query": "average fee?", "context": [schema]})
+
+    assert result.success
+    assert result.data == [schema]
+    assert result.metadata["table_query"]["error"]
+    assert len(llm.prompts) == 2
+
+
+def test_a_retry_is_not_attempted_when_no_sql_was_produced(fees_artifact: str):
+    """There is nothing to correct, so a second call would be pure waste."""
+    agent, llm = _scripted_agent("SELECT 'unanswerable' AS note")
+    schema = _schema_chunk(fees_artifact)
+
+    _run(agent, {"query": "unrelated question?", "context": [schema]})
+
+    assert len(llm.prompts) == 1
+
+
+def test_a_successful_first_attempt_is_not_retried(fees_artifact: str):
+    agent, llm = _scripted_agent("SELECT AVG(fee) AS avg_fee FROM tbl")
+    schema = _schema_chunk(fees_artifact)
+
+    _run(agent, {"query": "average fee?", "context": [schema]})
+
+    assert len(llm.prompts) == 1
+
+
+# ---------------------------------------------------------------------------
+# Any table chunk resolves to its table
+# ---------------------------------------------------------------------------
+
+
+def _grid_chunk(table_id: str = "t1", document_id: str = "doc-1") -> Chunk:
+    """The markdown grid — what retrieval most often surfaces, and what used to
+    resolve to nothing because it carries no artifact path."""
+    return Chunk(
+        id="grid-1",
+        content="| city | fee |\n| --- | --- |\n| Mumbai | 250 |",
+        document_id=document_id,
+        chunk_index=0,
+        metadata={
+            "content_type": "table",
+            "table_id": table_id,
+            "document_id": document_id,
+            "table_columns": ["city", "fee"],
+            "table_caption": "Fees by city",
+        },
+    )
+
+
+def _row_chunk(path: str, table_id: str = "t1") -> Chunk:
+    return Chunk(
+        id="row-1",
+        content="city: Mumbai; fee: 250",
+        document_id="doc-1",
+        chunk_index=1,
+        metadata={
+            "content_type": "table_row",
+            "table_id": table_id,
+            "document_id": "doc-1",
+            "table_artifact_path": path,
+        },
+    )
+
+
+@pytest.fixture
+def conventional_artifact(tmp_path, monkeypatch) -> str:
+    """An artifact at the path ingestion would have written it to."""
+    import pandas as pd
+
+    root = tmp_path / "tables"
+    (root / "doc-1").mkdir(parents=True)
+    path = root / "doc-1" / "t1.parquet"
+    pd.DataFrame({"city": ["Mumbai", "Delhi"], "fee": [250.0, 150.0]}).to_parquet(path)
+    monkeypatch.setattr(
+        "packages.table_query.artifacts.artifact_dir", lambda: root
+    )
+    return str(path)
+
+
+def test_a_grid_chunk_resolves_by_convention(conventional_artifact: str):
+    """It carries no artifact path, but table_id and document_id determine one."""
+    entries = find_queryable_tables([_grid_chunk()])
+
+    assert len(entries) == 1
+    assert entries[0].artifact_path == conventional_artifact
+    assert entries[0].caption == "Fees by city"
+
+
+def test_a_grid_chunk_with_no_artifact_is_still_rejected(monkeypatch, tmp_path):
+    """Most small tables are markdown-only; a derived path must not invent one."""
+    monkeypatch.setattr(
+        "packages.table_query.artifacts.artifact_dir", lambda: tmp_path
+    )
+
+    assert find_queryable_tables([_grid_chunk()]) == []
+
+
+def test_a_row_chunk_resolves_from_its_own_metadata(fees_artifact: str):
+    entries = find_queryable_tables([_row_chunk(fees_artifact)])
+
+    assert len(entries) == 1
+    assert entries[0].artifact_path == fees_artifact
+
+
+def test_one_table_retrieved_three_ways_is_queried_once(fees_artifact: str):
+    """Grid, rows and schema for one table must not become three candidates."""
+    entries = find_queryable_tables(
+        [
+            _grid_chunk(table_id="t1"),
+            _row_chunk(fees_artifact, table_id="t1"),
+            _schema_chunk(fees_artifact, table_id="t1"),
+        ]
+    )
+
+    assert len(entries) == 1
+    # The schema chunk is the richest description, so it wins whichever ranked first.
+    assert "Queryable table: Fees" in entries[0].schema_text
+
+
+def test_the_table_keeps_the_rank_where_it_was_first_seen(fees_artifact: str, tmp_path):
+    import pandas as pd
+
+    other = tmp_path / "other.parquet"
+    pd.DataFrame({"a": [1]}).to_parquet(other)
+
+    entries = find_queryable_tables(
+        [
+            _grid_chunk(table_id="t1"),
+            _schema_chunk(str(other), table_id="t2"),
+            _schema_chunk(fees_artifact, table_id="t1"),
+        ]
+    )
+
+    assert [e.table_id for e in entries] == ["t1", "t2"]
+
+
+def test_a_grid_chunk_does_not_offer_display_headers_as_columns(
+    conventional_artifact: str,
+):
+    """"Board Governance, Remuneration & Nomination" is not a Parquet column name."""
+    entries = find_queryable_tables([_grid_chunk()])
+
+    assert entries[0].columns == []
+
+
+def test_a_chunk_naming_no_table_is_ignored():
+    plain = Chunk(id="p", content="prose", document_id="doc-1", chunk_index=0,
+                  metadata={"content_type": "text"})
+
+    assert find_queryable_tables([plain]) == []
+
+
+# ---------------------------------------------------------------------------
+# Every table present gets queried
+# ---------------------------------------------------------------------------
+
+
+def test_two_tables_both_answer_and_both_become_evidence(fees_artifact: str, tmp_path):
+    """A question can span two tables; answering from one silently drops the other."""
+    import pandas as pd
+
+    second = tmp_path / "headcount.parquet"
+    pd.DataFrame({"city": ["Mumbai"], "staff": [12]}).to_parquet(second)
+
+    agent, llm = _scripted_agent(
+        "SELECT AVG(fee) AS avg_fee FROM tbl",
+        "SELECT SUM(staff) AS total FROM tbl",
+    )
+    a = _schema_chunk(fees_artifact, table_id="t-fees")
+    b = _schema_chunk(str(second), table_id="t-staff")
+    b.id = "c-2"
+
+    result = _run(agent, {"query": "fees and headcount?", "context": [a, b]})
+
+    report = result.metadata["table_query"]
+    assert [t["table_id"] for t in report["tables_answered"]] == ["t-fees", "t-staff"]
+    # One computed chunk per answering table, both ahead of the retrieved chunks.
+    assert [c.metadata["content_type"] for c in result.data[:2]] == [
+        "table_query_result",
+        "table_query_result",
+    ]
+    assert len(llm.prompts) == 2
+
+
+def test_a_table_that_cannot_answer_costs_one_call_and_contributes_nothing(
+    fees_artifact: str, tmp_path
+):
+    import pandas as pd
+
+    second = tmp_path / "other.parquet"
+    pd.DataFrame({"x": [1]}).to_parquet(second)
+
+    agent, _llm = _scripted_agent(
+        "SELECT AVG(fee) AS avg_fee FROM tbl",
+        "SELECT 'unanswerable' AS note",
+    )
+    a = _schema_chunk(fees_artifact, table_id="t-fees")
+    b = _schema_chunk(str(second), table_id="t-other")
+    b.id = "c-2"
+
+    result = _run(agent, {"query": "average fee?", "context": [a, b]})
+
+    report = result.metadata["table_query"]
+    assert [t["table_id"] for t in report["tables_answered"]] == ["t-fees"]
+    assert report["table_id"] == "t-fees"
+
+
+def test_candidates_are_queried_concurrently(fees_artifact: str, tmp_path):
+    """Three tables should cost about one table's latency, not three."""
+    import asyncio as _asyncio
+    import pandas as pd
+    from packages.retrieval.query_transform.schemas import LLMProviderConfig
+    from packages.table_query.agent import TableQueryAgent
+
+    paths = []
+    for i in range(3):
+        p = tmp_path / f"t{i}.parquet"
+        pd.DataFrame({"city": ["Mumbai"], "fee": [250.0]}).to_parquet(p)
+        paths.append(str(p))
+
+    class _SlowLLM:
+        def __init__(self):
+            self.concurrent = 0
+            self.peak = 0
+
+        async def complete(self, prompt, system_prompt=None, **kwargs):
+            self.concurrent += 1
+            self.peak = max(self.peak, self.concurrent)
+            await _asyncio.sleep(0.02)
+            self.concurrent -= 1
+            return type("R", (), {"content": "SELECT AVG(fee) AS avg_fee FROM tbl"})()
+
+    llm = _SlowLLM()
+    agent = TableQueryAgent(
+        llm_config=LLMProviderConfig(provider="ollama", model="test"), llm_client=llm
+    )
+    chunks = []
+    for i, p in enumerate(paths):
+        c = _schema_chunk(p, table_id=f"t{i}")
+        c.id = f"c-{i}"
+        chunks.append(c)
+
+    _run(agent, {"query": "average fee?", "context": chunks})
+
+    assert llm.peak == 3
+
+
+def test_the_combined_row_budget_is_shared_across_tables(
+    monkeypatch, tmp_path, fees_artifact: str
+):
+    """One wide result must not evict the others or the prose."""
+    import pandas as pd
+    from packages.shared.config import Settings
+
+    settings = Settings()
+    settings.table.sql_total_row_limit = 4
+    monkeypatch.setattr("packages.shared.config.get_settings", lambda: settings)
+
+    wide = tmp_path / "wide.parquet"
+    pd.DataFrame({"city": [f"c{i}" for i in range(50)]}).to_parquet(wide)
+
+    agent, _llm = _scripted_agent("SELECT city FROM tbl", "SELECT city FROM tbl")
+    a = _schema_chunk(fees_artifact, table_id="t-small")
+    b = _schema_chunk(str(wide), table_id="t-wide")
+    b.id = "c-2"
+
+    result = _run(agent, {"query": "cities?", "context": [a, b]})
+
+    computed = [c for c in result.data if c.metadata.get("content_type") == "table_query_result"]
+    assert len(computed) == 2
+
+    def _data_rows(chunk) -> int:
+        # Every rendered table is a header row, a separator, then the data.
+        pipe_lines = [ln for ln in chunk.content.splitlines() if ln.startswith("| ")]
+        return max(0, len(pipe_lines) - 2)
+
+    # Rows rendered across both chunks stay within the shared budget, and the wide
+    # table did not consume it alone.
+    assert sum(_data_rows(c) for c in computed) <= 4
+    assert all(_data_rows(c) > 0 for c in computed)
+
+
+def test_a_planned_table_absent_from_retrieval_is_resolved_from_the_catalog(
+    fees_artifact: str, tmp_path
+):
+    """The plan is made before retrieval runs, so it can name a table it missed."""
+    import pandas as pd
+
+    other = tmp_path / "other.parquet"
+    pd.DataFrame({"x": [1]}).to_parquet(other)
+
+    agent, _llm = _scripted_agent("SELECT AVG(fee) AS avg_fee FROM tbl")
+    retrieved = _schema_chunk(str(other), table_id="t-other")
+    catalogued = _schema_chunk(fees_artifact, table_id="t-fees")
+    catalogued.id = "cat-1"
+
+    result = _run(
+        agent,
+        {
+            "query": "average fee?",
+            "context": [retrieved],
+            "catalog": [catalogued],
+            "table_id": "t-fees",
+        },
+    )
+
+    assert result.metadata["table_query"]["table_id"] == "t-fees"

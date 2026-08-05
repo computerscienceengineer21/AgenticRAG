@@ -840,7 +840,10 @@ def _maybe_queryable(
             return []
 
         try:
+            from packages.ingestion.utils.segments import surrounding_text
             from packages.table_query.artifacts import (
+                caption_from_preamble,
+                notes_near_table,
                 parse_markdown_grid,
                 schema_description,
                 write_artifact,
@@ -852,6 +855,20 @@ def _maybe_queryable(
                 return []
             if len(header) * (len(rows) + 1) < min_cells:
                 return []
+
+            # The segment is only the grid, so the sentence introducing the table
+            # and the legend decoding its cells both sit outside it. Recovering them
+            # is what makes a table of bare codes findable and interpretable.
+            # Wide windows on purpose. A two-column PDF reflows to one stream, so a
+            # legend printed under a table can land thousands of characters before
+            # its own grid; a few hundred either way finds nothing.
+            preamble, epilogue = surrounding_text(
+                doc.content or "", segment, before=3500, after=3500
+            )
+            # The caption is still taken from the line immediately above, where it
+            # is reliable — only the legend needs the wider, fuzzier search.
+            caption = caption or caption_from_preamble(preamble[-400:])
+            notes = notes_near_table(preamble, epilogue)
 
             page = None
             node = TextNode(text=segment.text)
@@ -867,6 +884,7 @@ def _maybe_queryable(
                 rows=rows,
                 caption=caption,
                 page=page,
+                notes=notes,
             )
             if artifact is None:
                 return []
@@ -887,6 +905,7 @@ def _maybe_queryable(
                         "table_columns": artifact.columns,
                         "table_artifact_path": artifact.path,
                         **({"table_caption": caption} if caption else {}),
+                        **({"table_notes": notes} if notes else {}),
                     },
                 )
             ]

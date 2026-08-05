@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from agentic_rag.query import UserQueryPipeline
 from packages.core.context import ExecutionContext
@@ -267,6 +267,76 @@ class ExecutionDebug(BaseModel):
     deep_research: Optional[DeepResearchDebug] = None
 
 
+class PresentationPoint(BaseModel):
+    """One plotted value. ``x`` is a category or period label, ``y`` the measure."""
+
+    x: str = ""
+    y: float
+
+
+class PresentationSeries(BaseModel):
+    """A named line or bar series."""
+
+    name: str = ""
+    points: List[PresentationPoint] = Field(default_factory=list)
+
+
+class PresentationEvent(BaseModel):
+    """One dated entry on a timeline."""
+
+    date: str = ""
+    label: str = ""
+
+
+class PresentationItem(BaseModel):
+    """One named thing in a comparison, with its attributes."""
+
+    label: str = ""
+    attributes: Dict[str, str] = Field(default_factory=dict)
+
+
+class PresentationBlock(BaseModel):
+    """One renderable piece of an answer.
+
+    ``kind`` discriminates how the playground renders it, exactly as
+    ``ExecutionDebugStepSection`` does, so a new block kind needs no frontend
+    change beyond one case. Fields not relevant to a kind are simply absent.
+
+    Every figure in a block has been checked against the retrieved evidence — see
+    ``packages.generation.presentation.verify_blocks`` — so a block that reaches
+    here is one whose numbers appear in a source or came out of the query engine.
+    """
+
+    kind: Literal["kpi", "bar", "line", "table", "comparison", "timeline", "callout"]
+    title: str = ""
+    # kpi
+    label: Optional[str] = None
+    value: Optional[str] = None
+    delta: Optional[str] = None
+    # bar / line
+    x_label: Optional[str] = None
+    y_label: Optional[str] = None
+    series: List[PresentationSeries] = Field(default_factory=list)
+    # table / comparison
+    columns: List[str] = Field(default_factory=list)
+    rows: List[List[str]] = Field(default_factory=list)
+    items: List[PresentationItem] = Field(default_factory=list)
+    # timeline
+    events: List[PresentationEvent] = Field(default_factory=list)
+    # callout
+    text: Optional[str] = None
+    tone: Optional[str] = None
+
+    source_chunk_ids: List[str] = Field(default_factory=list)
+
+
+class Presentation(BaseModel):
+    """The visual form of an answer, when the planner judged one warranted."""
+
+    layout: str = "prose"
+    blocks: List[PresentationBlock] = Field(default_factory=list)
+
+
 class QueryResponse(BaseModel):
     """Query response model — answer text plus a small set of quality metadata."""
 
@@ -287,6 +357,14 @@ class QueryResponse(BaseModel):
     citations: List[Citation] = Field(
         default_factory=list,
         description="Structured citations with extension-specific locators (page or char offsets), line numbers, and excerpts",
+    )
+    presentation: Optional[Presentation] = Field(
+        None,
+        description=(
+            "Renderable blocks when the query planner judged the answer worth "
+            "showing visually and every figure in them was verified against the "
+            "retrieved evidence. Absent for ordinary prose answers."
+        ),
     )
     execution_debug: Optional[ExecutionDebug] = Field(
         None,
@@ -662,8 +740,32 @@ def _build_query_response(
         missing_information=missing_information,
         source_chunk_ids=source_chunk_ids,
         citations=citations,
+        presentation=_parse_presentation(meta.get("presentation")),
         execution_debug=execution_debug,
     )
+
+
+def _parse_presentation(raw: Any) -> Optional[Presentation]:
+    """Convert the generation strategy's verified blocks into the wire model.
+
+    A malformed block costs only itself: the answer text is already complete without
+    any of this, so a validation error here must never turn a good answer into a 500.
+    """
+    if not isinstance(raw, dict):
+        return None
+
+    blocks: List[PresentationBlock] = []
+    for entry in raw.get("blocks") or []:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            blocks.append(PresentationBlock(**entry))
+        except ValidationError:
+            logger.warning("presentation_block_dropped", kind=entry.get("kind"))
+
+    if not blocks:
+        return None
+    return Presentation(layout=str(raw.get("layout") or "prose"), blocks=blocks)
 
 
 def _is_empty_retrieval_error(error: Any) -> bool:

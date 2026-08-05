@@ -41,6 +41,7 @@ from packages.retrieval.query_transform.tools.keyword_generation import KeywordG
 from packages.retrieval.query_transform.tools.metadata_inference import MetadataInferenceTool
 from packages.retrieval.query_transform.tools.query_expansion import QueryExpansionTool
 from packages.retrieval.query_transform.tools.query_rewrite import QueryRewriteTool
+from packages.retrieval.query_transform.tools.retrieval_planning import RetrievalPlanningTool
 from packages.retrieval.query_transform.tools.retrieval_strategy import RetrievalStrategyTool
 from packages.retrieval.query_transform.tools.semantic_expansion import SemanticExpansionTool
 from packages.retrieval.query_transform.tools.synonym_expansion import SynonymExpansionTool
@@ -136,6 +137,14 @@ class QueryTransformAgentFactory:
             RetrievalStrategyTool(
                 **shared,
                 default_strategy=config.default_retrieval_strategy,
+            ),
+            # Registered always, run only when the decision tree asks for it — it is
+            # the one tool that needs a corpus digest, which only exists when a probe
+            # pass ran ahead of this agent.
+            RetrievalPlanningTool(
+                **shared,
+                max_steps=config.max_plan_steps,
+                domain_context=domain,
             ),
         ]
 

@@ -193,9 +193,18 @@ class QueryTransformAgent(BaseAgent):
                         conversation_history.append(
                             Message(role=role, content=content.strip())
                         )
+            # Populated by the orchestrator from a probe retrieval pass: what the
+            # corpus actually holds for this query, including any queryable table.
+            # The prompt templates have always rendered this field; until the probe
+            # existed there was never anything to put in it.
+            raw_retrieval_context = input_data.data.get("retrieval_context")
+            retrieval_context = (
+                raw_retrieval_context if isinstance(raw_retrieval_context, dict) else None
+            )
             qt_input = QueryTransformInput(
                 user_query=query_text,
                 conversation_history=conversation_history,
+                retrieval_context=retrieval_context,
                 request_id=uuid4(),
             )
         else:
@@ -406,6 +415,9 @@ class QueryTransformAgent(BaseAgent):
             retrieval_intent=state.retrieval_intent,
             retrieval_strategy=state.retrieval_strategy,
             retriever_hints=state.retriever_hints,
+            # None unless the grounded planning tool ran; callers treat that as
+            # "retrieve once", which is what the pipeline did before it existed.
+            retrieval_plan=state.retrieval_plan,
             # Quality signals
             confidence_score=round(confidence, 4),
             ambiguity_score=round(state.ambiguity_score, 4),

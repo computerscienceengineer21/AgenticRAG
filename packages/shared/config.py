@@ -100,6 +100,37 @@ class DeepResearchSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="DEEP_RAG_")
 
 
+class PlanningSettings(BaseSettings):
+    """Grounded query planning: probe retrieval, plan execution, presentation.
+
+    Off by default. With ``probe_enabled`` false the pipeline behaves exactly as it
+    did before — the query transform stage plans from the query text alone — so each
+    stage of this feature can be turned on independently and rolled back on its own.
+    """
+
+    # Stage 1: the wide, un-reranked pass whose results describe the corpus to the
+    # planner. Deliberately larger than the answering top_k, because these chunks are
+    # a hint about what exists, not the evidence the answer is built from.
+    probe_enabled: bool = Field(default=False)
+    probe_top_k: int = Field(default=40)
+    digest_max_chars: int = Field(default=4000)
+
+    # Stage 2: the single grounded planning call that replaces blind decomposition.
+    # Requires the probe — planning without a digest is what the pipeline already does.
+    planning_enabled: bool = Field(default=False)
+    max_plan_steps: int = Field(default=6)
+
+    # Stage 3: hop budgets per planned approach. `deep` reuses DeepResearchSettings.
+    multi_step_max_hops: int = Field(default=2)
+    table_first_max_hops: int = Field(default=2)
+
+    # Stage 4: structured presentation blocks alongside the prose answer.
+    presentation_enabled: bool = Field(default=False)
+    max_presentation_blocks: int = Field(default=6)
+
+    model_config = SettingsConfigDict(env_prefix="PLANNING_")
+
+
 class TableSettings(BaseSettings):
     """Table extraction, chunking and query configuration.
 
@@ -139,6 +170,16 @@ class TableSettings(BaseSettings):
     artifact_dir: str = Field(default="./data/tables")
     sql_row_limit: int = Field(default=200)
     sql_timeout_s: float = Field(default=10.0)
+    # How many retrieved tables may be queried for one question. A runaway guard,
+    # not a working limit: every artifact-backed table among the retrieved chunks is
+    # queried, because a question can span two and answering from whichever ranked
+    # first silently drops the rest. Candidates run concurrently, and a table whose
+    # columns cannot answer returns "unanswerable" for the cost of one call.
+    query_max_tables: int = Field(default=8)
+    # Rows rendered into the generation context across *all* answering tables. Result
+    # chunks are prepended ahead of the retrieved passages, so without a shared
+    # budget several wide result sets evict the prose the answer also needs.
+    sql_total_row_limit: int = Field(default=50)
 
     model_config = SettingsConfigDict(env_prefix="TABLE_")
 
@@ -211,6 +252,7 @@ class Settings(BaseSettings):
     llm: LLMSettings = Field(default_factory=LLMSettings)
     observability: ObservabilitySettings = Field(default_factory=ObservabilitySettings)
     deep_research: DeepResearchSettings = Field(default_factory=DeepResearchSettings)
+    planning: PlanningSettings = Field(default_factory=PlanningSettings)
     table: TableSettings = Field(default_factory=TableSettings)
     plugin: PluginSettings = Field(default_factory=PluginSettings)
     api: APISettings = Field(default_factory=APISettings)

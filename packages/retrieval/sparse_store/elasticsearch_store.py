@@ -210,6 +210,73 @@ class ElasticsearchSparseStore:
             ranked.append((self._hit_to_chunk(hit), score))
         return ranked
 
+    def fetch_by_content_type(
+        self,
+        content_type: str,
+        *,
+        document_ids: Optional[List[str]] = None,
+        corpus_id: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[Chunk]:
+        """Fetch chunks of one content type outright, without ranking them.
+
+        Some chunks describe what the corpus *contains* rather than answering a
+        question, and a table's schema description is the clearest case: it is a
+        dozen short lines that lose every BM25 contest to the pages of prose
+        discussing the same subject. Retrieving it by relevance therefore fails
+        precisely when it matters — the committee table in a bank's annual report
+        ranks 87th for a question only that table can answer.
+
+        Enumerating them instead turns "which tables exist here?" from a similarity
+        problem into a lookup.
+
+        Args:
+            content_type: The ``metadata.content_type`` to fetch.
+            document_ids: Restrict to these documents; ``None`` means all.
+            corpus_id: Restrict to a corpus.
+            limit: Ceiling on chunks returned.
+
+        Returns:
+            Matching chunks, or an empty list when the index is missing or the
+            query fails — this is an enrichment, never a reason to fail a query.
+        """
+        client = self._get_client()
+        try:
+            if not client.indices.exists(index=self.index_name):
+                return []
+        except Exception:
+            return []
+
+        # `.keyword`, not the bare field: metadata values are mapped as analysed
+        # text, so a term query against them matches only when the analyser happens
+        # to leave the value as a single token. "table_schema" survived that;
+        # "table" did not, and the fetch silently returned nothing.
+        must: List[Dict[str, Any]] = [
+            {"term": {"metadata.content_type.keyword": str(content_type)}}
+        ]
+        if document_ids:
+            must.append({"terms": {"document_id": [str(d) for d in document_ids]}})
+        if corpus_id:
+            must.append({"term": {"corpus_id": str(corpus_id)}})
+
+        try:
+            response = client.search(
+                index=self.index_name,
+                body={"size": int(limit), "query": {"bool": {"must": must}}},
+            )
+        except Exception as exc:
+            logger.warning(
+                "sparse_fetch_by_content_type_failed",
+                content_type=content_type,
+                error=str(exc)[:200],
+            )
+            return []
+
+        return [
+            self._hit_to_chunk(hit)
+            for hit in response.get("hits", {}).get("hits", [])
+        ]
+
     def delete_by_document_id(self, document_id: str) -> int:
         """Delete all indexed chunks for ``document_id``."""
         if not document_id.strip():

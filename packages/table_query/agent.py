@@ -15,8 +15,10 @@ can sit unconditionally in the plan and cost a function call on prose questions.
 
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 import structlog
@@ -49,7 +51,7 @@ from packages.table_query.engine import (
     result_to_markdown,
     run_table_query,
 )
-from packages.table_query.prompts import build_sql_prompt
+from packages.table_query.prompts import build_sql_prompt, build_sql_retry_prompt
 
 logger = structlog.get_logger(__name__)
 
@@ -58,6 +60,15 @@ _UNANSWERABLE = "unanswerable"
 # Shared by the timeline event and the detail payload so a click on this row
 # finds the SQL and the rows it returned.
 _STEP_ID = "table-query"
+
+
+@dataclass
+class _TableOutcome:
+    """What one table gave back for the question."""
+
+    entry: CatalogEntry
+    sql: str
+    result: QueryResult
 
 
 class TableQueryAgent(BaseAgent):
@@ -133,7 +144,7 @@ class TableQueryAgent(BaseAgent):
         if not self._enabled():
             return AgentResult(success=True, data=chunks, metadata={"table_query": {"ran": False, "reason": "disabled"}})
 
-        tables = find_queryable_tables(chunks)
+        tables = self._select_tables(find_queryable_tables(chunks), payload)
         if not tables or not question:
             # The common case for a prose question: cost one call and get out.
             return AgentResult(
@@ -142,7 +153,6 @@ class TableQueryAgent(BaseAgent):
                 metadata={"table_query": {"ran": False, "reason": "no_queryable_table"}},
             )
 
-        entry = tables[0]
         step_id = self._step_id(context)
         await emit_step_event(
             context,
@@ -153,62 +163,70 @@ class TableQueryAgent(BaseAgent):
                 # No label: the orchestrator already named this row, and a second
                 # name for the same work is what produced two rows. The detail is
                 # the part worth contributing — it says what is being queried.
-                "detail": f"Querying {entry.caption or 'a table'} with SQL.",
+                "detail": f"Querying {tables[0].caption or 'a table'} with SQL.",
             },
         )
         started = time.perf_counter()
 
-        # Read once, before generation: the model needs the real DuckDB types to
-        # write a valid comparison, and the inspector shows the same profile so a
-        # reader sees exactly what the model was told.
-        profile = profile_table(entry.artifact_path)
-        sql = await self._generate_sql(question, entry, context, profile)
-        result = (
-            run_table_query(entry.artifact_path, sql)
-            if sql
-            else QueryResult(error="No SQL was produced.")
-        )
+        outcomes, attempts = await self._query_all_tables(tables, question, context)
+        answered = [o for o in outcomes if o.result.ok and o.result.rows]
         duration_ms = int((time.perf_counter() - started) * 1000)
 
+        # The first table that answered leads the report. The orchestrator's
+        # step-detail fallback reads `table_id`/`row_count`/`truncated` directly, so
+        # those keys keep describing one table even though several may have run.
+        primary = answered[0] if answered else None
         report: Dict[str, Any] = {
             "ran": True,
-            "table_id": entry.table_id,
-            "sql": result.sql or sql,
-            "row_count": result.row_count,
-            "truncated": result.truncated,
+            "table_id": primary.entry.table_id if primary else None,
+            "sql": primary.sql if primary else None,
+            "row_count": primary.result.row_count if primary else 0,
+            "truncated": primary.result.truncated if primary else False,
+            "tables_tried": attempts,
+            "tables_answered": [
+                {
+                    "table_id": outcome.entry.table_id,
+                    "sql": outcome.sql,
+                    "row_count": outcome.result.row_count,
+                }
+                for outcome in answered
+            ],
         }
-        if not result.ok:
-            report["error"] = result.error
+        if not answered:
+            # Why nothing was computed is the most useful thing this step can say.
+            report["error"] = (
+                "; ".join(a["outcome"] for a in attempts if a["outcome"] != "no rows returned")
+                or "No table returned any rows."
+            )
 
         self._record_detail(
             context,
             [
-                # Never allowed to vanish: on the "no SQL was produced" path both
-                # `result.sql` and `sql` are empty, and a step detail that shows
-                # neither the query nor a reason is useless.
-                code_section(
-                    "SQL fired",
-                    result.sql or sql or "The model produced no usable SQL.",
-                ),
                 kv_section(
                     "Result",
                     {
-                        "Rows returned": result.row_count,
-                        "Result truncated": result.truncated,
+                        "Tables queried": len(attempts),
+                        "Tables that answered": len(answered),
+                        "Rows computed": sum(o.result.row_count for o in answered),
                         "Duration": f"{duration_ms} ms",
                     },
                 ),
+                # Which candidates were considered and what each gave back. Without
+                # it, "the answer came from the wrong table" is invisible.
                 table_section(
-                    "Rows returned",
-                    result.columns,
-                    result.rows,
-                    empty_note=(
-                        "The query returned no rows."
-                        if result.ok
-                        else "The query failed before returning any rows — see Error below."
-                    ),
+                    "Tables considered",
+                    ["Table", "Outcome"],
+                    [[a["table"], a["outcome"]] for a in attempts],
+                    empty_note="No table was in play.",
                 ),
-                text_section("Error", result.error),
+                # Never allowed to vanish: when nothing answered, both the SQL and
+                # the rows are empty, and a step detail showing neither the query nor
+                # a reason is useless.
+                code_section(
+                    "SQL fired",
+                    self._sql_fired(outcomes),
+                ),
+                *self._rows_sections(outcomes),
             ],
         )
 
@@ -218,18 +236,13 @@ class TableQueryAgent(BaseAgent):
                 "type": "step_complete",
                 "agent_name": self.name,
                 "step_id": step_id,
-                "detail": (
-                    f"{result.row_count} row(s) computed."
-                    if result.ok
-                    else "Falling back to the retrieved text."
-                ),
-                "success": bool(result.ok),
+                "detail": self._completion_detail(answered),
+                "success": bool(answered),
                 "duration_ms": duration_ms,
-                **({"error": result.error} if not result.ok else {}),
             },
         )
 
-        if not result.ok or not result.rows:
+        if not answered:
             # Leave the evidence untouched; the retrieved table text is still there.
             return AgentResult(success=True, data=chunks, metadata={"table_query": report})
 
@@ -238,14 +251,278 @@ class TableQueryAgent(BaseAgent):
         # max_context_chars: break`), and that budget defaults to 4000 while a
         # single table chunk may be 4000 on its own. Appended, the computed answer
         # was silently truncated away and the model reported having no data.
-        evidence = self._result_chunk(entry, result)
+        evidence = self._result_chunks(answered)
         kept = self._cap_per_table(chunks)
         report["chunks_capped"] = len(chunks) - len(kept)
         return AgentResult(
             success=True,
-            data=[evidence] + kept,
+            data=evidence + kept,
             metadata={"table_query": report},
         )
+
+    @staticmethod
+    def _completion_detail(answered: List["_TableOutcome"]) -> str:
+        """The one line the timeline row shows once this step finishes."""
+        if not answered:
+            return "Falling back to the retrieved text."
+        rows = sum(outcome.result.row_count for outcome in answered)
+        if len(answered) == 1:
+            return f"{rows} row(s) computed."
+        return f"{rows} row(s) computed from {len(answered)} tables."
+
+    @staticmethod
+    def _sql_fired(outcomes: List["_TableOutcome"]) -> str:
+        """Every statement actually sent, successful or not.
+
+        A failed statement is the one a reader most needs to see, so this renders
+        from all outcomes rather than only the ones that returned rows.
+        """
+        written = [outcome for outcome in outcomes if outcome.sql]
+        if not written:
+            return "The model produced no usable SQL."
+        if len(written) == 1:
+            # The common single-table case stays a bare statement.
+            return written[0].sql
+        return "\n\n".join(
+            f"-- {o.entry.caption or o.entry.table_id}\n{o.sql}" for o in written
+        )
+
+    @staticmethod
+    def _rows_sections(outcomes: List["_TableOutcome"]) -> List[Any]:
+        """Render each table's rows for the inspector.
+
+        The first keeps the plain "Rows returned" title so the single-table case —
+        still the overwhelmingly common one — reads exactly as it always has; any
+        further tables are named, because with several in play "which table is this?"
+        is the first question a reader has.
+        """
+        if not outcomes:
+            return [
+                table_section(
+                    "Rows returned",
+                    None,
+                    None,
+                    empty_note="No table was queried.",
+                )
+            ]
+
+        sections: List[Any] = []
+        for index, outcome in enumerate(outcomes):
+            title = (
+                "Rows returned"
+                if index == 0
+                else f"Rows returned — {outcome.entry.caption or outcome.entry.table_id}"
+            )
+            sections.append(
+                table_section(
+                    title,
+                    outcome.result.columns,
+                    outcome.result.rows,
+                    empty_note=(
+                        "The query returned no rows."
+                        if outcome.result.ok
+                        else "The query failed before returning any rows — see Error below."
+                    ),
+                )
+            )
+        # The error belongs with the rows it explains, and only the failures have one.
+        for outcome in outcomes:
+            if not outcome.result.ok and outcome.result.error:
+                sections.append(text_section("Error", outcome.result.error))
+                break
+        return sections
+
+    @staticmethod
+    def _select_tables(
+        tables: List[CatalogEntry],
+        payload: Dict[str, Any],
+    ) -> List[CatalogEntry]:
+        """Order the candidate tables, honouring an explicitly planned one first.
+
+        A planner that has seen the corpus digest knows which table bears on the
+        question; retrieval rank is a much weaker signal, and on a document holding
+        nineteen tables it is routinely wrong. When the plan names a table, that one
+        leads. A named table absent from the retrieved set is logged and ignored
+        rather than treated as an error — the plan was made before retrieval ran, so
+        it can legitimately name a table this pass did not surface.
+        """
+        if not tables:
+            return []
+
+        planned = payload.get("table_id")
+        ordered = list(tables)
+
+        if planned:
+            wanted = str(planned)
+            chosen = [entry for entry in ordered if entry.table_id == wanted]
+            if chosen:
+                ordered = chosen + [e for e in ordered if e.table_id != wanted]
+            else:
+                # The plan is made before retrieval runs, so it may legitimately name
+                # a table this pass did not surface. Resolve it from the catalog the
+                # caller supplied rather than dropping the planner's choice.
+                catalog = [
+                    entry
+                    for entry in find_queryable_tables(payload.get("catalog") or [])
+                    if entry.table_id == wanted
+                ]
+                if catalog:
+                    ordered = catalog + ordered
+                else:
+                    logger.info(
+                        "table_query_planned_table_unavailable",
+                        table_id=wanted,
+                        available=[e.table_id for e in ordered],
+                    )
+
+        return ordered[: TableQueryAgent._max_tables()]
+
+    @staticmethod
+    def _max_tables() -> int:
+        try:
+            from packages.shared.config import get_settings
+
+            return max(1, int(get_settings().table.query_max_tables))
+        except Exception:
+            return 8
+
+    async def _query_all_tables(
+        self,
+        tables: List[CatalogEntry],
+        question: str,
+        context: ExecutionContext | None,
+    ) -> tuple[List["_TableOutcome"], List[Dict[str, str]]]:
+        """Query every candidate table concurrently and report what each gave back.
+
+        A question is not obliged to live in one table — "how did fee income compare
+        with headcount" spans two — and answering from whichever table ranked first
+        silently drops the rest. Every candidate is asked, and every one that returns
+        rows becomes evidence.
+
+        This is affordable because the SQL prompt already tells the model to return
+        ``SELECT 'unanswerable' AS note`` when the columns cannot answer the
+        question, so an irrelevant table costs one generation call and contributes
+        nothing. Concurrency keeps the wall-clock cost close to a single table's.
+
+        Returns:
+            ``(outcomes, attempts)`` — every table's outcome in *candidate* order
+            rather than completion order, so the inspector reads deterministically,
+            and a one-line record per table. A statement that failed is kept: it is
+            the one a reader most needs to see.
+        """
+        results = await asyncio.gather(
+            *(self._query_one_table(entry, question, context) for entry in tables),
+            return_exceptions=True,
+        )
+
+        outcomes: List[_TableOutcome] = []
+        attempts: List[Dict[str, str]] = []
+
+        for entry, outcome in zip(tables, results, strict=True):
+            label = entry.caption or entry.table_id
+
+            if isinstance(outcome, BaseException):
+                # One table raising must not lose the others' answers.
+                logger.warning(
+                    "table_query_candidate_failed",
+                    table_id=entry.table_id,
+                    error=str(outcome)[:200],
+                )
+                attempts.append({"table": label, "outcome": f"error: {outcome}"[:200]})
+                continue
+
+            outcomes.append(outcome)
+            if outcome.result.ok and outcome.result.rows:
+                attempts.append(
+                    {"table": label, "outcome": f"{outcome.result.row_count} row(s)"}
+                )
+            else:
+                attempts.append(
+                    {
+                        "table": label,
+                        "outcome": (
+                            f"error: {outcome.result.error}"[:200]
+                            if not outcome.result.ok
+                            else "no rows returned"
+                        ),
+                    }
+                )
+
+        return outcomes, attempts
+
+    async def _query_one_table(
+        self,
+        entry: CatalogEntry,
+        question: str,
+        context: ExecutionContext | None,
+    ) -> "_TableOutcome":
+        """Profile, generate, run, and correct once — for a single table."""
+        # Read before generation: the model needs the real DuckDB types to write a
+        # valid comparison, and the inspector shows the same profile so a reader
+        # sees exactly what the model was told.
+        profile = profile_table(entry.artifact_path)
+        sql = await self._generate_sql(question, entry, context, profile)
+        result = (
+            run_table_query(entry.artifact_path, sql)
+            if sql
+            else QueryResult(error="No SQL was produced.")
+        )
+
+        # One correction attempt. A binder error names the column and type it could
+        # not use, which is far more actionable than re-asking the same question and
+        # hoping the next guess differs.
+        if sql and not result.ok:
+            retried = await self._retry_sql(
+                question, entry, context, profile, sql, result.error or ""
+            )
+            if retried is not None:
+                sql, result = retried
+
+        return _TableOutcome(entry=entry, sql=sql or "", result=result)
+
+    async def _retry_sql(
+        self,
+        question: str,
+        entry: CatalogEntry,
+        context: ExecutionContext | None,
+        profile: TableProfile | None,
+        failed_sql: str,
+        error: str,
+    ) -> Optional[tuple[str, QueryResult]]:
+        """Re-prompt once with the failing statement and the database's message."""
+        prompt = build_sql_retry_prompt(
+            question, entry.prompt_schema(), failed_sql, error, profile
+        )
+        try:
+            response = await self.llm.complete(
+                prompt,
+                system_prompt=(
+                    "You correct a single read-only DuckDB SELECT statement. "
+                    "Output SQL only."
+                ),
+            )
+        except Exception as exc:
+            logger.warning("table_query_sql_retry_failed", error=str(exc))
+            return None
+
+        corrected = (getattr(response, "content", "") or "").strip()
+        if not corrected or _UNANSWERABLE in corrected.lower():
+            return None
+
+        result = run_table_query(entry.artifact_path, corrected)
+        self._record_detail(
+            context,
+            [
+                text_section("First attempt failed", f"{failed_sql}\n\n{error}"),
+                code_section("Corrected SQL", corrected),
+            ],
+        )
+        logger.info(
+            "table_query_sql_retried",
+            table_id=entry.table_id,
+            recovered=bool(result.ok),
+        )
+        return corrected, result
 
     @staticmethod
     def _cap_per_table(chunks: List[Any]) -> List[Any]:
@@ -411,9 +688,52 @@ class TableQueryAgent(BaseAgent):
             return None
         return sql
 
-    def _result_chunk(self, entry: CatalogEntry, result: QueryResult) -> Chunk:
+    def _result_chunks(self, answered: List["_TableOutcome"]) -> List[Chunk]:
+        """Render every answering table, within one shared row budget.
+
+        Each result chunk is prepended ahead of the retrieved passages, so together
+        they can consume the whole generation context and evict the prose the answer
+        also needs. The budget is shared and spent on the *smallest* results first,
+        so one wide table cannot starve the others — losing a rows-to-render cap on a
+        large aggregate is far cheaper than losing a small table's answer entirely.
+        """
+        budget = self._total_row_limit()
+        remaining = budget
+        allowances: Dict[int, int] = {}
+
+        # Smallest first, each taking an equal share of what is left. A result that
+        # fits comfortably takes only what it needs and returns the rest.
+        for position in sorted(
+            range(len(answered)), key=lambda i: answered[i].result.row_count
+        ):
+            share = max(1, remaining // max(1, len(answered) - len(allowances)))
+            take = min(answered[position].result.row_count, share)
+            allowances[position] = take
+            remaining -= take
+
+        return [
+            self._result_chunk(outcome.entry, outcome.result, max_rows=allowances[index])
+            for index, outcome in enumerate(answered)
+        ]
+
+    @staticmethod
+    def _total_row_limit() -> int:
+        try:
+            from packages.shared.config import get_settings
+
+            return max(1, int(get_settings().table.sql_total_row_limit))
+        except Exception:
+            return 50
+
+    def _result_chunk(
+        self,
+        entry: CatalogEntry,
+        result: QueryResult,
+        *,
+        max_rows: int = 50,
+    ) -> Chunk:
         """Wrap a result set as a grounded chunk, carrying the SQL that produced it."""
-        markdown = result_to_markdown(result)
+        markdown = result_to_markdown(result, max_rows=max_rows)
         header = f"Computed from table: {entry.caption or entry.table_id}"
         content = f"{header}\nSQL: {result.sql}\n\n{markdown}"
         metadata: Dict[str, Any] = {
@@ -421,6 +741,14 @@ class TableQueryAgent(BaseAgent):
             "table_id": entry.table_id,
             "document_id": entry.document_id,
             "table_sql": result.sql,
+            # The result set kept in structured form, not only as the markdown above.
+            # A presentation block built from these cells is the engine's own output;
+            # rebuilt from the rendered markdown it would be a transcription, with
+            # every chance to go wrong that transcription implies.
+            "table_result_columns": list(result.columns),
+            "table_result_rows": [
+                ["" if cell is None else str(cell) for cell in row] for row in result.rows
+            ],
         }
         if entry.caption:
             metadata["table_caption"] = entry.caption

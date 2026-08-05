@@ -18,6 +18,7 @@ import { useConsoleStore } from "@/stores/console-store";
 import type { DeepResearchMode, ResponseStyle } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { Markdown } from "./markdown";
+import { PresentationBlocks } from "./presentation";
 
 const DEFAULT_PARAMS = {
   top_k: 8,
@@ -403,6 +404,16 @@ export function ChatPanel() {
                 ) : run.answer ? (
                   <div className="space-y-2">
                     <MessageBubble role="assistant" content={run.answer} />
+                    {/* Structured blocks, when the planner judged the answer worth
+                        showing. Indented to the bubble, and always in addition to
+                        the prose above — never instead of it. */}
+                    {run.responsePayload?.presentation ? (
+                      <div className="ml-9">
+                        <PresentationBlocks
+                          presentation={run.responsePayload.presentation}
+                        />
+                      </div>
+                    ) : null}
                     {/* Citations summary */}
                     {(run.responsePayload?.source_chunk_ids?.length ?? 0) > 0 && (
                       <div className="ml-9 flex items-center gap-1.5 text-[11px] text-muted-foreground">

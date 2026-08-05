@@ -265,6 +265,86 @@ Return JSON:
 }
 Respond with JSON only.""",
 
+    # ---- Grounded retrieval planning ----------------------------------------
+    # The only prompt in this registry that sees real corpus content. Every other
+    # tool reasons about the wording of the question; this one reasons about
+    # whether the corpus can answer it and what it would take.
+    "retrieval_planning": """\
+You plan how to answer a question from a private document corpus. You do not answer
+it. You decide what to look up, in what order, and how the finished answer should be
+presented.
+
+QUESTION:
+{{ query }}
+{% if conversation_history %}
+CONVERSATION SO FAR:
+{% for msg in conversation_history[-3:] %}
+{{ msg.role }}: {{ msg.content }}
+{% endfor %}
+{% endif %}
+{% if domain_context %}
+DOMAIN: {{ domain_context }}
+{% endif %}
+
+WHAT A SAMPLE OF THE CORPUS ACTUALLY CONTAINS:
+{{ evidence_digest }}
+
+Choose an approach:
+- "single_pass": the sampled passages already look sufficient; one ordinary retrieval
+  will do. Prefer this. Most questions do not need more.
+- "table_first": the answer is a computation over one of the tables listed above —
+  a total, an average, a maximum, a count, or a lookup in a table too large to read.
+- "multi_step": the answer depends on facts that must be looked up separately, where
+  a later lookup needs the result of an earlier one.
+- "deep": the question is genuinely open-ended and needs repeated searching and
+  reassessment.
+
+Rules for steps:
+- At most {{ max_steps }} steps. Fewer is better.
+- Every "question" must be self-contained — answerable without reading the others.
+- Use "depends_on" only when a step genuinely needs an earlier step's result.
+- For a "table_query" step, "table_id" MUST be copied exactly from the list above.
+  Never invent a table_id. If no listed table fits, do not use a table_query step.
+- "table_intent" says what to compute ("total fee per region for FY25"). It is not
+  SQL, and it is never the answer.
+- Plan what to FIND. Never state a figure, a total, or a conclusion yourself.
+
+Rules for presentation — set "eligible": true only when the answer will contain
+structured data worth showing visually, and the steps above actually gather it:
+- kpi_row: a small set of headline figures
+- comparison: two or more named things compared on the same attributes
+- trend: one measure over time
+- breakdown: parts of a whole
+- timeline: dated events in order
+Otherwise use "prose" with "eligible": false. Prose is the right answer for most
+questions, and a chart built from one number is worse than a sentence.
+
+Return JSON only:
+{
+  "approach": "single_pass" | "table_first" | "multi_step" | "deep",
+  "reasoning": "<one or two sentences>",
+  "answer_contract": "<what the finished answer must contain>",
+  "max_hops": <integer 1-5>,
+  "steps": [
+    {
+      "id": "s1",
+      "kind": "retrieve" | "table_query" | "derive",
+      "question": "<self-contained question>",
+      "reason": "<why this is needed>",
+      "depends_on": [],
+      "table_id": "<only for table_query, copied from above>",
+      "table_intent": "<only for table_query>"
+    }
+  ],
+  "presentation": {
+    "eligible": <true|false>,
+    "layout": "prose" | "kpi_row" | "comparison" | "trend" | "breakdown" | "timeline",
+    "requested_blocks": ["kpi", "bar", "line", "table", "comparison", "timeline"],
+    "rationale": "<one sentence>"
+  }
+}
+Respond with JSON only.""",
+
     # ---- Acronym expansion --------------------------------------------------
     "acronym_expansion": """\
 Identify and expand any acronyms or abbreviations in the following query.

@@ -37,6 +37,13 @@ from packages.core.step_details import (
 )
 from packages.core.step_events import emit_step_event
 from packages.deep_research.config import DeepResearchRuntimeConfig
+from packages.deep_research.loop import (
+    budget_for,
+    hop_waves,
+    reflection_enabled,
+    sub_questions_for,
+    table_steps_for,
+)
 from packages.deep_research.prompts import (
     DEEP_PLAN_PROMPT,
     DEEP_PLAN_SYSTEM_PROMPT,
@@ -60,7 +67,11 @@ from packages.numeric.quantity import parse_quantity
 from packages.observability.decorators import trace_agent
 from packages.retrieval.query_transform.llm.base import BaseLLMClient
 from packages.retrieval.query_transform.llm.factory import LLMClientFactory
-from packages.retrieval.query_transform.schemas import LLMProviderConfig
+from packages.retrieval.query_transform.schemas import (
+    LLMProviderConfig,
+    PlanApproach,
+    RetrievalPlan,
+)
 from packages.retrieval.reranking_agent import ReRankingAgent
 from packages.retrieval.retrieval_agent import RetrievalAgent
 from packages.shared.types import (
@@ -109,6 +120,7 @@ class DeepResearchAgent(BaseAgent):
         tool_registry: ToolRegistry | None = None,
         metrics_collector: MetricsCollector | None = None,
         llm_client: BaseLLMClient | None = None,
+        table_query_agent: Any | None = None,
     ) -> None:
         """Initialize the deep research agent.
 
@@ -120,6 +132,9 @@ class DeepResearchAgent(BaseAgent):
             tool_registry: Registry required by :class:`BaseAgent`.
             metrics_collector: Optional metrics collector.
             llm_client: Pre-built client; primarily an injection seam for tests.
+            table_query_agent: Optional ``TableQueryAgent``. Without it the loop can
+                only search text, so a planned table step degrades to retrieval —
+                which is what this loop did before it could compute at all.
         """
         super().__init__(
             name="DeepResearchAgent",
@@ -134,6 +149,7 @@ class DeepResearchAgent(BaseAgent):
         )
         self.retrieval_agent = retrieval_agent
         self.reranking_agent = reranking_agent
+        self.table_query_agent = table_query_agent
         self.config = config or DeepResearchRuntimeConfig()
         self._llm_config = llm_config
         self._llm_client = llm_client
@@ -187,6 +203,23 @@ class DeepResearchAgent(BaseAgent):
         cfg = payload.get("config")
         if not isinstance(cfg, DeepResearchRuntimeConfig):
             cfg = self.config
+
+        # A grounded planner has already seen a sample of the corpus, so its plan is
+        # better information than this loop's blind first guess. When one is supplied
+        # the early hops execute it; later hops fall back to planning for themselves.
+        seed_plan = payload.get("seed_plan")
+        if not isinstance(seed_plan, RetrievalPlan):
+            seed_plan = None
+        if seed_plan is not None:
+            cfg = budget_for(seed_plan, cfg)
+        pending_waves = hop_waves(seed_plan.steps) if seed_plan is not None else []
+        reflect_between_hops = reflection_enabled(seed_plan)
+        # Only a deep plan is open-ended enough to justify the loop reasoning past
+        # what was planned; the bounded approaches stop when their steps are done.
+        keep_planning_after_seed = (
+            seed_plan is not None and seed_plan.approach is PlanApproach.DEEP
+        )
+
         started = time.perf_counter()
         report = DeepResearchReport(
             engaged=True,
@@ -218,46 +251,89 @@ class DeepResearchAgent(BaseAgent):
                 stop_reason = "time_budget_exhausted"
                 break
 
-            plan = await self._plan_hop(query, evidence, known_facts, gaps, asked, depth, cfg)
-            if plan.sufficient:
-                stop_reason = "planner_reported_sufficient"
-                break
-            if not plan.sub_questions:
-                stop_reason = "planner_proposed_no_sub_questions"
-                break
-
-            sub_questions = self._select_sub_questions(plan.sub_questions, asked, cfg, report)
-            if not sub_questions:
-                stop_reason = (
-                    "hop_budget_exhausted"
-                    if report.hops_used >= cfg.max_total_hops
-                    else "planner_repeated_sub_questions"
+            # ---- Where this hop's work comes from ---------------------------
+            wave_table_steps: list[Any] = []
+            if pending_waves:
+                wave = pending_waves.pop(0)
+                wave_table_steps = table_steps_for(wave)
+                sub_questions = self._select_sub_questions(
+                    sub_questions_for(wave), asked, cfg, report
                 )
+                # A wave of nothing but table steps is legitimate — the whole answer
+                # may be one computation — so an empty sub-question list only stops
+                # the loop when there is no table work either.
+                if not sub_questions and not wave_table_steps:
+                    stop_reason = "planner_repeated_sub_questions"
+                    break
+            elif seed_plan is not None and not keep_planning_after_seed:
+                # The plan is the plan. A planner that saw the corpus decided what
+                # this question needs; once its steps are done, spending another
+                # call to ask a blind planner whether to continue would undo the
+                # budget the approach was chosen for.
+                stop_reason = "seed_plan_completed"
                 break
+            else:
+                plan = await self._plan_hop(
+                    query, evidence, known_facts, gaps, asked, depth, cfg
+                )
+                if plan.sufficient:
+                    stop_reason = "planner_reported_sufficient"
+                    break
+                if not plan.sub_questions:
+                    stop_reason = "planner_proposed_no_sub_questions"
+                    break
 
-            new_chunk_count = await self._run_hop(
+                sub_questions = self._select_sub_questions(
+                    plan.sub_questions, asked, cfg, report
+                )
+                if not sub_questions:
+                    stop_reason = (
+                        "hop_budget_exhausted"
+                        if report.hops_used >= cfg.max_total_hops
+                        else "planner_repeated_sub_questions"
+                    )
+                    break
+
+            new_chunk_count = 0
+            if sub_questions:
+                new_chunk_count = await self._run_hop(
+                    query=query,
+                    sub_questions=sub_questions,
+                    depth=depth,
+                    context=context,
+                    evidence=evidence,
+                    report=report,
+                    retrieval_strategy=str(payload.get("retrieval_strategy") or "hybrid"),
+                    cfg=cfg,
+                )
+                asked.extend(sq.question for sq in sub_questions)
+
+            # Table work runs after retrieval in the same hop: the table agent finds
+            # its target among the accumulated chunks, so it needs this hop's
+            # passages already merged in.
+            new_chunk_count += await self._run_table_steps(
+                steps=wave_table_steps,
                 query=query,
-                sub_questions=sub_questions,
                 depth=depth,
                 context=context,
                 evidence=evidence,
                 report=report,
-                retrieval_strategy=str(payload.get("retrieval_strategy") or "hybrid"),
                 cfg=cfg,
+                table_catalog=payload.get("table_catalog") or [],
             )
-            asked.extend(sq.question for sq in sub_questions)
 
             stagnant_hops = stagnant_hops + 1 if new_chunk_count == 0 else 0
             if stagnant_hops >= cfg.stagnation_hops:
                 stop_reason = "no_new_evidence"
                 break
 
-            reflection = await self._reflect(query, evidence, cfg)
-            known_facts = reflection.known_facts or known_facts
-            gaps = reflection.remaining_gaps or gaps
-            if reflection.sufficient:
-                stop_reason = "evidence_sufficient"
-                break
+            if reflect_between_hops:
+                reflection = await self._reflect(query, evidence, cfg)
+                known_facts = reflection.known_facts or known_facts
+                gaps = reflection.remaining_gaps or gaps
+                if reflection.sufficient:
+                    stop_reason = "evidence_sufficient"
+                    break
 
             if report.hops_used >= cfg.max_total_hops:
                 stop_reason = "hop_budget_exhausted"
@@ -453,6 +529,106 @@ class DeepResearchAgent(BaseAgent):
             )
 
         return new_total
+
+    async def _run_table_steps(
+        self,
+        *,
+        steps: Sequence[Any],
+        query: Query,
+        depth: int,
+        context: ExecutionContext,
+        evidence: dict[str, Chunk],
+        report: DeepResearchReport,
+        cfg: DeepResearchRuntimeConfig,
+        table_catalog: Sequence[Any] = (),
+    ) -> int:
+        """Answer a wave's table steps with SQL and fold the results into evidence.
+
+        Retrieval finds text and cannot compute; a total, a maximum or a lookup in a
+        table too large to read is arithmetic over a column. Running this inside the
+        loop — rather than once, before it, as the linear pipeline does — is what
+        lets a later hop ask a question whose answer depends on a computed value.
+
+        Failures are absorbed. A table step that produces no rows leaves the
+        retrieved text in place, exactly as the standalone table agent does.
+
+        Returns:
+            Number of computed-result chunks added to ``evidence``.
+        """
+        if not steps:
+            return 0
+
+        if self.table_query_agent is None:
+            self.logger.info("deep_research_table_step_skipped", reason="no_table_agent")
+            return 0
+
+        added = 0
+        for index, step in enumerate(steps):
+            question = step.table_intent or step.question
+            hop = HopRecord(question=question, reason=step.reason, depth=depth)
+            started = time.perf_counter()
+
+            try:
+                # The catalog rides under its own key rather than being folded into
+                # the evidence. The agent queries every table present in `context`,
+                # so merging thirty catalogued schemas in would fire thirty SQL
+                # generations; here the catalog is consulted only to resolve a
+                # planned table retrieval never surfaced.
+                result = await self.table_query_agent.execute(
+                    AgentInput(
+                        data={
+                            "query": question,
+                            "context": list(evidence.values()),
+                            "catalog": list(table_catalog),
+                            # Without this the agent re-derives the top-ranked table
+                            # and the planner's choice — made against the corpus
+                            # digest — is silently discarded.
+                            "table_id": step.table_id,
+                        }
+                    ),
+                    context,
+                )
+                returned = result.data if isinstance(result.data, list) else []
+                # The agent returns the whole chunk list with any computed result
+                # prepended, so only genuinely new chunks count as progress.
+                hop.chunks_found = len(returned)
+                hop.new_chunks = self._merge_chunks(
+                    evidence, returned, cfg.max_evidence_chunks
+                )
+                added += hop.new_chunks
+            except Exception as exc:  # noqa: BLE001 - degrade to the retrieved text
+                hop.error = str(exc)
+                self.logger.warning(
+                    "deep_research_table_step_failed",
+                    depth=depth,
+                    table_id=step.table_id,
+                    error=str(exc)[:300],
+                )
+
+            hop.duration_ms = int((time.perf_counter() - started) * 1000)
+            report.hops_used += 1
+            report.sub_questions.append(hop)
+
+            await emit_step_event(
+                context,
+                {
+                    "type": "step_complete",
+                    "agent_name": "DeepResearchAgent",
+                    "step_id": f"deep-{depth}-table-{index}",
+                    "label": f"Hop {depth} · table query",
+                    "detail": (
+                        f"Computed from {step.table_id}."
+                        if hop.error is None
+                        else "Falling back to the retrieved text."
+                    ),
+                    "depth": depth,
+                    "success": hop.error is None,
+                    "duration_ms": hop.duration_ms,
+                    **({"error": hop.error} if hop.error else {}),
+                },
+            )
+
+        return added
 
     async def _retrieve_sub_question(
         self,

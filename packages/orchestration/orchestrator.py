@@ -19,6 +19,7 @@ from packages.core.step_details import (
     kv_section,
     record_step_detail,
     set_current_step,
+    table_section,
     text_section,
 )
 from packages.core.step_events import emit_step_event as _emit_step_event
@@ -26,6 +27,7 @@ from packages.deep_research.config import DeepResearchRuntimeConfig
 from packages.observability.attributes import SpanAttributes
 from packages.observability.decorators import trace_pipeline
 from packages.orchestration.decision_engine import DecisionEngine
+from packages.orchestration.evidence_digest import build_evidence_digest
 from packages.orchestration.execution_plan import ExecutionPlan
 from packages.orchestration.planner import PlannerAgent
 from packages.orchestration.runtime_state import RuntimeStateStore
@@ -53,7 +55,15 @@ _DEEP_TRIGGER_LABELS = {
     "deep_only_requested": (
         "Deep research ran directly — the single-pass answer was skipped."
     ),
+    "plan_requires_multi_step": (
+        "The query planner judged this question to need more than one lookup."
+    ),
 }
+
+# Ceiling on the table catalog handed to the planner. A large report holds a few
+# dozen tables; listing them costs one short line each, and beyond this the prompt
+# is better spent on the passages themselves.
+_MAX_CATALOG_TABLES = 30
 
 
 def _set_current_span_json(key: str, value: Any) -> None:
@@ -308,6 +318,12 @@ class GlobalOrchestrator:
             trigger_reason = "forced_by_user"
         else:
             trigger_reason = self._should_escalate(result)
+            # A grounded plan that asked for more than one hop is a reason to run the
+            # loop in its own right. Escalating only on a bad-looking answer means
+            # the planner can see the question needs two lookups, say so, and be
+            # ignored — which is the gap this whole path exists to close.
+            if trigger_reason is None and self._plan_wants_the_loop(workflow_context):
+                trigger_reason = "plan_requires_multi_step"
             if trigger_reason is None:
                 return result
 
@@ -322,6 +338,85 @@ class GlobalOrchestrator:
             trigger_reason=trigger_reason,
         )
         return result if deep is None else deep
+
+    @staticmethod
+    def _fetch_table_catalog(
+        workflow_context: WorkflowContext,
+        context: Optional[ExecutionContext],
+    ) -> List[Any]:
+        """List the queryable tables in the documents this query is scoped to.
+
+        Discovery by retrieval fails for exactly the tables that matter. A schema
+        description is a dozen short lines; the prose around it repeats the same
+        vocabulary for pages, so BM25 ranks the table far below the text that merely
+        talks about it — measured at rank 87 for a question only that table could
+        answer. Enumerating them makes the planner's choice a decision rather than a
+        lottery.
+
+        Best-effort throughout: no store, no index, or a failed query all yield an
+        empty catalog, and the planner falls back to whatever retrieval surfaced.
+        """
+        # Imported here, not at module scope: `packages.table_query` reaches back
+        # into retrieval, and a top-level edge from the orchestrator closes a cycle.
+        from packages.table_query.catalog import SCHEMA_CONTENT_TYPE
+
+        store = (getattr(context, "metadata", {}) or {}).get("sparse_store")
+        fetch = getattr(store, "fetch_by_content_type", None)
+        if fetch is None:
+            return []
+
+        query = workflow_context.query
+        metadata = dict(getattr(query, "metadata", {}) or {})
+        document_ids = metadata.get("document_ids") or (
+            [metadata["document_id"]] if metadata.get("document_id") else None
+        )
+
+        try:
+            return fetch(
+                SCHEMA_CONTENT_TYPE,
+                document_ids=[str(d) for d in document_ids] if document_ids else None,
+                corpus_id=metadata.get("corpus_id"),
+                limit=_MAX_CATALOG_TABLES,
+            )
+        except Exception as exc:  # noqa: BLE001 - enrichment, never fatal
+            logger.warning("table_catalog_fetch_failed", error=str(exc)[:200])
+            return []
+
+    @staticmethod
+    def _apply_presentation_intent(
+        step: Any,
+        base_input: Dict[str, Any],
+        workflow_context: WorkflowContext,
+    ) -> None:
+        """Switch generation to the presentation strategy when the plan asked for it.
+
+        Silently does nothing unless the feature is enabled, the planner marked the
+        answer eligible, and it chose a layout other than prose — so the default
+        remains the strategy the policy engine picked.
+        """
+        if not get_settings().planning.presentation_enabled:
+            return
+
+        plan = workflow_context.get_metadata("retrieval_plan")
+        presentation = getattr(plan, "presentation", None)
+        if presentation is None or not presentation.eligible:
+            return
+
+        step.parameters = {
+            **dict(step.parameters or {}),
+            "strategy": "presentation",
+            "layout": presentation.layout.value,
+        }
+        base_input["presentation_layout"] = presentation.layout.value
+
+    @staticmethod
+    def _plan_wants_the_loop(workflow_context: WorkflowContext) -> bool:
+        """Whether the grounded plan asked for work a single pass cannot do."""
+        plan = workflow_context.get_metadata("retrieval_plan")
+        if plan is None:
+            return False
+        approach = getattr(getattr(plan, "approach", None), "value", None)
+        return approach in {"multi_step", "table_first", "deep"}
 
     @staticmethod
     def _deep_research_overrides(query: Any) -> Dict[str, Any]:
@@ -482,6 +577,12 @@ class GlobalOrchestrator:
             "response_style": params.get("response_style") or query_meta.get("response_style"),
             "retrieval_strategy": query_meta.get("retrieval_strategy") or "hybrid",
             "config": run_config,
+            # When present, the loop executes these steps instead of guessing its
+            # own first hop — including any table query the planner chose.
+            "seed_plan": workflow_context.get_metadata("retrieval_plan"),
+            # Schema chunks for every table in scope, so a planned table query can
+            # reach a table retrieval never ranked highly enough to return.
+            "table_catalog": workflow_context.get_metadata("table_catalog") or [],
         }
 
         try:
@@ -660,7 +761,9 @@ class GlobalOrchestrator:
                     continue
 
                 # Prepare input
-                step_input_data = self._build_step_input(step, results, workflow_context)
+                step_input_data = self._build_step_input(
+                    step, results, workflow_context, context
+                )
                 agent_input = AgentInput(
                     data=step_input_data,
                     parameters=step.parameters,
@@ -686,6 +789,11 @@ class GlobalOrchestrator:
                     ],
                 )
 
+                # Two RetrievalAgent steps can appear in one plan — the probe that
+                # informs planning and the pass that gathers the answer's evidence.
+                # They would otherwise render as two identically named rows.
+                is_probe = bool((step.input_data or {}).get("probe"))
+
                 # Execute agent
                 try:
                     await _emit_step_event(
@@ -695,6 +803,14 @@ class GlobalOrchestrator:
                             "agent_name": step.agent_name,
                             "step_id": str(step.step_id),
                             "index": step_index,
+                            **(
+                                {
+                                    "label": "Corpus probe",
+                                    "detail": "Sampling the corpus so the query planner can see what it holds.",
+                                }
+                                if is_probe
+                                else {}
+                            ),
                         },
                     )
                     step_started = time.perf_counter()
@@ -718,6 +834,7 @@ class GlobalOrchestrator:
                         result=result,
                         duration_ms=duration_ms,
                         context=context,
+                        is_probe=is_probe,
                     )
                     set_current_step(context, None)
                     results[step.step_id] = result
@@ -846,6 +963,7 @@ class GlobalOrchestrator:
         step: Any,
         results: Dict[UUID, AgentResult],
         workflow_context: WorkflowContext,
+        context: Optional[ExecutionContext] = None,
     ) -> Any:
         """
         Build runtime input for a step using dependency outputs.
@@ -877,6 +995,28 @@ class GlobalOrchestrator:
 
         if step.agent_name == "ReRankingAgent":
             return dependency_results[-1]
+
+        if step.agent_name == "QueryTransformAgent":
+            # A transform step only has a dependency when a probe pass ran, so its
+            # upstream result is that probe's chunks. Summarising them here — rather
+            # than inside the agent — keeps the agent free of retrieval types and
+            # fills `retrieval_context`, the input field the transform prompts have
+            # always rendered but nothing ever populated.
+            upstream_result = dependency_results[-1]
+            probe_chunks = getattr(upstream_result, "chunks", None)
+            if isinstance(probe_chunks, list) and probe_chunks:
+                catalog = self._fetch_table_catalog(workflow_context, context)
+                digest = build_evidence_digest(probe_chunks, catalog_chunks=catalog)
+                if not digest.is_empty:
+                    base_input["retrieval_context"] = digest.to_dict()
+                    workflow_context.set_metadata("evidence_digest", digest)
+                # Kept for the evidence loop. A table the planner chose from the
+                # catalog is by definition one retrieval did not surface, so the
+                # loop must carry its schema chunk or the table agent cannot find
+                # the very table the plan names.
+                if catalog:
+                    workflow_context.set_metadata("table_catalog", catalog)
+            return base_input
 
         if step.agent_name == "RetrievalAgent":
             base_query = workflow_context.query
@@ -952,6 +1092,13 @@ class GlobalOrchestrator:
                     getattr(upstream_result, "retrieval_strategy")
                 )
 
+            # Kept for the evidence loop, which runs after this plan finishes. The
+            # answering pass below still happens either way — its chunks become the
+            # loop's seed evidence rather than being re-retrieved.
+            retrieval_plan = getattr(upstream_result, "retrieval_plan", None)
+            if retrieval_plan is not None:
+                workflow_context.set_metadata("retrieval_plan", retrieval_plan)
+
             return Query(
                 id=base_query.id,
                 text=transformed_query_text,
@@ -990,6 +1137,12 @@ class GlobalOrchestrator:
                 )
                 if conversation_history and "conversation_history" not in base_input:
                     base_input["conversation_history"] = conversation_history
+
+            # The plan is built before the query transform runs, so the presentation
+            # decision cannot be made when this step is created — only now, once the
+            # planner's intent is known. Written onto the step's parameters because
+            # that is where GenerationAgent reads its strategy from.
+            self._apply_presentation_intent(step, base_input, workflow_context)
 
             return base_input
 
@@ -1160,6 +1313,7 @@ class GlobalOrchestrator:
         result: AgentResult,
         duration_ms: int,
         context: Optional[ExecutionContext] = None,
+        is_probe: bool = False,
     ) -> None:
         """Record what a plan step actually did, for the Execution Inspector.
 
@@ -1180,6 +1334,25 @@ class GlobalOrchestrator:
         output = result.data
 
         if agent_name == "QueryTransformAgent":
+            # What the planner was actually shown about the corpus. Without this the
+            # inspector cannot distinguish "the planner ignored the table" from "the
+            # planner was never told a table existed".
+            digest = (step_input_data or {}).get("retrieval_context") if isinstance(
+                step_input_data, dict
+            ) else None
+            if isinstance(digest, dict):
+                tables = digest.get("tables") or []
+                sections.append(
+                    kv_section(
+                        "Corpus evidence seen",
+                        {
+                            "Passages sampled": digest.get("probe_chunk_count"),
+                            "Queryable tables": len(tables),
+                            "Table ids": [t.get("table_id") for t in tables] or None,
+                            "Document types": digest.get("document_types") or None,
+                        },
+                    )
+                )
             sections.append(
                 kv_section(
                     "Classification",
@@ -1224,12 +1397,44 @@ class GlobalOrchestrator:
             sections.append(
                 text_section("Hypothetical document (HyDE)", getattr(output, "hypothetical_document", None))
             )
+            plan = getattr(output, "retrieval_plan", None)
+            if plan is not None:
+                sections.append(
+                    kv_section(
+                        "Retrieval plan",
+                        {
+                            "Approach": self._enum_text(plan.approach),
+                            "Max hops": plan.max_hops,
+                            "Answer must contain": plan.answer_contract or None,
+                            "Presentation": self._enum_text(plan.presentation.layout),
+                            "Presentation eligible": plan.presentation.eligible,
+                            "Rationale": plan.reasoning or None,
+                        },
+                    )
+                )
+                sections.append(
+                    table_section(
+                        "Planned steps",
+                        ["#", "Kind", "Question", "Depends on", "Table"],
+                        [
+                            [
+                                step.id,
+                                self._enum_text(step.kind),
+                                step.question,
+                                ", ".join(step.depends_on),
+                                step.table_id or "",
+                            ]
+                            for step in plan.steps
+                        ],
+                        empty_note="The planner produced no steps; retrieval ran once.",
+                    )
+                )
 
         elif agent_name == "RetrievalAgent" and isinstance(output, RetrievalResult):
             metadata = dict(output.metadata or {})
             sections.append(
                 kv_section(
-                    "Retrieval",
+                    "Probe retrieval" if is_probe else "Retrieval",
                     {
                         "Query sent": getattr(step_input_data, "text", None),
                         "Strategy": self._enum_text(

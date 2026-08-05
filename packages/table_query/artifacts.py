@@ -60,6 +60,9 @@ class TableArtifact:
     informative_columns: List[str] = field(default_factory=list)
     noise_columns: List[str] = field(default_factory=list)
     primary_key_column: Optional[str] = None
+    # Legend and footnote lines found immediately below the table. These decode the
+    # cells — "C: Chairperson" — and live nowhere else once the segment is cut.
+    notes: List[str] = field(default_factory=list)
 
 
 def parse_markdown_grid(text: str) -> Tuple[Optional[str], List[str], List[List[str]]]:
@@ -84,6 +87,163 @@ def parse_markdown_grid(text: str) -> Tuple[Optional[str], List[str], List[List[
     if not grid:
         return caption, [], []
     return caption, grid[0], grid[1:]
+
+
+# A caption is one sentence introducing a table. Longer than this and the line is
+# body prose that happens to sit above the grid, not a title for it.
+_MAX_CAPTION_CHARS = 200
+
+# A legend entry — "C: Chairperson" — is a short key mapped to a short meaning. The
+# key bound is what separates it from an ordinary sentence containing a colon.
+_MAX_LEGEND_CHARS = 120
+_MAX_LEGEND_KEY_CHARS = 24
+_LEGEND_RE = re.compile(r"^\s*(?P<key>[^:\n]{1,%d}):\s*\S" % _MAX_LEGEND_KEY_CHARS)
+
+# A footnote marker: the digit, asterisk or dagger a table's cells refer out to.
+# Footnotes may be long, so they are admitted on their opening rather than length.
+_FOOTNOTE_RE = re.compile(r"^\s*(?:[0-9]{1,2}[.)]?\s+|[*†‡§¶]+\s*)\S")
+
+# How many lines of legend/footnote to keep. Enough for a full legend plus its
+# footnotes; short enough that a run of unrelated short lines cannot be absorbed.
+_MAX_NOTE_LINES = 8
+
+
+def caption_from_preamble(text: str) -> Optional[str]:
+    """Recover a table's caption from the prose immediately above it.
+
+    The caption is the last thing said before the grid — "Composition of committees
+    of the Directors as on March 31, 2025 is as follows:". Taking the last non-empty
+    line rather than searching for one keeps this predictable: there is exactly one
+    candidate, and it is either short enough to be a title or it is not.
+
+    Args:
+        text: The preamble window, as returned by ``surrounding_text``.
+
+    Returns:
+        The caption, or ``None`` when the preceding line does not look like one.
+    """
+    for line in reversed((text or "").splitlines()):
+        candidate = line.strip()
+        if not candidate:
+            continue
+        if len(candidate) > _MAX_CAPTION_CHARS:
+            return None
+        # A row of the table itself, if the window overlapped one.
+        if candidate.startswith("|"):
+            return None
+        return candidate
+    return None
+
+
+def _is_note_line(candidate: str) -> bool:
+    """Whether a line looks like a legend entry or a footnote."""
+    if not candidate or candidate.startswith("|"):
+        return False
+    if len(candidate) <= _MAX_LEGEND_CHARS and _LEGEND_RE.match(candidate) is not None:
+        return True
+    return _FOOTNOTE_RE.match(candidate) is not None
+
+
+def _note_clusters(text: str) -> List[tuple[bool, List[str]]]:
+    """Find every run of consecutive note-shaped lines.
+
+    A legend is a *contiguous run* — ``C: Chairperson`` immediately followed by
+    ``M: Member``. Requiring contiguity is what separates a legend from an isolated
+    colon-bearing sentence in body prose, so a blank line ends a run rather than
+    being absorbed into it.
+
+    Returns:
+        ``(leading, lines)`` per run, where ``leading`` marks a run that nothing but
+        blank lines precedes — i.e. one genuinely adjacent to the table.
+    """
+    clusters: List[tuple[bool, List[str]]] = []
+    current: List[str] = []
+    seen_other = False
+    leading = True
+
+    for raw in (text or "").splitlines():
+        candidate = raw.strip()
+        if _is_note_line(candidate):
+            if not current:
+                leading = not seen_other
+            current.append(candidate)
+            continue
+
+        if current:
+            clusters.append((leading, current))
+            current = []
+        if candidate:
+            seen_other = True
+
+    if current:
+        clusters.append((leading, current))
+    return clusters
+
+
+def notes_from_epilogue(text: str) -> List[str]:
+    """Recover a table's legend and footnotes from the prose after it.
+
+    The adjacency case: when the extracted text really does put the legend straight
+    after the grid, the leading run is it. A run that only appears after some body
+    prose belongs to something further down the page, not to this table.
+
+    Args:
+        text: The epilogue window, as returned by ``surrounding_text``.
+
+    Returns:
+        The notes in document order; empty when the table is followed by ordinary
+        prose, which is the common case.
+    """
+    for leading, lines in _note_clusters(text):
+        if leading:
+            return lines[:_MAX_NOTE_LINES]
+        break
+    return []
+
+
+def notes_near_table(preamble: str, epilogue: str) -> List[str]:
+    """Find a table's legend on whichever side the extracted text put it.
+
+    Adjacency is not safe to assume. A two-column PDF reflows to a single stream,
+    and the legend printed *below* a table can land thousands of characters
+    *before* its grid, separated by an unrelated column of body text — which is
+    exactly what happens to the committee table in the ICICI board's report, where
+    ``C: Chairperson`` sits ~2,500 characters ahead of the rows it decodes.
+
+    So both windows are searched and the *closest* cluster of note-shaped lines to
+    the table wins: last cluster of the preamble, first cluster of the epilogue.
+    The epilogue is preferred on a tie because a legend printed below its table is
+    the far more common layout.
+
+    This is a proximity judgement, not a certainty. On a densely packed page it can
+    attach a neighbouring table's legend. That trade is deliberate: a wrong note is
+    visible in the schema text and costs some prompt tokens, whereas a missing one
+    makes a table of coded cells silently unanswerable.
+
+    Args:
+        preamble: Text before the table, as returned by ``surrounding_text``.
+        epilogue: Text after the table.
+
+    Returns:
+        The chosen notes, or empty when neither side holds a plausible legend.
+    """
+    after = notes_from_epilogue(epilogue)
+    if after:
+        return after
+
+    # Nothing adjacent below. Take the last run above — the one nearest the grid —
+    # and require more than a single line, so an ordinary "Note: ..." sentence in
+    # body prose is not mistaken for a legend.
+    for _leading, lines in reversed(_note_clusters(preamble)):
+        if len(lines) > 1:
+            return lines[:_MAX_NOTE_LINES]
+
+    # Last resort: a multi-line run further down the epilogue.
+    for _leading, lines in _note_clusters(epilogue):
+        if len(lines) > 1:
+            return lines[:_MAX_NOTE_LINES]
+
+    return []
 
 
 def _looks_numeric(values: Sequence[str]) -> bool:
@@ -282,8 +442,15 @@ def write_artifact(
     caption: Optional[str] = None,
     page: Optional[int] = None,
     root: Optional[Path] = None,
+    notes: Optional[Sequence[str]] = None,
 ) -> Optional[TableArtifact]:
     """Persist a table as Parquet and return its descriptor.
+
+    Args:
+        notes: Legend and footnote lines recovered from below the table. They are
+            not stored in the Parquet — they describe the cells rather than being
+            data — but they ride on the descriptor into the embedded text and the
+            SQL prompt.
 
     Returns ``None`` when the table cannot be written, so ingestion continues with
     the markdown chunk alone rather than failing.
@@ -347,6 +514,7 @@ def write_artifact(
         informative_columns=informative,
         noise_columns=noise,
         primary_key_column=infer_primary_key(header, rows),
+        notes=[str(note) for note in (notes or [])],
     )
 
 
@@ -406,6 +574,13 @@ def schema_description(artifact: TableArtifact) -> str:
         lines.append(
             f"  (plus {hidden} identifier/timestamp column(s), queryable but not listed)"
         )
+    # Placed before the sample rows so a reader — and an embedding — meets the
+    # legend before the cells it decodes. On a table of bare codes this is the only
+    # text that says what the values mean, and therefore the only text a question
+    # about those meanings can match.
+    if artifact.notes:
+        lines.append("Notes from the surrounding text:")
+        lines.extend(f"  {note}" for note in artifact.notes)
     if artifact.sample_rows:
         lines.append("Sample rows:")
         for row in artifact.sample_rows:

@@ -114,6 +114,60 @@ function CodeBlock({ code, lang }: { code: string; lang?: string }) {
   );
 }
 
+/**
+ * A pipe-delimited row split into cells.
+ *
+ * Leading and trailing pipes are optional, so both `| a | b |` and `a | b` work.
+ */
+function splitRow(line: string): string[] {
+  return line
+    .trim()
+    .replace(/^\||\|$/g, "")
+    .split("|")
+    .map((cell) => cell.trim());
+}
+
+/** Whether a line is the `|---|---|` separator that makes a table a table. */
+function isTableDivider(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.includes("|") || !trimmed.includes("-")) return false;
+  return splitRow(trimmed).every((cell) => /^:?-{1,}:?$/.test(cell));
+}
+
+function MarkdownTable({ header, rows }: { header: string[]; rows: string[][] }) {
+  // The wrapper scrolls rather than the page, so a wide table cannot push the
+  // conversation sideways.
+  return (
+    <div className="my-3 overflow-x-auto rounded-lg border border-border">
+      <table className="w-max min-w-full text-[12px]">
+        <thead className="bg-muted/60">
+          <tr>
+            {header.map((cell, index) => (
+              <th
+                key={index}
+                className="border-b border-border px-3 py-1.5 text-left font-medium text-muted-foreground"
+              >
+                {renderInline(cell)}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row, rowIndex) => (
+            <tr key={rowIndex} className="border-b border-border/60 last:border-0">
+              {row.map((cell, cellIndex) => (
+                <td key={cellIndex} className="px-3 py-1.5 text-foreground/90">
+                  {renderInline(cell)}
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 function MarkdownList({ items }: { items: ListItem[] }) {
   return (
     <ul className="my-2.5 space-y-1.5 list-none pl-1">
@@ -197,6 +251,29 @@ export function Markdown({ content }: { content: string }) {
 
     if (inCodeBlock) {
       codeBlockLines.push(line);
+      continue;
+    }
+
+    // Check for a table: a header row followed by a |---|---| divider. Detected
+    // before headings and lists because a cell may legitimately start with a
+    // character either of those would claim.
+    if (
+      line.includes("|") &&
+      i + 1 < lines.length &&
+      isTableDivider(lines[i + 1])
+    ) {
+      const header = splitRow(line);
+      const bodyRows: string[][] = [];
+      let cursor = i + 2;
+      while (cursor < lines.length && lines[cursor].includes("|")) {
+        bodyRows.push(splitRow(lines[cursor]));
+        cursor += 1;
+      }
+      flushList();
+      elements.push(
+        <MarkdownTable key={`table-${i}`} header={header} rows={bodyRows} />
+      );
+      i = cursor - 1;
       continue;
     }
 

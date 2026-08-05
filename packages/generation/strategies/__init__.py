@@ -6,10 +6,12 @@ from packages.generation.strategies.generation import (
     StandardGeneration,
     StructuredGeneration,
 )
+from packages.generation.strategies.presentation import PresentationGeneration
 
 __all__ = [
     "GenerationStrategy",
     "StandardGeneration",
     "StructuredGeneration",
     "CitationGeneration",
+    "PresentationGeneration",
 ]

@@ -87,6 +87,217 @@ def test_build_step_input_uses_query_transform_output_for_retrieval() -> None:
     assert built_query.metadata["hypothetical_document"] == "synthetic passage"
 
 
+def _probe_result(chunks: list[Chunk]) -> AgentResult:
+    return AgentResult(
+        success=True,
+        data=RetrievalResult(chunks=chunks, scores=[1.0] * len(chunks), metadata={}),
+    )
+
+
+def test_probe_chunks_reach_the_transform_agent_as_retrieval_context(tmp_path) -> None:
+    """The corpus digest is what makes the transform stage data-aware at all."""
+    import pandas as pd
+
+    artifact = tmp_path / "fees.parquet"
+    pd.DataFrame({"branch": ["BR1"], "fee": [250.0]}).to_parquet(artifact)
+
+    orchestrator = _make_orchestrator()
+    workflow_context = WorkflowContext(query=Query(id="q1", text="what does BR1 charge?"))
+
+    probe_step_id = uuid4()
+    transform_step = ExecutionStep(
+        agent_name="QueryTransformAgent",
+        input_data={"query": "what does BR1 charge?"},
+        dependencies=[probe_step_id],
+    )
+    chunks = [
+        Chunk(
+            id="schema-1",
+            content="Table: branch fees\n- branch (str)\n- fee (decimal)",
+            document_id="doc-1",
+            chunk_index=0,
+            metadata={
+                "content_type": "table_schema",
+                "table_artifact_path": str(artifact),
+                "table_id": "tbl-1",
+                "table_columns": ["branch", "fee"],
+            },
+        ),
+        Chunk(
+            id="c1",
+            content="Branch fees were revised in FY25.",
+            document_id="doc-1",
+            chunk_index=1,
+            metadata={"filename": "policy.pdf", "document_type": "policy"},
+        ),
+    ]
+
+    built = orchestrator._build_step_input(
+        transform_step, {probe_step_id: _probe_result(chunks)}, workflow_context
+    )
+
+    digest = built["retrieval_context"]
+    assert digest["probe_chunk_count"] == 2
+    assert [table["table_id"] for table in digest["tables"]] == ["tbl-1"]
+    assert digest["document_types"] == ["policy"]
+    # Kept on the workflow so later stages can validate a plan against it.
+    assert workflow_context.get_metadata("evidence_digest") is not None
+
+
+def test_transform_input_is_unchanged_when_no_probe_ran() -> None:
+    """Without the probe the transform stage must behave exactly as it did before."""
+    orchestrator = _make_orchestrator()
+    workflow_context = WorkflowContext(query=Query(id="q1", text="hello"))
+
+    transform_step = ExecutionStep(
+        agent_name="QueryTransformAgent",
+        input_data={"query": "hello"},
+        dependencies=[],
+    )
+
+    built = orchestrator._build_step_input(transform_step, {}, workflow_context)
+
+    assert built == {"query": "hello"}
+    assert "retrieval_context" not in built
+
+
+def test_an_empty_probe_adds_no_retrieval_context() -> None:
+    """A digest with nothing in it is worse than none — it reads as 'corpus is empty'."""
+    orchestrator = _make_orchestrator()
+    workflow_context = WorkflowContext(query=Query(id="q1", text="hello"))
+
+    probe_step_id = uuid4()
+    transform_step = ExecutionStep(
+        agent_name="QueryTransformAgent",
+        input_data={"query": "hello"},
+        dependencies=[probe_step_id],
+    )
+
+    built = orchestrator._build_step_input(
+        transform_step, {probe_step_id: _probe_result([])}, workflow_context
+    )
+
+    assert "retrieval_context" not in built
+
+
+def _generation_step(dependency_id):
+    return ExecutionStep(
+        agent_name="GenerationAgent",
+        input_data={"query": "compare FY24 and FY25"},
+        dependencies=[dependency_id],
+        parameters={"strategy": "standard"},
+    )
+
+
+def _eligible_plan():
+    from packages.retrieval.query_transform.schemas import (
+        PresentationIntent,
+        PresentationLayout,
+        RetrievalPlan,
+    )
+
+    return RetrievalPlan(
+        presentation=PresentationIntent(
+            eligible=True, layout=PresentationLayout.COMPARISON
+        )
+    )
+
+
+def _generation_input(orchestrator, workflow_context, monkeypatch, *, enabled: bool):
+    from packages.shared.config import Settings
+
+    settings = Settings()
+    settings.planning.presentation_enabled = enabled
+    monkeypatch.setattr(
+        "packages.orchestration.orchestrator.get_settings", lambda: settings
+    )
+
+    rerank_id = uuid4()
+    step = _generation_step(rerank_id)
+    results = {
+        rerank_id: AgentResult(
+            success=True, data=RetrievalResult(chunks=[], scores=[], metadata={})
+        )
+    }
+    built = orchestrator._build_step_input(step, results, workflow_context)
+    return step, built
+
+
+def test_an_eligible_plan_switches_generation_to_presentation(monkeypatch) -> None:
+    """The plan is built before the transform runs, so this can only be decided now."""
+    orchestrator = _make_orchestrator()
+    workflow_context = WorkflowContext(query=Query(id="q1", text="compare"))
+    workflow_context.set_metadata("retrieval_plan", _eligible_plan())
+
+    step, built = _generation_input(
+        orchestrator, workflow_context, monkeypatch, enabled=True
+    )
+
+    assert step.parameters["strategy"] == "presentation"
+    assert step.parameters["layout"] == "comparison"
+    assert built["presentation_layout"] == "comparison"
+
+
+def test_the_strategy_is_untouched_when_presentation_is_disabled(monkeypatch) -> None:
+    orchestrator = _make_orchestrator()
+    workflow_context = WorkflowContext(query=Query(id="q1", text="compare"))
+    workflow_context.set_metadata("retrieval_plan", _eligible_plan())
+
+    step, built = _generation_input(
+        orchestrator, workflow_context, monkeypatch, enabled=False
+    )
+
+    assert step.parameters["strategy"] == "standard"
+    assert "presentation_layout" not in built
+
+
+def test_an_ineligible_plan_leaves_the_policy_choice_alone(monkeypatch) -> None:
+    from packages.retrieval.query_transform.schemas import RetrievalPlan
+
+    orchestrator = _make_orchestrator()
+    workflow_context = WorkflowContext(query=Query(id="q1", text="what is X?"))
+    workflow_context.set_metadata("retrieval_plan", RetrievalPlan())
+
+    step, _ = _generation_input(
+        orchestrator, workflow_context, monkeypatch, enabled=True
+    )
+
+    assert step.parameters["strategy"] == "standard"
+
+
+def test_no_plan_leaves_the_policy_choice_alone(monkeypatch) -> None:
+    orchestrator = _make_orchestrator()
+    workflow_context = WorkflowContext(query=Query(id="q1", text="what is X?"))
+
+    step, _ = _generation_input(
+        orchestrator, workflow_context, monkeypatch, enabled=True
+    )
+
+    assert step.parameters["strategy"] == "standard"
+
+
+def test_a_multi_step_plan_asks_for_the_evidence_loop() -> None:
+    """Escalating only on a bad-looking answer would ignore the planner's judgement."""
+    from packages.retrieval.query_transform.schemas import PlanApproach, RetrievalPlan
+
+    workflow_context = WorkflowContext(query=Query(id="q1", text="compare"))
+    workflow_context.set_metadata(
+        "retrieval_plan", RetrievalPlan(approach=PlanApproach.MULTI_STEP)
+    )
+
+    assert GlobalOrchestrator._plan_wants_the_loop(workflow_context) is True
+
+
+def test_a_single_pass_plan_does_not_ask_for_the_loop() -> None:
+    from packages.retrieval.query_transform.schemas import RetrievalPlan
+
+    workflow_context = WorkflowContext(query=Query(id="q1", text="what is X?"))
+    workflow_context.set_metadata("retrieval_plan", RetrievalPlan())
+
+    assert GlobalOrchestrator._plan_wants_the_loop(workflow_context) is False
+    assert GlobalOrchestrator._plan_wants_the_loop(WorkflowContext()) is False
+
+
 def test_capture_evaluation_payload_records_transformed_query() -> None:
     orchestrator = _make_orchestrator()
     evaluation_payload: dict = {}

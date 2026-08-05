@@ -108,6 +108,52 @@ def split_table_segments(text: str) -> List[Segment]:
     return segments
 
 
+def surrounding_text(
+    document: str,
+    segment: Segment,
+    *,
+    before: int = 400,
+    after: int = 400,
+) -> tuple[str, str]:
+    """Return the prose immediately before and after a table segment.
+
+    A table segment is exactly what lies between the markers, which means the
+    sentence introducing the table and the legend explaining its cells both fall
+    outside it. For a grid of bare ``C`` and ``M`` values that legend is the only
+    thing that says what the table is *about*, so a description built from the
+    segment alone is unfindable and uninterpretable.
+
+    Segment offsets index the original document, so this is a slice rather than a
+    re-parse.
+
+    Args:
+        document: The full document text the segment came from.
+        segment: The table segment to look around.
+        before: How many characters of preceding text to return.
+        after: How many characters of following text to return.
+
+    Returns:
+        ``(preamble, epilogue)``, each stripped, either possibly empty. Markers are
+        excluded so a caller never has to filter them out.
+    """
+    if not document:
+        return "", ""
+
+    marker_len = len(TABLE_MARKER)
+    # `segment.start` points at the body, i.e. just past the opening marker.
+    open_at = max(0, segment.start - marker_len)
+    preamble = document[max(0, open_at - before) : open_at]
+
+    # `segment.end` points at the closing marker.
+    close_end = min(len(document), segment.end + marker_len)
+    epilogue = document[close_end : close_end + after]
+
+    return (
+        preamble.replace(TABLE_MARKER, " ").strip(),
+        epilogue.replace(TABLE_MARKER, " ").strip(),
+    )
+
+
 def _split_code_segments(text: str, offset: int) -> List[Segment]:
     """Isolate fenced code blocks within a prose run."""
     fences = list(_FENCE_RE.finditer(text))
