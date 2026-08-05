@@ -1289,3 +1289,113 @@ async def test_catalogued_tables_are_not_query_candidates():
 
     assert [c.id for c in seen["catalog"]] == ["cat-0", "cat-1", "cat-2"]
     assert not any(c.id.startswith("cat-") for c in seen["context"])
+
+
+# ---------------------------------------------------------------------------
+# Execution Inspector detail for the escalation row
+# ---------------------------------------------------------------------------
+
+
+def _debug_context() -> ExecutionContext:
+    context = ExecutionContext()
+    context.metadata["capture_step_details"] = True
+    return context
+
+
+def _engaged_sections(context: ExecutionContext) -> dict[str, Any]:
+    from packages.core.step_details import collected_step_details
+
+    details = [
+        entry
+        for entry in collected_step_details(context)
+        if entry["step_id"] == "deep-engaged"
+    ]
+    assert details, "the escalation row recorded no detail"
+    return {section["title"]: section for section in details[0]["sections"]}
+
+
+@pytest.mark.asyncio
+async def test_the_escalation_row_records_the_plan_and_the_outcome():
+    """Opening "Deep research engaged" used to show only its one-line summary,
+    because nothing ever recorded detail against that row."""
+    llm = _StubLLMClient(
+        default_plan={
+            "sufficient": False,
+            "reasoning": "revenue needs both years",
+            "sub_questions": [{"question": "revenue in 2024", "reason": "one side of the change"}],
+        },
+    )
+    retrieval = _FakeRetrievalAgent([[_chunk("c-1")], [_chunk("c-2")]], repeat_last=False)
+    agent = _build_agent(llm, retrieval, DeepResearchRuntimeConfig(max_depth=1))
+    context = _debug_context()
+
+    await agent.execute(AgentInput(data=_payload()), context)
+
+    sections = _engaged_sections(context)
+    run = {item["label"]: item["value"] for item in sections["Run"]["items"]}
+    assert run["Question"] == "What is the change in revenue?"
+    assert run["Engaged because"] == "missing information"
+
+    # The planning decision itself — the thing that was missing.
+    assert "revenue needs both years" in sections["Hop 1 — planned"]["content"]
+    assert "revenue in 2024" in sections["Hop 1 — planned"]["content"]
+    assert "Planning prompt (hop 1)" in sections
+
+    outcome = {item["label"]: item["value"] for item in sections["Outcome"]["items"]}
+    assert outcome["Hops used"] == "1"
+    assert outcome["Stopped because"]
+    researched = sections["Sub-questions researched"]
+    assert researched["rows"][0][1].startswith("revenue in 2024")
+
+
+@pytest.mark.asyncio
+async def test_a_supplied_plan_is_shown_step_by_step():
+    """When the query planner supplied a plan, that plan is what a reader wants —
+    not a reconstruction from the hops that happened to run."""
+    from packages.retrieval.query_transform.schemas import (
+        PlanApproach,
+        RetrievalPlan,
+        RetrievalPlanStep,
+    )
+
+    seed_plan = RetrievalPlan(
+        approach=PlanApproach.DEEP,
+        max_hops=2,
+        reasoning="needs both years before comparing",
+        answer_contract="State both figures and the change.",
+        steps=[
+            RetrievalPlanStep(id="s1", question="revenue in 2023", reason="baseline"),
+            RetrievalPlanStep(
+                id="s2", question="revenue in 2024", reason="comparison", depends_on=["s1"]
+            ),
+        ],
+    )
+    llm = _StubLLMClient(default_plan={"sufficient": True, "sub_questions": []})
+    retrieval = _FakeRetrievalAgent([[_chunk("c-1")], [_chunk("c-2")]], repeat_last=True)
+    agent = _build_agent(llm, retrieval, DeepResearchRuntimeConfig(max_depth=2))
+    context = _debug_context()
+
+    await agent.execute(AgentInput(data=_payload(seed_plan=seed_plan)), context)
+
+    sections = _engaged_sections(context)
+    plan = sections["Plan"]
+    assert plan["kind"] == "table"
+    questions = [row[3] for row in plan["rows"]]
+    assert questions == ["revenue in 2023", "revenue in 2024"]
+    # Dependencies are how multi-degree querying is expressed, so they are shown.
+    assert plan["rows"][1][5] == "s1"
+    assert "needs both years" in sections["Planner reasoning"]["content"]
+    assert "State both figures" in sections["Answer contract"]["content"]
+
+
+@pytest.mark.asyncio
+async def test_no_step_detail_is_recorded_without_the_capture_flag():
+    from packages.core.step_details import collected_step_details
+
+    llm = _StubLLMClient(default_plan={"sufficient": True, "sub_questions": []})
+    agent = _build_agent(llm, _FakeRetrievalAgent([[_chunk("c-1")]]))
+    context = ExecutionContext()
+
+    await agent.execute(AgentInput(data=_payload()), context)
+
+    assert collected_step_details(context) == []

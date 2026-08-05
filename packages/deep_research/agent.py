@@ -33,6 +33,7 @@ from packages.core.step_details import (
     chunks_section,
     kv_section,
     record_step_detail,
+    table_section,
     text_section,
 )
 from packages.core.step_events import emit_step_event
@@ -87,6 +88,25 @@ logger = structlog.get_logger(__name__)
 
 # Rendered into prompts when a section has nothing in it yet.
 _NONE_YET = "(nothing yet)"
+
+# The escalation row the orchestrator opens for this agent. It is not a plan step,
+# so nothing sets `current_step_id` around it — the id has to be named explicitly
+# for the run's plan and outcome to reach that row's detail view.
+_ENGAGED_STEP_ID = "deep-engaged"
+
+
+def _humanize(value: str | None) -> str | None:
+    """Render a snake_case trigger or stop reason as ordinary words."""
+    return value.replace("_", " ") if value else None
+
+
+def _enum_text(value: Any) -> str | None:
+    """Render an enum-or-string field as the plain value the UI should show."""
+    if value is None:
+        return None
+    if hasattr(value, "value"):
+        return str(value.value)
+    return str(value).split(".")[-1]
 
 # Placeholder the synthesis prompt asks the model to leave where a computed figure
 # belongs. Angle brackets rather than braces because the prompt is a .format()
@@ -243,6 +263,17 @@ class DeepResearchAgent(BaseAgent):
             max_depth=cfg.max_depth,
             max_total_hops=cfg.max_total_hops,
         )
+        # Recorded before the loop runs, both so the plan is visible even if the run
+        # then fails, and because `pending_waves` is consumed by the loop.
+        self._record_plan(
+            context,
+            query=query,
+            cfg=cfg,
+            report=report,
+            seed_plan=seed_plan,
+            waves=pending_waves,
+            seed_chunks=len(evidence),
+        )
 
         for depth in range(1, cfg.max_depth + 1):
             report.depth_reached = depth
@@ -274,7 +305,7 @@ class DeepResearchAgent(BaseAgent):
                 break
             else:
                 plan = await self._plan_hop(
-                    query, evidence, known_facts, gaps, asked, depth, cfg
+                    query, evidence, known_facts, gaps, asked, depth, cfg, context
                 )
                 if plan.sufficient:
                     stop_reason = "planner_reported_sufficient"
@@ -359,6 +390,7 @@ class DeepResearchAgent(BaseAgent):
 
         report.duration_ms = int((time.perf_counter() - started) * 1000)
         generation_result.metadata["deep_research"] = report.to_dict()
+        self._record_outcome(context, report)
 
         self.logger.info(
             "deep_research_completed",
@@ -380,6 +412,180 @@ class DeepResearchAgent(BaseAgent):
     # Loop stages
     # ------------------------------------------------------------------
 
+    # ------------------------------------------------------------------
+    # Execution Inspector detail for the escalation row
+    # ------------------------------------------------------------------
+
+    def _record_plan(
+        self,
+        context: ExecutionContext | None,
+        *,
+        query: Query,
+        cfg: DeepResearchRuntimeConfig,
+        report: DeepResearchReport,
+        seed_plan: RetrievalPlan | None,
+        waves: list[Any],
+        seed_chunks: int,
+    ) -> None:
+        """Publish what this run intends to do, before it does it.
+
+        The escalation row previously recorded nothing, so opening it showed only
+        the one-line summary from its step event. What a reader wants is the plan:
+        the budget it is working to, and — when a grounded planner supplied one —
+        the steps it will execute and why.
+        """
+        wave_of = {
+            step.id: index + 1
+            for index, wave in enumerate(waves or [])
+            for step in wave
+        }
+
+        sections: list[Any] = [
+            kv_section(
+                "Run",
+                {
+                    "Question": query.text,
+                    "Engaged because": _humanize(report.trigger_reason),
+                    "Approach": _enum_text(seed_plan.approach) if seed_plan else "unplanned",
+                    "Seed passages": seed_chunks,
+                    "Max depth": cfg.max_depth,
+                    "Max hops": cfg.max_total_hops,
+                    "Breadth per hop": cfg.breadth,
+                    "Time budget": f"{cfg.time_budget_s} s",
+                },
+            )
+        ]
+
+        if seed_plan is not None and seed_plan.steps:
+            sections.append(
+                table_section(
+                    "Plan",
+                    ["Wave", "Step", "Kind", "What to find", "Why", "Depends on"],
+                    [
+                        [
+                            wave_of.get(step.id, ""),
+                            step.id,
+                            _enum_text(step.kind),
+                            step.table_intent or step.question,
+                            step.reason,
+                            ", ".join(step.depends_on),
+                        ]
+                        for step in seed_plan.steps
+                    ],
+                )
+            )
+            sections.append(text_section("Planner reasoning", seed_plan.reasoning))
+            sections.append(text_section("Answer contract", seed_plan.answer_contract))
+            if seed_plan.stop_conditions:
+                sections.append(
+                    text_section("Stop conditions", "\n".join(seed_plan.stop_conditions))
+                )
+        else:
+            sections.append(
+                text_section(
+                    "Plan",
+                    "No plan was supplied by the query planner — this run decides what "
+                    "to look up one hop at a time. Each hop's decision is recorded below.",
+                )
+            )
+
+        record_step_detail(
+            context,
+            step_id=_ENGAGED_STEP_ID,
+            agent_name=self.name,
+            label="Deep research engaged",
+            sections=sections,
+        )
+
+    def _record_hop_plan(
+        self,
+        context: ExecutionContext | None,
+        *,
+        depth: int,
+        plan: DeepPlan,
+        prompt: str,
+    ) -> None:
+        """Publish one self-planning decision.
+
+        Only reached when there is no seed plan step to execute, so these sections
+        are the plan for that hop. The proposed questions are recorded before
+        de-duplication, which is what makes a "planner repeated sub-questions" stop
+        legible rather than mysterious.
+        """
+        lines = []
+        if plan.reasoning:
+            lines.append(plan.reasoning)
+        if plan.sufficient:
+            lines.append("Judged the gathered evidence sufficient — stopping here.")
+        for index, sub_question in enumerate(plan.sub_questions, start=1):
+            lines.append(
+                f"{index}. {sub_question.question}"
+                + (f"\n   why: {sub_question.reason}" if sub_question.reason else "")
+            )
+        if not lines:
+            lines.append("The planner proposed nothing.")
+
+        sections: list[Any] = [text_section(f"Hop {depth} — planned", "\n".join(lines))]
+        # Only the first hop's prompt: they share a template and differ only by the
+        # evidence gathered so far, so repeating it per hop is bulk without insight.
+        if depth == 1:
+            sections.append(text_section("Planning prompt (hop 1)", prompt))
+
+        record_step_detail(
+            context,
+            step_id=_ENGAGED_STEP_ID,
+            agent_name=self.name,
+            sections=sections,
+        )
+
+    def _record_outcome(
+        self,
+        context: ExecutionContext | None,
+        report: DeepResearchReport,
+    ) -> None:
+        """Publish what the run actually did, against the plan recorded above."""
+        record_step_detail(
+            context,
+            step_id=_ENGAGED_STEP_ID,
+            agent_name=self.name,
+            sections=[
+                kv_section(
+                    "Outcome",
+                    {
+                        "Depth reached": report.depth_reached,
+                        "Hops used": report.hops_used,
+                        "Evidence gathered": report.evidence_chunks,
+                        "Stopped because": _humanize(report.stopped_because),
+                        "Duration": f"{report.duration_ms} ms",
+                    },
+                ),
+                table_section(
+                    "Sub-questions researched",
+                    ["Hop", "Sub-question", "Why", "Found", "New", "Outcome"],
+                    [
+                        [
+                            hop.depth,
+                            hop.question,
+                            hop.reason,
+                            hop.chunks_found,
+                            hop.new_chunks,
+                            hop.error or f"{hop.duration_ms} ms",
+                        ]
+                        for hop in report.sub_questions
+                    ],
+                    empty_note="No sub-questions were researched.",
+                ),
+                text_section(
+                    "Known facts",
+                    "\n".join(f"- {fact}" for fact in report.known_facts),
+                ),
+                text_section(
+                    "Still missing",
+                    "\n".join(f"- {gap}" for gap in report.remaining_gaps),
+                ),
+            ],
+        )
+
     async def _plan_hop(
         self,
         query: Query,
@@ -389,6 +595,7 @@ class DeepResearchAgent(BaseAgent):
         asked: Sequence[str],
         depth: int,
         cfg: DeepResearchRuntimeConfig,
+        context: ExecutionContext | None = None,
     ) -> DeepPlan:
         """Ask the LLM what to retrieve next.
 
@@ -420,6 +627,7 @@ class DeepResearchAgent(BaseAgent):
             sufficient=plan.sufficient,
             num_sub_questions=len(plan.sub_questions),
         )
+        self._record_hop_plan(context, depth=depth, plan=plan, prompt=prompt)
         return plan
 
     async def _run_hop(
